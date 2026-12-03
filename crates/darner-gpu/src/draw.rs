@@ -9856,6 +9856,7 @@ float4 ps() : SV_Target { return float4(0, 1, 0, 1); }
             list.Close().unwrap();
 
             let cmd: ID3D12CommandList = list.cast().unwrap();
+            crate::host::before_send(&queue);
             queue.ExecuteCommandLists(&[Some(cmd)]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             let event = CreateEventW(None, false, false, None).unwrap();

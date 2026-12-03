@@ -420,6 +420,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                 });
             }
             let Some(a) = aside.as_mut() else { return Ok(()) };
+            // (No `before_send`: this is what it waits with.)
             a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
             a.value += 1;
             a.queue.Signal(&a.fence, a.value)?;
@@ -704,7 +705,7 @@ static HOT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Atom
 /// a fence of ours. What could name it waits then: a slot of our descriptor
 /// heap before it is written ([`settle`]: on the CPU, then [`mapped`] once for
 /// all asked so far, since lists already sent read the heap as it is), and a
-/// queue before lists are sent to it ([`before_send`]: on the card). Memory the
+/// queue before lists are sent to it ([`before_send`]: the same wait). Memory the
 /// CPU maps where it is made is still waited for there.
 fn resident_later() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -717,7 +718,7 @@ static LATER: OnceLock<Option<(ID3D12Device3, ID3D12Fence)>> = OnceLock::new();
 static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SETTLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Asked, microseconds asking, settles that waited, microseconds of them
-/// (with [`mapped`]), the longest, queue waits.
+/// (with [`mapped`]), the longest, sends that waited.
 static LATER_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// New memory (made with [`not_resident`]) is resident when this returns,
@@ -801,7 +802,7 @@ fn wait_asked(asked: u64) {
     if n == 1 || n.is_multiple_of(200) {
         let ms = |i: usize| LATER_STATS[i].load(Ordering::Relaxed) as f64 / 1000.0;
         tracing::info!(
-            "new memory asked to be resident where it is made (DARNER_RESIDENT_LATER=1), since the start: {} times, {:.1} ms asking; waited for before a descriptor slot {n} times, {:.1} ms with the mapping, the longest {:.1} ms; queues waited on the card {} times",
+            "new memory asked to be resident where it is made (DARNER_RESIDENT_LATER=1), since the start: {} times, {:.1} ms asking; waited for before a descriptor slot {n} times, {:.1} ms with the mapping, the longest {:.1} ms; lists of ours that waited for it before they were sent {} times",
             LATER_STATS[0].load(Ordering::Relaxed),
             ms(1),
             ms(3),
@@ -811,21 +812,24 @@ fn wait_asked(asked: u64) {
     }
 }
 
-/// Lists sent to `queue` after this wait on the card for what
-/// [`resident_soon`] asked for.
-pub(crate) fn before_send(queue: &ID3D12CommandQueue) {
+/// Lists sent to `queue` after this find what [`resident_soon`] asked for
+/// resident and mapped.
+///
+/// A wait on the card for the residency fence alone (`ID3D12CommandQueue::Wait`,
+/// as before) let lists start before the memory was mapped into the card's
+/// address space: being resident is not being mapped ([`mapped`]), and the
+/// device was lost a second into the start (runs 66d581fe and fd74264b, an
+/// RTX 3090; not with the debug layer, which is slow enough for the mapping
+/// to be done). Now, when something asked is not settled yet, the sending
+/// thread waits as [`settle`] does: for the fence, then for the mapping. Only
+/// then: memory set up while we went on costs no wait at all.
+pub(crate) fn before_send(_queue: &ID3D12CommandQueue) {
     let asked = ASKED.load(Ordering::Acquire);
-    if asked == 0 {
+    if asked == 0 || asked == SETTLED.load(Ordering::Acquire) {
         return;
     }
-    let Some(Some((_, fence))) = LATER.get() else { return };
-    // SAFETY: our fence and a live queue.
-    unsafe {
-        if fence.GetCompletedValue() < asked {
-            let _ = queue.Wait(fence, asked);
-            LATER_STATS[5].fetch_add(1, Ordering::Relaxed);
-        }
-    }
+    LATER_STATS[5].fetch_add(1, Ordering::Relaxed);
+    wait_asked(asked);
 }
 
 /// Times, microseconds and the longest of [`resident`].
@@ -11168,6 +11172,7 @@ impl Host {
         let _order = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a closed list on our queue; the caller keeps it and what it names alive until `value`.
         unsafe {
+            crate::host::before_send(&self.queue);
             self.queue.ExecuteCommandLists(&[Some(list.list.cast()?)]);
             // Execution has already been submitted. Returning an error here
             // would let the caller release resources without a completion
@@ -18382,6 +18387,7 @@ mod present_aside {
                 super::transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
             ]);
             c.list.Close()?;
+            crate::host::before_send(&c.queue);
             c.queue.ExecuteCommandLists(&[Some(c.list.cast::<ID3D12CommandList>()?)]);
         }
         Ok(())
@@ -21649,6 +21655,7 @@ impl Host {
             )]);
             { let _m = crate::marks::copy(&*list, "ours: defrag counter"); list.CopyBufferRegion(&counter.readback, 0, &counter.gpu, 0, 16); }
             list.Close().ok()?;
+            crate::host::before_send(&self.queue);
             self.queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
             self.queue.Signal(&fence, 1).ok()?;

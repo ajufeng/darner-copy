@@ -427,6 +427,8 @@ impl ReadbackEngine {
                 self.list.CopyBufferRegion(&self.staging, 0, source, offset, BLOCK as u64);
                 self.list.Close()?;
                 let lists = [Some(self.list.cast::<ID3D12CommandList>()?)];
+                // (`DARNER_RESIDENT_LATER`: what was asked resident is so first.)
+                crate::host::before_send(&self.queue);
                 self.queue.ExecuteCommandLists(&lists);
                 self.value += 1;
                 self.queue.Signal(&self.fence, self.value)?;

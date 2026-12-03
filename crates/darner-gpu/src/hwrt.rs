@@ -2409,6 +2409,7 @@ impl HwRtManager {
             );
             list.Close()?;
             let cl: ID3D12CommandList = list.cast()?;
+            crate::host::before_send(&queue);
             queue.ExecuteCommandLists(&[Some(cl)]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             queue.Signal(&fence, 1)?;

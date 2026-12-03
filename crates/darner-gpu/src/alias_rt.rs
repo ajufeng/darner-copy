@@ -2776,6 +2776,7 @@ mod tests {
                 f(&list);
                 list.Close().expect("list close");
                 let cmd: ID3D12CommandList = windows::core::Interface::cast(&list).expect("cast");
+                crate::host::before_send(&queue);
                 queue.ExecuteCommandLists(&[Some(cmd)]);
                 fence_val += 1;
                 queue.Signal(&fence, fence_val).expect("signal");

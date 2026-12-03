@@ -256,6 +256,7 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool, drai
                 }
                 continue;
             }
+            crate::host::before_send(&queue);
             queue.ExecuteCommandLists(&lists[(value % 2) as usize..][..1]);
             value += 1;
             result = queue.Signal(&fence, value);
@@ -354,6 +355,7 @@ mod tests {
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
             list.CopyBufferRegion(&seen, 0, &buffer, 0, 4096);
             list.Close().unwrap();
+            crate::host::before_send(&queue);
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             queue.Signal(&fence, 1).unwrap();

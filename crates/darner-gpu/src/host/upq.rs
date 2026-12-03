@@ -147,6 +147,7 @@ pub(super) unsafe fn send(
             { let _m = crate::marks::copy(&*slot.list, "ours: upload queue"); slot.list.CopyBufferRegion(bounce, 0, source, 0, total); }
             slot.list.Close()?;
             let list = slot.list.cast()?;
+            crate::host::before_send(&q.queue);
             q.queue.ExecuteCommandLists(&[Some(list)]);
             q.sent += 1;
             // After Execute, failure must never return a live slot to the pool.
@@ -274,6 +275,7 @@ mod tests {
             list.CopyBufferRegion(&back, 0, bounce, 0, 16);
             list.CopyBufferRegion(&back, 16, bounce, (SIZE - 16) as u64, 16);
             list.Close().unwrap();
+            crate::host::before_send(host.queue());
             host.queue().ExecuteCommandLists(&[Some(list.cast().unwrap())]);
             let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             host.queue().Signal(&fence, 1).unwrap();
@@ -317,6 +319,7 @@ mod tests {
                 crate::barstat::rb(&list, &[transition(&card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 list.CopyBufferRegion(&readback, 0, &card, 0, 1024);
                 list.Close().unwrap();
+                crate::host::before_send(&host.queue);
                 host.queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
                 host.queue.Signal(&fence, round).unwrap();
                 fence.SetEventOnCompletion(round, HANDLE::default()).unwrap();
