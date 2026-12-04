@@ -2382,22 +2382,23 @@ pub(crate) fn preload_needed(ready: &Ready) -> Option<PathBuf> {
 /// pipelines count only beside a `host-pipelines.translator` that names it: the game starts
 /// an empty library in place of another build's (#192), which `clear_stale_shaders` leaves in
 /// a cache folder the caller named. Only the library follows the shared-library override.
+/// A library is looked for where the game keeps one (`library.rs`): in a card's folder under
+/// `adapters`, and in the folder itself (older builds). Nothing else below a folder the
+/// player named (`DARNER_LIBRARY_DIR`) is read.
 fn needs_pipelines(pipelines: &Path, library: &Path, ours: Option<&str>) -> bool {
     fn made_in(dir: &Path, ours: Option<&str>) -> bool {
         let loaded = ours.is_none_or(|ours| {
             std::fs::read_to_string(dir.join("host-pipelines.translator")).is_ok_and(|theirs| theirs.trim() == ours.trim())
         });
-        std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
-                made_in(&e.path(), ours)
-            } else {
-                loaded
-                    && e.file_name().to_string_lossy().starts_with("host-pipelines.bin")
-                    && e.metadata().is_ok_and(|m| m.len() > 0)
-            }
-        })
+        loaded
+            && std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
+                e.file_name().to_string_lossy().starts_with("host-pipelines.bin")
+                    && e.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+            })
     }
-    pipelines.join("known-pipelines.bin").is_file() && !made_in(library, ours)
+    let mut cards = std::fs::read_dir(library.join("adapters")).into_iter().flatten().flatten();
+    let made = made_in(library, ours) || cards.any(|card| made_in(&card.path(), ours));
+    pipelines.join("known-pipelines.bin").is_file() && !made
 }
 
 /// Finds the title, puts the settings into the environment and names the
@@ -3291,6 +3292,13 @@ mod tests {
 
         std::fs::write(pipelines.join("host-pipelines.translator"), "ours 1").unwrap();
         std::fs::write(scoped.join("host-pipelines.translator"), "theirs 1").unwrap();
+        assert!(needs_pipelines(&pipelines, &shared, Some("ours 1")));
+
+        // A library deeper in the shared folder is not one the game loads, and is not looked for.
+        let deeper = shared.join("backup/adapters/gpu0");
+        std::fs::create_dir_all(&deeper).unwrap();
+        std::fs::write(deeper.join("host-pipelines.bin"), [1u8; 8]).unwrap();
+        std::fs::write(deeper.join("host-pipelines.translator"), "ours 1").unwrap();
         assert!(needs_pipelines(&pipelines, &shared, Some("ours 1")));
     }
 
