@@ -279,6 +279,11 @@ pub(crate) struct HostHeap {
     strides: Option<(ID3D12Resource, u64, usize)>,
     /// Persistent slots already published, for the remainder rewrite census.
     published_strides: Slots,
+    /// Slots whose word in `strides` is [`VIEW_CONSTANT`]: known without
+    /// reading the table back (upload memory, uncached).
+    ///
+    /// [`VIEW_CONSTANT`]: darner_shader::emit::VIEW_CONSTANT
+    constant_words: Slots,
     strides_wb: bool,
     /// Title slots with a nonzero guest address, including views whose
     /// physical host descriptor is deferred. Used to clear overwritten slots.
@@ -3653,6 +3658,7 @@ impl HostHeap {
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new(DynamicSlots::new(extra)),
             free: std::sync::atomic::AtomicU32::new(extra),
+            constant_words: Slots::new(if strides.is_some() { size.min(darner_shader::emit::SLOT_STRIDES_COUNT) as usize } else { 0 }),
             strides,
             published_strides: Slots::new(if sampler || !darner_shader::emit::view_start_remainder() { 0 } else { count as usize }),
             strides_wb,
@@ -4589,6 +4595,10 @@ impl HostHeap {
         before: noneutral::Before,
     ) -> noneutral::Way {
         use noneutral::{Class, Way};
+        // (Before any descriptor: from here on the slot shows a stand-in or
+        // a texture, no constant buffer view, and GPU work in flight must not
+        // read the new one as constants on the old word.)
+        self.clear_constant_word(index);
         let mode = noneutral::mode();
         let class = noneutral::class(view);
         if let Some(was) = self.stand_again(index, key) {
@@ -4943,6 +4953,8 @@ impl HostHeap {
                 return false;
             };
             let stale = self.note_buffer(index, Some(&view), true);
+            // (Before the descriptor, as in `mirror_inner`.)
+            self.clear_constant_word(index);
             if let Some(kept) = make(&view, self.at(index)) {
                 self.put(index);
                 self.quick_is(index, 0);
@@ -5020,6 +5032,8 @@ impl HostHeap {
                     continue;
                 }
             }
+            // (Before the descriptor, as in `mirror_inner`.)
+            self.clear_constant_word(f.index);
             if let Some(kept) = make(&view, self.at(f.index)) {
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
@@ -5288,6 +5302,10 @@ impl HostHeap {
         if key == 0 {
             return;
         }
+        // (A constant word first: GPU work that runs meanwhile must not read
+        // the null view as a constant buffer on it. Another word stays until
+        // the null view is in: it still fits the old view.)
+        self.clear_constant_word(index);
         let kept = match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => neutral_for(&view, self.at(index)),
             None => {
@@ -5315,6 +5333,10 @@ impl HostHeap {
         if key == 0 {
             return;
         }
+        // (A constant word first: GPU work that runs meanwhile must not read
+        // the null view as a constant buffer on it. Another word stays until
+        // the null view is in: it still fits the old view.)
+        self.clear_constant_word(index);
         let kept = match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => neutral_for(&view, self.at(index)),
             None => {
@@ -5758,15 +5780,12 @@ impl HostHeap {
     ///
     /// [`VIEW_CONSTANT`]: darner_shader::emit::VIEW_CONSTANT
     fn clear_constant_word(&self, index: u32) {
-        use darner_shader::emit::{VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED};
-        if let Some((_, _, data)) = &self.strides
-            && index < darner_shader::emit::SLOT_STRIDES_COUNT
-        {
-            // SAFETY: inside the mapping, as in `write_stride`.
-            let old = unsafe { (*data as *const u32).add(index as usize).read_volatile() };
-            if old & (VIEW_INTEGER | VIEW_SIGNED) == VIEW_CONSTANT {
-                self.write_stride(index, 0);
-            }
+        // (From `constant_words`: the table is upload memory, slow to read.)
+        if self.constant_words.contains(index) {
+            self.write_stride(index, 0);
+            // (Seen before the descriptor that follows: the table may be
+            // write-combined memory, whose stores x86 does not keep in order.)
+            std::sync::atomic::fence(Ordering::SeqCst);
         }
     }
 
@@ -5774,9 +5793,15 @@ impl HostHeap {
     /// the host's [`darner_shader::emit::SLOT_STRIDES`] table.
     #[inline]
     fn write_stride(&self, index: u32, word: u32) {
+        use darner_shader::emit::{VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED};
         if let Some((_, _, data)) = &self.strides
             && index < darner_shader::emit::SLOT_STRIDES_COUNT
         {
+            if word & (VIEW_INTEGER | VIEW_SIGNED) == VIEW_CONSTANT {
+                self.constant_words.put(index);
+            } else {
+                self.constant_words.remove(index);
+            }
             // SAFETY: inside the mapping; shaders read it while we write (a
             // single aligned dword: either value is one the slot had, and
             // dynamic slots are exclusively owned until submission finishes).
@@ -7093,6 +7118,10 @@ impl HostHeap {
             if later && !self.sampler && meanwhile(keep_shown(), kin_shown, is_texture_view(&view)).hurry {
                 self.hurry(kin_shown.is_none());
             }
+            // (Before any descriptor, made in place too (`DARNER_VIEW_COPY=0`)
+            // or a stand-in's: GPU work that runs meanwhile must not read the
+            // new one as constants on the old word.)
+            self.clear_constant_word(index);
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
             let mut bias = 0;
@@ -7140,9 +7169,6 @@ impl HostHeap {
                 None
             };
             if kept.is_some() || !self.sampler {
-                // (Before the descriptor: GPU work that runs meanwhile must
-                // not read the new one as constants on the old word.)
-                self.clear_constant_word(index);
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
@@ -12627,6 +12653,36 @@ void main() {
         assert_eq!(view_stride_and_kind(&View::Constant(0x0000_0010_4321_0000, 256)), (None, VIEW_CONSTANT));
         assert_eq!(view_stride_and_kind(&View::Constant(0x0000_0010_4321_0000, 0)), (None, 0));
         assert_eq!(view_stride_word(&View::Constant(0x0000_0010_4321_0000, 0)), 0);
+    }
+
+    /// Which slots' words are [`VIEW_CONSTANT`] is kept beside the table
+    /// (`constant_words`), so clearing one before a descriptor changes reads
+    /// nothing back from it (upload memory, uncached): such a word is
+    /// cleared, another left, a start remainder or not.
+    ///
+    /// [`VIEW_CONSTANT`]: darner_shader::emit::VIEW_CONSTANT
+    #[test]
+    fn constant_words_are_cleared_without_reading_the_table() {
+        use darner_shader::emit::{VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED, VIEW_START_SHIFT};
+        let Some(heap) = HostHeap::new(false, 4) else { return };
+        let Some((_, _, data)) = heap.strides else { panic!("no stride table") };
+        let word = |slot: u32| -> u32 {
+            // SAFETY: inside `SLOT_STRIDES_COUNT` mapping of `heap.strides`.
+            unsafe { (data as *const u32).add(slot as usize).read_volatile() }
+        };
+        let signed = 8 | VIEW_INTEGER | VIEW_SIGNED;
+        heap.write_stride(0, VIEW_CONSTANT | 4 << VIEW_START_SHIFT);
+        heap.write_stride(1, VIEW_CONSTANT);
+        heap.write_stride(2, signed);
+        heap.write_stride(3, VIEW_CONSTANT);
+        heap.write_stride(3, 16);
+        let known: Vec<bool> = (0..4).map(|slot| heap.constant_words.contains(slot)).collect();
+        assert_eq!(known, [true, true, false, false]);
+        for slot in 0..4 {
+            heap.clear_constant_word(slot);
+        }
+        assert_eq!([word(0), word(1), word(2), word(3)], [0, 0, signed, 16]);
+        assert!((0..4).all(|slot| !heap.constant_words.contains(slot)));
     }
 
     #[test]

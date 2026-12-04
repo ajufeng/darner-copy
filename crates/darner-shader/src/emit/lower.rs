@@ -8781,15 +8781,17 @@ impl<'a> Lower<'a> {
     /// ([`super::shader::VIEW_CONSTANT`]), the condition to read under. The
     /// title may leave such an entry empty or put a buffer view there, and a
     /// constant read through either stops NVIDIA cards; the console reads
-    /// any buffer descriptor. `None`: read as before (not a table entry at
-    /// a known place, or `DARNER_CBV_SLOT_GUARD=0`,
+    /// any buffer descriptor. `None`: read as before (not a table entry, or
+    /// `DARNER_CBV_SLOT_GUARD=0`,
     /// [`super::shader::cbv_slot_guard`]).
     fn constant_slot_guard(&mut self, src: &Source) -> Result<Option<V>, Why> {
         if !super::shader::cbv_slot_guard() {
             return Ok(None);
         }
-        // Every place it may be loaded from a table entry at a known place
-        // (a descriptor chosen by control flow or SCC among such too).
+        // Every place it may be loaded from a table entry (a descriptor
+        // chosen by control flow or SCC among such too), at an entry the
+        // program computes too: the slot below is the one `handle` reads,
+        // `heap_index` taking the load's own registers.
         // (Declared constant buffers too: the shader of the indirect mesh
         // draws of 2026-12-03, translated with only undeclared entries
         // guarded, came out the same.)
@@ -8798,10 +8800,9 @@ impl<'a> Lower<'a> {
             let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
                 return false;
             };
-            self.scalar.get(load).is_some_and(|a| {
-                a.dynamic.is_none()
-                    && self.x.native.layout.get(a.param).is_some_and(|rp| rp.root == RootType::Table)
-            })
+            self.scalar
+                .get(load)
+                .is_some_and(|a| self.x.native.layout.get(a.param).is_some_and(|rp| rp.root == RootType::Table))
         };
         if leaves.is_empty() || !leaves.iter().all(tabled) {
             return Ok(None);
