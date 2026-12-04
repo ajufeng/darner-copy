@@ -22421,9 +22421,12 @@ mod refresh_tests {
     /// Prepares as a submission does: one asking for all the ranges, the
     /// refreshes in several flushes, the asking's end.
     fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
-        let _one = one_submission();
-        // And the watch journal's: the tests of `watch::` that ask hold that one, not this.
+        // The watch journal's lock too: the tests of `watch::` that ask hold that one, not
+        // `one_submission`'s. It is taken first, as the tests here that hold both take it:
+        // taken second, a submission waited for it with `one_submission`'s held while such
+        // a test held it and waited for `one_submission`'s, and the test process stood still.
         let _view = crate::watch::one_view_test();
+        let _one = one_submission();
         let asked: Vec<(usize, usize)> = ranges.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.1 + r.2)).collect();
         crate::watch::ask_once(&asked);
         let mut batch = Batch::default();
