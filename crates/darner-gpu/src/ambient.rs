@@ -1016,8 +1016,9 @@ fn bound_asked() -> bool {
 /// `DARNER_AMBIENT_SPECULAR_FILL=1` (off by default; with the reflection stand-in on): every
 /// dispatch of the miss program for opaque and transparent surfaces is followed by
 /// [`without_depth`], which gives every texel of the rays' image the light around, in place of the
-/// estimate along the reflected direction and of the bound; and the opaque layer's program, left
-/// out otherwise, runs (`draw.rs`, `sky_miss_left_out`).
+/// estimate along the reflected direction and of the bound. For the opaque layer the program has to
+/// run first: `DARNER_RAYMISS_ESTIMATED=1` (`draw.rs`, `sky_miss_left_out`) makes it; this switch
+/// alone fills only the layers whose program already runs.
 ///
 /// Why: the rays' image is written in tiles, and only the miss program writes the tiles of rays
 /// that found nothing. Left out (for the white grain of its sky light on floors), those tiles kept
@@ -1027,8 +1028,11 @@ fn bound_asked() -> bool {
 /// from the depth and is the grain itself on a floor seen at a grazing angle. The light around has
 /// no direction and no texel of its own: nothing to be ragged. Port of the fill in advxrsary's
 /// fork commit dd8979582 (fork PR #4347), where it was on by default.
+///
+/// Not with the rays found (hardware or software ray tracing): the miss program then writes the
+/// sky of the rays that found nothing, which the light around would flatten (maintainer review).
 pub(crate) fn fill_asked() -> bool {
-    crate::asked_for!("DARNER_AMBIENT_SPECULAR_FILL") && specular().is_some()
+    crate::asked_for!("DARNER_AMBIENT_SPECULAR_FILL") && specular().is_some() && !crate::pipeline::rays_found()
 }
 
 /// What the passes read and write, as views in the heap the list has set.
