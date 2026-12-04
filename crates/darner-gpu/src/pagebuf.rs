@@ -447,6 +447,9 @@ struct Heap {
     /// [`drain`]: looks since it was chosen to be emptied (0: not chosen). Its free tiles are
     /// given to nobody meanwhile.
     draining: u32,
+    /// [`drain`]: when it was last given up ([`tenths`]; `None`: never). It is not chosen again
+    /// for [`DRAIN_AGAIN_TENTHS`].
+    given_up: Option<u32>,
     /// Mode 3, a heap in the PC's memory: where the CPU sees its first tile
     /// (0: it does not), through `_placed`, a buffer placed over the whole
     /// heap and mapped once. Tile `k` of the heap is at `cpu + k * TILE`.
@@ -635,7 +638,7 @@ fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: b
             Some((placed, cpu)) => (Some(placed), cpu as usize),
             None => (None, 0),
         };
-        let heap = Heap { heap, free: vec![(0, HEAP_TILES)], card, draining: 0, cpu, _placed: placed };
+        let heap = Heap { heap, free: vec![(0, HEAP_TILES)], card, draining: 0, given_up: None, cpu, _placed: placed };
         Some(match pool.iter().position(Option::is_none) {
             Some(place) => {
                 pool[place] = Some(heap);
@@ -815,6 +818,25 @@ const DRAIN_LOOKS: u32 = 60;
 /// The rest after a heap went back or was given up, in tenths of a second.
 const DRAIN_REST_TENTHS: u32 = 100;
 
+/// The time a heap given up is not chosen again, in tenths of a second (5 min): what kept it
+/// from getting empty (a tile that does not move: one of a window that left the direct way, one
+/// on the card, a hot one) is likely still there, and each try keeps the heap's free tiles from
+/// everybody for [`DRAIN_LOOKS`] looks.
+const DRAIN_AGAIN_TENTHS: u32 = 3000;
+// (Longer than the rest between two tries, or it would change nothing.)
+const _: () = assert!(DRAIN_AGAIN_TENTHS > DRAIN_REST_TENTHS);
+
+/// Whether a heap given up at `given_up` may be chosen again at `now` ([`tenths`], which wraps).
+fn drain_again(given_up: Option<u32>, now: u32) -> bool {
+    given_up.is_none_or(|at| now.wrapping_sub(at) >= DRAIN_AGAIN_TENTHS)
+}
+
+/// Tests: the rest after a heap went back or was given up is over now.
+#[cfg(test)]
+pub(crate) fn drain_rest_over() {
+    DRAIN_REST.store(tenths(), Ordering::Relaxed);
+}
+
 /// [`drain`]: the place of the heap being emptied now.
 pub(crate) fn draining() -> Option<usize> {
     match DRAINING.load(Ordering::Relaxed) {
@@ -825,7 +847,8 @@ pub(crate) fn draining() -> Option<usize> {
 
 /// [`drain`], at a look (`crate::shadow` `paged_dead_sweep`): the heap being emptied, chosen
 /// here when there is none ([`drain_choice`]) and the rest is over. A heap not empty after
-/// [`DRAIN_LOOKS`] looks is left as it is.
+/// [`DRAIN_LOOKS`] looks is left as it is, and not chosen again for [`DRAIN_AGAIN_TENTHS`]: the
+/// choice had no memory of it, and took the same heap again after every rest.
 pub(crate) fn drain_pick() -> Option<usize> {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let now = tenths();
@@ -837,6 +860,7 @@ pub(crate) fn drain_pick() -> Option<usize> {
             }
             Some(h) => {
                 h.draining = 0;
+                h.given_up = Some(now);
                 #[cfg(feature = "diagnostics")]
                 DRAINED[2].fetch_add(1, Ordering::Relaxed);
             }
@@ -861,17 +885,20 @@ pub(crate) fn drain_pick() -> Option<usize> {
     }
     let heaps: Vec<(usize, u32)> =
         pool.iter().enumerate().filter_map(|(at, h)| h.as_ref().filter(|h| !h.card && h.cpu != 0).map(|h| (at, h.free_tiles()))).collect();
-    let place = drain_choice(&heaps)?;
+    let given_up: Vec<usize> =
+        pool.iter().enumerate().filter_map(|(at, h)| h.as_ref().filter(|h| !drain_again(h.given_up, now)).map(|_| at)).collect();
+    let place = drain_choice(&heaps, &given_up)?;
     pool[place].as_mut()?.draining = 1;
     DRAINING.store(place, Ordering::Relaxed);
     Some(place)
 }
 
 /// Of heaps (place, free tiles), the one to empty: the one with the most free tiles (the lowest
-/// place of them), if it has tiles in use and the others' free tiles hold them and
-/// [`DRAIN_SPARE`] more.
-fn drain_choice(heaps: &[(usize, u32)]) -> Option<usize> {
-    let &(place, free) = heaps.iter().max_by_key(|&&(at, free)| (free, std::cmp::Reverse(at)))?;
+/// place of them) among those not in `given_up` (places given up lately, [`drain_again`]), if it
+/// has tiles in use and the others' free tiles hold them and [`DRAIN_SPARE`] more. A heap given
+/// up still counts as room for the others' tiles.
+fn drain_choice(heaps: &[(usize, u32)], given_up: &[usize]) -> Option<usize> {
+    let &(place, free) = heaps.iter().filter(|h| !given_up.contains(&h.0)).max_by_key(|&&(at, free)| (free, std::cmp::Reverse(at)))?;
     let used = HEAP_TILES - free;
     let others: u32 = heaps.iter().filter(|h| h.0 != place).map(|h| h.1).sum();
     (used > 0 && others >= used + DRAIN_SPARE).then_some(place)
@@ -3326,16 +3353,36 @@ uint4 main(float4 position : SV_Position, nointerpolation uint4 word : WORD) : S
     #[test]
     fn the_emptiest_heap_is_emptied_when_the_others_have_room() {
         let full = HEAP_TILES;
-        assert_eq!(drain_choice(&[]), None);
-        assert_eq!(drain_choice(&[(0, 1000)]), None, "a lone heap stays");
-        assert_eq!(drain_choice(&[(0, 1000), (1, 948)]), Some(0), "24 tiles in use, 948 free elsewhere");
-        assert_eq!(drain_choice(&[(0, 948), (1, 1000)]), Some(1));
-        assert_eq!(drain_choice(&[(3, 700), (5, 700)]), Some(3), "the lowest place of equals");
-        assert_eq!(drain_choice(&[(0, 500), (1, 400)]), None, "524 tiles in use, 400 free elsewhere");
-        assert_eq!(drain_choice(&[(0, 1000), (1, 24 + DRAIN_SPARE - 1)]), None, "one tile short of the spare");
-        assert_eq!(drain_choice(&[(0, 1000), (1, 24 + DRAIN_SPARE)]), Some(0));
-        assert_eq!(drain_choice(&[(0, full), (1, 900)]), None, "nothing in use: nothing to move");
-        assert_eq!(drain_choice(&[(0, 100), (1, 400), (2, 900), (3, 0)]), Some(2));
+        assert_eq!(drain_choice(&[], &[]), None);
+        assert_eq!(drain_choice(&[(0, 1000)], &[]), None, "a lone heap stays");
+        assert_eq!(drain_choice(&[(0, 1000), (1, 948)], &[]), Some(0), "24 tiles in use, 948 free elsewhere");
+        assert_eq!(drain_choice(&[(0, 948), (1, 1000)], &[]), Some(1));
+        assert_eq!(drain_choice(&[(3, 700), (5, 700)], &[]), Some(3), "the lowest place of equals");
+        assert_eq!(drain_choice(&[(0, 500), (1, 400)], &[]), None, "524 tiles in use, 400 free elsewhere");
+        assert_eq!(drain_choice(&[(0, 1000), (1, 24 + DRAIN_SPARE - 1)], &[]), None, "one tile short of the spare");
+        assert_eq!(drain_choice(&[(0, 1000), (1, 24 + DRAIN_SPARE)], &[]), Some(0));
+        assert_eq!(drain_choice(&[(0, full), (1, 900)], &[]), None, "nothing in use: nothing to move");
+        assert_eq!(drain_choice(&[(0, 100), (1, 400), (2, 900), (3, 0)], &[]), Some(2));
+    }
+
+    /// [`drain`]: a heap given up is not chosen again for [`DRAIN_AGAIN_TENTHS`]; the next
+    /// emptiest is, if the room is there; the heap given up still counts as room.
+    #[test]
+    fn a_heap_given_up_is_not_chosen_again_for_a_while() {
+        assert_eq!(drain_choice(&[(0, 1000), (1, 948)], &[0]), Some(1), "the next emptiest: 76 tiles in use, 1000 free in the heap given up");
+        assert_eq!(drain_choice(&[(0, 1000), (1, 948)], &[0, 1]), None, "both given up");
+        assert_eq!(drain_choice(&[(0, 1000)], &[0]), None);
+        assert_eq!(drain_choice(&[(0, 1000), (1, 100)], &[0]), None, "924 tiles in use, 1000 free elsewhere: no spare");
+        assert_eq!(drain_choice(&[(0, 1000), (1, 948), (2, 900)], &[1]), Some(0), "one given up that is not the emptiest changes nothing");
+        assert_eq!(drain_choice(&[(0, 1000), (1, 948)], &[7]), Some(0), "a place that is no heap's");
+        // The time: never given up, just given up, one tenth short, the time over, and across
+        // the wrap of the clock.
+        assert!(drain_again(None, 0));
+        assert!(!drain_again(Some(500), 500));
+        assert!(!drain_again(Some(500), 500 + DRAIN_AGAIN_TENTHS - 1));
+        assert!(drain_again(Some(500), 500 + DRAIN_AGAIN_TENTHS));
+        assert!(!drain_again(Some(u32::MAX - 10), 20));
+        assert!(drain_again(Some(u32::MAX - 10), DRAIN_AGAIN_TENTHS - 11));
     }
 
     /// Mode 3's bookkeeping, on the CPU: bytes freed under tiles with memory are counted (they keep

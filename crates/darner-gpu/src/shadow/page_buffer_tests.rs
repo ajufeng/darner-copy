@@ -773,6 +773,114 @@ fn the_emptiest_heap_of_the_pool_is_emptied_and_goes_back_in_mode_three() {
     unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
 }
 
+/// `DARNER_PAGE_DRAIN`, a heap that cannot get empty, on the card `DARNER_ADAPTER` names: two
+/// windows written straight in fill a heap of the pool and start a second; the first window goes
+/// and the other leaves the direct way (as when a shader write is declared for it), so its tiles
+/// do not move. The heap chosen is given up after its looks with every tile where it was; after
+/// the rest it is not chosen again: the other heap is, and is given up in turn; then none is.
+/// The window reads title memory throughout. Run with `DARNER_PAGE_BUFFERS=3` and
+/// `DARNER_PAGE_DRAIN=1` (else skipped).
+#[test]
+#[ignore = "on the card DARNER_ADAPTER names, with DARNER_PAGE_BUFFERS=3 and DARNER_PAGE_DRAIN=1: run it by name with --ignored --nocapture"]
+fn a_heap_that_cannot_be_emptied_is_given_up_and_not_chosen_again_in_mode_three() {
+    use crate::pagebuf::STATS;
+    const BIG: usize = 1000 * TILE;
+    const SMALL: usize = 100 * TILE;
+    let Some(host) = crate::pagebuf::test_card() else {
+        return;
+    };
+    if !crate::pagebuf::drain() || !crate::pagebuf::three() || !super::cards() || !host.card_ready() || crate::pagebuf::tier(&host.device) < 2 {
+        eprintln!("not DARNER_PAGE_BUFFERS=3 with DARNER_PAGE_DRAIN=1 on an adapter of tiled resources tier 2, or no copies with two sides; skipped");
+        return;
+    }
+    // SAFETY: fresh zeroed pages of the test's own, freed at the end.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), BIG + SMALL, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+    assert_ne!(base, 0);
+    // SAFETY: the test's pages; no list is in the air between the submissions.
+    let title = |at: usize, len: usize| unsafe { std::slice::from_raw_parts_mut((base + at) as *mut u8, len) };
+    let heaps = || STATS[5].load(Ordering::Relaxed) >> 20;
+    let (big, big_paged) = direct_window(host, base, BIG);
+    let (small, paged) = direct_window(host, base + BIG, SMALL);
+    let big_back = host.read_back_buffer(BIG as u64).expect("readback");
+    let readback = host.read_back_buffer(SMALL as u64).expect("readback");
+    let equal = |card: &[u8], step: &str| {
+        assert_eq!(first_difference(card, title(BIG, SMALL)), None, "{step}: the card's side is title memory");
+    };
+    // A look, as the frame's: the heap being emptied after it.
+    let look = || {
+        super::paged_dead_sweep(30);
+        crate::pagebuf::draining()
+    };
+    // Looks until the heap being emptied is given up; how many it took.
+    let give_up = |step: &str| {
+        let mut looks = 0;
+        while look().is_some() {
+            looks += 1;
+            assert!(looks < 1000, "{step}: never given up");
+        }
+        looks
+    };
+
+    // 1. Both windows hold bytes in every tile: the first heap is full, the second is begun.
+    for tile in 0..1100usize {
+        title(tile * TILE + 64, 8).copy_from_slice(&[tile as u8, (tile >> 8) as u8, 2, 3, 4, 5, 6, 7]);
+    }
+    copy_out(host, &big, &big_back, BIG, true, "the big window");
+    let card = copy_out(host, &small, &readback, SMALL, true, "the small window");
+    equal(&card, "the small window");
+    assert_eq!(heaps(), 128, "two heaps in the PC's memory");
+
+    // 2. The big window goes; the small one leaves the direct way: its tiles stay where they are.
+    drop(big);
+    drop(big_paged);
+    for _ in 0..200 {
+        copy_out(host, &small, &readback, SMALL, false, "submissions for the big window's tiles");
+    }
+    small.end_direct();
+    assert!(!paged.is_direct());
+    let card = copy_out(host, &small, &readback, SMALL, true, "a copy with two sides");
+    equal(&card, "a copy with two sides");
+    let before: Vec<usize> = (0..100).map(|tile| paged.cpu_of(tile)).collect();
+    assert_eq!(crate::pagebuf::draining(), None);
+
+    // 3. A heap is chosen; no tile of it moves; it is given up after its looks.
+    let first = look().expect("a heap is being emptied");
+    assert!(!paged.drain_due(first), "a window that left the direct way moves no tile");
+    let card = copy_out(host, &small, &readback, SMALL, true, "a send while the heap is being emptied");
+    equal(&card, "a send while the heap is being emptied");
+    let looks = give_up("the first heap");
+    assert!(looks > 1, "given up after several looks, not at once ({looks})");
+    assert_eq!(heaps(), 128, "both heaps stay");
+    assert_eq!((0..100).map(|tile| paged.cpu_of(tile)).collect::<Vec<_>>(), before, "no tile moved");
+
+    // 4. After the rest the heap given up is not chosen again: the other one is, and is given up
+    // in turn (the window's tiles there do not move either).
+    crate::pagebuf::drain_rest_over();
+    let second = look().expect("the other heap is being emptied");
+    assert_ne!(second, first, "the heap given up is not chosen again");
+    give_up("the second heap");
+
+    // 5. Both were given up: none is chosen, look after look.
+    crate::pagebuf::drain_rest_over();
+    for _ in 0..5 {
+        assert_eq!(look(), None, "no heap is chosen while both were given up lately");
+    }
+    assert_eq!(heaps(), 128);
+    assert_eq!((0..100).map(|tile| paged.cpu_of(tile)).collect::<Vec<_>>(), before, "no tile moved");
+
+    // 6. The window is written and read as before.
+    for tile in 0..100usize {
+        title(BIG + tile * TILE + 4096, 4).copy_from_slice(&[0xc0, tile as u8, 2, 3]);
+    }
+    let card = copy_out(host, &small, &readback, SMALL, true, "written after the heaps were given up");
+    equal(&card, "written after the heaps were given up");
+
+    eprintln!("{}", crate::pagebuf::line());
+    drop(small);
+    // SAFETY: the test's pages; every list has run.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+}
+
 /// The card's side of `shadow`, whole, read on the card with nothing refreshed or sent for it
 /// (no title byte goes in first): what shaders see through its tile mappings now.
 fn read_card(host: &crate::host::Host, shadow: &Arc<Shadow>, readback: &ID3D12Resource, step: &str) -> Vec<u8> {
