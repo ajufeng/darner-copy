@@ -23143,7 +23143,12 @@ mod refresh_tests {
             // Ends in the middle of pages.
             let (at, len) = (region + 500, 5 * PAGE);
             let look = |expected: bool, what: &str| {
-                let _one = one_submission();
+                // The watch journal's test lock, not `one_submission`'s: the tests of
+                // `watch::` that ask hold only that one, so with the other this asking and
+                // theirs ended each other's. Every test that holds `one_submission`'s
+                // holds this one too while it asks, so this one keeps those out as well,
+                // and a test that holds one lock is in no order of two.
+                let _view = crate::watch::one_view_test();
                 // The submission's one asking, which takes two ranges. (Again
                 // if a submission of another test ended it.)
                 let mut known = false;
