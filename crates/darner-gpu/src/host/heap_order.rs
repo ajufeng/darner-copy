@@ -19,9 +19,10 @@
 //! (`crate::texture::hoist`): a pass opens it before it marks the frame's
 //! pass done and holds it until its refreshes are queued (on the thread that
 //! does the pass aside, `crate::host::aside`); a list can only skip the pass
-//! after that mark, and is translated whole before it is submitted, so its
-//! submission waits for the pass (at most `DARNER_THIN_UPLOAD_WAIT_US`) and
-//! claims its refreshes ahead of it. The pass's own list keeps its steps:
+//! after that mark, and is translated whole before it is submitted. Its close
+//! mark bounds which passes it can wait for (at most `DARNER_THIN_UPLOAD_WAIT_US`).
+//! The submission claims the queued refreshes ahead of its lists. The pass's
+//! own list keeps its steps:
 //! claimed by an earlier submission, they run twice (only pages written
 //! since are copied again where memory is write-watched).
 
@@ -65,6 +66,11 @@ pub(crate) fn open() -> Open<'static, Pass> {
     QUEUED.open_detached()
 }
 
+/// Passes opened so far, recorded when a list closes after skipping a pass.
+pub(crate) fn opened() -> u64 {
+    QUEUED.opened()
+}
+
 /// Counts since the last five-second line: passes queued, their ranges,
 /// passes claimed, ranges claimed, bytes of them, takes that waited, wait
 /// µs, longest wait µs, timeouts.
@@ -97,14 +103,19 @@ fn steps(passes: &[Pass]) -> (Vec<Step>, u64) {
 
 /// At a submission, under its lock, before anything looks at its steps:
 /// what passes queued goes in front of `first`'s steps. Only when one of its
-/// lists `skipped` the frame's pass does it wait for the passes still open;
-/// else it takes what is queued, and the open passes stay for the next
-/// take. Every submission waited: pmfwiw's RTX 4070 Ti, .03 against the
+/// lists skipped the frame's pass does it wait for open passes through that
+/// list's close mark. For a list with no close mark, wait for the whole epoch.
+/// A submission with no skipped passes takes what is queued.
+/// When every submission waited, pmfwiw's RTX 4070 Ti ran .03 against the
 /// release, 63 ms a second, 3.2 ms a frame under the submission lock, the
 /// title 4.8 ms a frame longer at presents, five times as many frames over
 /// 50 ms ("feels heavy" at the same frame rate).
-pub(crate) fn take_into(first: &HostList, skipped: bool) {
-    let taken = if skipped { QUEUED.take(crate::texture::hoist::wait_limit()) } else { QUEUED.take_queued() };
+pub(crate) fn take_into(first: &HostList, before: Option<u64>) {
+    let taken = match before {
+        Some(u64::MAX) => QUEUED.take(crate::texture::hoist::wait_limit()),
+        Some(mark) => QUEUED.take_before(mark, crate::texture::hoist::wait_limit()),
+        None => QUEUED.take_queued(),
+    };
     let us = taken.waited.as_micros() as u64;
     if us > 0 {
         STATS[5].fetch_add(1, Ordering::Relaxed);
