@@ -4,15 +4,19 @@
 #   .\scripts\pgo.ps1 instrument
 #       builds target\release\darner.exe so that it counts what runs (it is much slower while it counts).
 #   then play or bench that exe with DARNER_EXIT_AFTER_WORLD_S=<seconds> set, once or several times
-#   (scripts\play-nvidia.ps1 starts it with -Build release; without that it starts the fast build):
+#   (start darner.exe itself: build-darner.ps1 -Build release runs cargo first, which builds the plain exe again):
 #       the profile is written when the program ends by that switch, and only then (closing the window
 #       writes none). Every run adds to the same profile, so a second scene widens it.
 #   .\scripts\pgo.ps1 use
 #       merges the profile and builds target\release\darner.exe with it. This build's last step works on one
-#       core for 45 to 70 minutes (the plain release build takes about six). If it is done in minutes, the
+#       core for 45 to 70 minutes (the plain release build takes 10-15). If it is done in minutes, the
 #       profile did not apply.
 #
-# The exe built with the profile is likewise the one -Build release starts.
+# scripts\build-darner.ps1 -Build fullrelease does all three, stage 1 in target\pgo-stage1 and stage 2 in
+# target\fullrelease (one -TargetDir each, so neither rebuilds what the other made), over two stages: the first is the
+# instrumented run (it ends itself 300 s after the world is first drawn), the next builds with the profile and
+# plays. Delete target\pgo-data to record a new profile.
+# An exe built here with the profile in target\release is replaced at the next build-darner.ps1 -Build release.
 # A later plain `cargo build --release --locked -p darner` gives the plain exe back. The profile stays usable
 # after small source changes (a function that changed loses its counts, with a warning), not after large ones.
 #
@@ -49,7 +53,7 @@ try {
         # (The build's own tools were instrumented too and wrote profiles of themselves.)
         Get-ChildItem $Data -Filter '*.profraw' | Remove-Item -Force
         "instrumented: $exe"
-        'now run it (play-nvidia.ps1 -Build release) with DARNER_EXIT_AFTER_WORLD_S=<seconds> set, then: .\scripts\pgo.ps1 use'
+        "now run $exe with DARNER_EXIT_AFTER_WORLD_S=<seconds> set, then: .\scripts\pgo.ps1 use"
     }
     else {
         $raw = @(Get-ChildItem $Data -Filter '*.profraw')
@@ -68,9 +72,16 @@ try {
         }
         if (-not $profdata) { throw 'no llvm-profdata: rustup component add llvm-tools' }
         $merged = Join-Path $Data 'merged.profdata'
-        & $profdata merge -o $merged @($raw.FullName)
-        if ($LASTEXITCODE -ne 0) { throw "merging the profile failed ($LASTEXITCODE), with $profdata" }
-        "merged $($raw.Count) profile file(s) with $profdata"
+        # Merged again only when a run added to the profile: build-darner.ps1 -Build fullrelease comes here at
+        # every start, and a merged file written again could cost the 45 to 70 minute build once more.
+        $newest = ($raw | Measure-Object LastWriteTimeUtc -Maximum).Maximum
+        if ((Test-Path $merged) -and (Get-Item $merged).LastWriteTimeUtc -ge $newest) {
+            "the profile is merged already ($merged)"
+        } else {
+            & $profdata merge -o $merged @($raw.FullName)
+            if ($LASTEXITCODE -ne 0) { throw "merging the profile failed ($LASTEXITCODE), with $profdata" }
+            "merged $($raw.Count) profile file(s) with $profdata"
+        }
         $env:RUSTFLAGS = "-Cprofile-use=$merged"
         & cargo @build
         if ($LASTEXITCODE -ne 0) { throw "the build with the profile failed ($LASTEXITCODE)" }

@@ -19040,28 +19040,93 @@ fn exit_after_world() {
     let Some(after_s) = *AFTER_S.get_or_init(|| std::env::var("DARNER_EXIT_AFTER_WORLD_S").ok().and_then(|v| v.trim().parse().ok())) else {
         return;
     };
-    let Some(since) = crate::world_since() else { return };
-    if since.elapsed().as_secs() >= after_s {
-        tracing::info!(after_s, "ending the process {after_s} s after the world was first drawn (DARNER_EXIT_AFTER_WORLD_S)");
-        // The instrumented build of profile-guided optimisation (`scripts\pgo.ps1 instrument`:
-        // `-Cprofile-generate --cfg darner_pgo_gen`) writes its profile here: the profile
-        // runtime writes it from an atexit handler, and `std::process::exit` is ExitProcess
-        // on Windows, which runs none. A cfg and not a cargo feature, as a feature changes
-        // the crates' symbol names and the profile is matched by them. Without
-        // `-Cprofile-generate` a build with the cfg does not link (the writer is not there).
-        #[cfg(darner_pgo_gen)]
-        {
-            unsafe extern "C" {
-                fn __llvm_profile_write_file() -> i32;
-            }
-            // SAFETY: the profile runtime's own writer, which takes no arguments and may be
-            // called at any time.
-            let failed = unsafe { __llvm_profile_write_file() };
-            tracing::info!(failed, "instrumented build: the profile was written (0) or not (anything else)");
+    // The exit countdown, in the log and the console is output every 30 s
+    // and every second of the last 10
+    static SAID: AtomicU64 = AtomicU64::new(u64::MAX);
+    let Some(since) = crate::world_since() else {
+        if SAID.compare_exchange(u64::MAX, u64::MAX - 1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            tracing::info!(after_s, "scheduled exit {after_s} s after the world is first drawn (DARNER_EXIT_AFTER_WORLD_S): the countdown starts there");
         }
+        return;
+    };
+    let left = after_s.saturating_sub(since.elapsed().as_secs());
+    if left > 0 && countdown_says(SAID.load(Ordering::Relaxed), left) {
+        SAID.store(left, Ordering::Relaxed);
+        tracing::info!(left, "scheduled exit in {left} s (DARNER_EXIT_AFTER_WORLD_S)");
+    }
+    if left == 0 {
+        tracing::info!(after_s, "ending the process {after_s} s after the world was first drawn (DARNER_EXIT_AFTER_WORLD_S)");
+        pgo_write_profile();
         // (The log writer drains and flushes in this time.)
         std::thread::sleep(std::time::Duration::from_millis(400));
         std::process::exit(0);
+    }
+}
+
+/// The instrumented build of profile-guided optimisation (`scripts\pgo.ps1 instrument`:
+/// `-Cprofile-generate --cfg darner_pgo_gen`) writes its profile here, when
+/// [`exit_after_world`] ends the process: the profile runtime writes it from an atexit
+/// handler, and `std::process::exit` is ExitProcess on Windows, which runs none. A cfg and
+/// not a cargo feature, as a feature changes the crates' symbol names and the profile is
+/// matched by them. Without `-Cprofile-generate` a build with the cfg does not link (the
+/// writer is not there). Nothing in other builds.
+///
+/// A function of its own, never inlined: with the cfg block inside `exit_after_world`, which
+/// is inlined into `Meter::frame`, that function's code differed between the instrumented
+/// build and the one using its profile, and every build with the profile warned "function
+/// control flow change detected (hash mismatch)" for `Meter::frame`, with no source changed
+/// (2026-12-04). Now only this function differs, and its warning is expected.
+#[inline(never)]
+#[cold]
+fn pgo_write_profile() {
+    #[cfg(darner_pgo_gen)]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: the profile runtime's own writer, which takes no arguments and may be
+        // called at any time.
+        let failed = unsafe { __llvm_profile_write_file() };
+        tracing::info!(failed, "instrumented build: the profile was written (0) or not (anything else)");
+    }
+}
+
+/// Whether the countdown of [`exit_after_world`] says `left` seconds, having last said `said`
+/// (`u64::MAX` or `u64::MAX - 1`: nothing of the count yet): its first second, then each 30 s
+/// mark it reaches, then every second of the last 10. The check runs about once a second but
+/// not on the second, so a mark is said at the first look at or below it.
+fn countdown_says(said: u64, left: u64) -> bool {
+    said >= u64::MAX - 1 || left < said && (left <= 10 || left.div_ceil(30) < said.div_ceil(30))
+}
+
+#[cfg(test)]
+mod countdown_tests {
+    use super::countdown_says;
+
+    /// The lines a 300 s countdown looked at once a second, and at 1.3 s steps (frames slower
+    /// than a second skip seconds), says.
+    #[test]
+    fn every_30_seconds_then_each_of_the_last_10() {
+        for step_ms in [1000_u64, 1300] {
+            let mut said = u64::MAX;
+            let mut lines = Vec::new();
+            let mut t_ms = 0;
+            while t_ms < 300_000 {
+                let left = 300 - t_ms / 1000;
+                if countdown_says(said, left) {
+                    said = left;
+                    lines.push(left);
+                }
+                t_ms += step_ms;
+            }
+            assert_eq!(lines[0], 300, "{step_ms}: {lines:?}");
+            for mark in [270, 240, 210, 180, 150, 120, 90, 60, 30] {
+                assert!(lines.iter().any(|&l| l <= mark && l > mark - 2), "{step_ms}: no line at {mark}: {lines:?}");
+            }
+            let tail: Vec<_> = lines.iter().copied().filter(|&l| l <= 10).collect();
+            assert!(tail.len() >= 7 && tail.windows(2).all(|w| w[1] < w[0]), "{step_ms}: {lines:?}");
+            assert!(lines.len() <= 22, "{step_ms}: too many lines: {lines:?}");
+        }
     }
 }
 

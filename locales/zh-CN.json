@@ -102,7 +102,7 @@
     "launcher.batch.game_missing": "请将 DARNER_GAME_DIR 设为你自己的游戏目录，其中必须包含 game_scarlett_master.exe。",
     "launcher.batch.runner_missing": "请解压 Windows 发布版，或运行 cargo build --release --locked -p darner。",
     "launcher.batch.usage": "用法：Play-Darner.cmd [pareto-residency] [-Language LANG]",
-    "launcher.build.building": "正在构建 Darner，首次构建需要几分钟……",
+    "launcher.build.building": "正在构建 Darner……",
     "launcher.build.output_missing": "构建未生成 {0}。",
     "launcher.build.rust_missing": "缺少 {0}，且没有用于构建的 Cargo。请按 README 安装 Rust 后重试。",
     "launcher.file_missing": "找不到 {0}。",

@@ -98,7 +98,7 @@ in a run of yours (`scripts\pgo.ps1`; its header has the three steps and how lon
 ## Run
 
 ```powershell
-.\scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+.\scripts\build-darner.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
 
 | Option | What |
@@ -131,7 +131,7 @@ The NVIDIA driver keeps its compiled pipelines **per program path**: a build run
 ## Switches worth knowing
 
 Every `DARNER_...` switch is described in a comment where the code reads it. The launcher's full set is in
-`scripts/play-nvidia.ps1`; these are the ones Darner added or changed:
+`scripts/build-darner.ps1`; these are the ones Darner added or changed:
 
 | Switch | Launcher | What |
 |---|---|---|

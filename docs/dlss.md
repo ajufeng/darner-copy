@@ -339,7 +339,7 @@ NVIDIA's place: Streamline then reports DLSS Frame Generation as supported, and
 the mod makes the frames itself (FSR 3.1 based), so the F1 menu's 2X to 6X run
 on an RTX 20 or 30. NVIDIA does not support this. Tried: DLSS Enabler 4.9.0 on
 an RTX 2080 8 GB, driver 621.40, Windows 11, with the script launcher
-(`PLAY_FRAMEGEN.cmd`, `scripts\play-nvidia.ps1`).
+(`PLAY_FRAMEGEN.cmd`, `scripts\build-darner.ps1`).
 
 1. Its `version.dll` goes beside `target\release\darner.exe` as `winmm.dll`:
    darner.exe imports `winmm.dll`, not `version.dll`, so a `version.dll` there

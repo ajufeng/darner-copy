@@ -4273,6 +4273,28 @@ mod host {
         if from_world { world } else { Some(start) }
     }
 
+    /// `DARNER_KEYS_UNTIL=world`: `DARNER_KEYS` presses nothing from the
+    /// world's first frame on (`darner_gpu::world_since`). For keys that only
+    /// pass the start screens: the profile run of `build-darner.ps1 -Build
+    /// fullrelease` presses Enter (A) every few seconds to get to the world
+    /// unattended, and A kept pressed in the world skips cutscenes and talks
+    /// to people (2026-12-04). `DARNER_KEYS_FILE` is not stopped.
+    fn until_world() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("DARNER_KEYS_UNTIL").is_ok_and(|v| v.trim().eq_ignore_ascii_case("world"));
+            if on {
+                tracing::info!("scripted keys stop at the world's first frame (DARNER_KEYS_UNTIL=world)");
+            }
+            on
+        })
+    }
+
+    /// Whether [`until_world`] has ended the `DARNER_KEYS` list.
+    fn script_ended(world: Option<Instant>, until_world: bool) -> bool {
+        until_world && world.is_some()
+    }
+
     /// Debugging aid: `DARNER_KEYS=<seconds>:<key>,...` holds each key for
     /// 0.2 s that long after input starts (`<from>-<to>:<key>`: all that
     /// time; with `DARNER_KEYS_FROM=world`, after the world's first frame),
@@ -4295,7 +4317,9 @@ mod host {
             (Instant::now(), keys.collect())
         });
         let (start, keys) = &*SCRIPT;
-        let mut down: Vec<u8> = match script_base(*start, darner_gpu::world_since(), from_world()) {
+        let world = darner_gpu::world_since();
+        let base = if script_ended(world, until_world()) { None } else { script_base(*start, world, from_world()) };
+        let mut down: Vec<u8> = match base {
             Some(base) => {
                 let now = base.elapsed();
                 keys.iter().filter(|&&(from, to, _)| (from..to).contains(&now)).map(|&(_, _, vk)| vk).collect()
@@ -4411,6 +4435,17 @@ mod host {
         assert_eq!(script_base(t, Some(world), false), Some(t));
         assert_eq!(script_base(t, None, true), None);
         assert_eq!(script_base(t, Some(world), true), Some(world));
+    }
+
+    #[test]
+    fn keys_until_the_world() {
+        let world = Instant::now();
+        // DARNER_KEYS_UNTIL=world: the list runs until the world's first frame, and not after.
+        assert!(!script_ended(None, true));
+        assert!(script_ended(Some(world), true));
+        // Not set: the world changes nothing.
+        assert!(!script_ended(None, false));
+        assert!(!script_ended(Some(world), false));
     }
 
     /// The foreground window is one of ours (the title's or our fallback).

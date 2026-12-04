@@ -130,7 +130,7 @@ cargo xtask install-hooks     # git config core.hooksPath .githooks
 
 Narrower checks while iterating: `cargo test -p darner-shader --lib`, `cargo test -p darner-gpu`, `cargo clippy -p darner-gpu --all-targets -- -D warnings`. There is **no `cargo fmt` gate** anywhere (CI, hook, docs), and the tree is far from rustfmt-clean: `cargo fmt --all -- --check` reports 3777 diff hunks, starting in `apps/darner/src/main.rs:73`. Never run `cargo fmt` here, and do not reformat lines you did not otherwise change.
 
-Running a title: `darner run <exe> --console series-s|series-x --execute`, or the launchers `scripts\play-nvidia.ps1 -Exe <exe>` and `PLAY_FRAMEGEN.cmd`.
+Running a title: `darner run <exe> --console series-s|series-x --execute`, or the launchers `scripts\build-darner.ps1 -Exe <exe>` and `PLAY_FRAMEGEN.cmd`.
 
 ## Code Conventions & Common Patterns
 

@@ -1,21 +1,23 @@
-# Starts your own copy of the title on Darner with the settings tested on an RTX 4070 SUPER (Series X profile,
-# 2560x1440 output, DLSS Quality when NVIDIA Streamline is set up).
+# This script allows you to build your own darner.exe
 #
-#   .\scripts\play-nvidia.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
-#   .\scripts\play-nvidia.ps1 -Exe ... -Dlss off            the title's own upscaling, no DLSS
-#   .\scripts\play-nvidia.ps1 -Exe ... -Dlss balanced -FrameGen
-#   .\scripts\play-nvidia.ps1 -Exe ... -SeriesS             Series S profile (1280x720 inside, faster, softer)
-#   .\scripts\play-nvidia.ps1 -Exe ... -Build release       the fully optimised build (more than 10 min to build; for performance tests)
-#   .\scripts\play-nvidia.ps1 -Exe ... -Build diag          diagnostics build (slower; captures, timelines)
-#   .\scripts\play-nvidia.ps1 -Exe ... -FrameGen -ForceMfg   3x DLSS frame generation on an RTX 40 through MFG Unlocker (a mod)
-#   .\scripts\play-nvidia.ps1 -Exe ... -FgType fsr4 -FrameGen   AMD FSR 4 upscaling (quality) and FSR 4 frame generation (experimental)
-#   .\scripts\play-nvidia.ps1 -Exe ... -WarmUsed            warm pipelines seen in earlier runs, then exit
-#   .\scripts\play-nvidia.ps1 -Exe ... -More @{DARNER_AMBIENT_SPECULAR='0'}   add or override switches
-#   .\scripts\play-nvidia.ps1 -Exe ... -Preload             every shader and pipeline made first, with a progress
+#   .\scripts\build-darner.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
+#   .\scripts\build-darner.ps1 -Exe ... -Dlss off            the title's own upscaling, no DLSS
+#   .\scripts\build-darner.ps1 -Exe ... -Dlss balanced -FrameGen
+#   .\scripts\build-darner.ps1 -Exe ... -SeriesS             Series S profile (1280x720 inside, faster, softer)
+#   .\scripts\build-darner.ps1 -Exe ... -Build fast          Default - Rapidly builds the exe, with a noticable loss of performance.
+#   .\scripts\build-darner.ps1 -Exe ... -Build release       the optimised build (10-15 minutes to build)
+#   .\scripts\build-darner.ps1 -Exe ... -Build fullrelease   Build a full release (two stages, about 1 hour)
+#   .\scripts\build-darner.ps1 -Exe ... -Build fullrelease -Rebuild   the same from stage 1 again: the profile and exe deleted first
+#   .\scripts\build-darner.ps1 -Exe ... -Build diag          diagnostics build (slower; captures, timelines)
+#   .\scripts\build-darner.ps1 -Exe ... -FrameGen -ForceMfg   3x DLSS frame generation on an RTX 40 through MFG Unlocker (a mod)
+#   .\scripts\build-darner.ps1 -Exe ... -FgType fsr4 -FrameGen   AMD FSR 4 upscaling (quality) and FSR 4 frame generation (experimental)
+#   .\scripts\build-darner.ps1 -Exe ... -WarmUsed            warm pipelines seen in earlier runs, then exit
+#   .\scripts\build-darner.ps1 -Exe ... -More @{DARNER_AMBIENT_SPECULAR='0'}   add or override switches
+#   .\scripts\build-darner.ps1 -Exe ... -Preload             every shader and pipeline made first, with a progress
 #                                                             window over the title's splash screen (-Splash <file or
 #                                                             URL> for another picture, -NoPreloadWindow for none)
-#   .\scripts\play-nvidia.ps1 -Exe ... -Dlss off -NoMenu    as asked here, whatever the F1 menu saved (measuring runs)
-#   .\scripts\play-nvidia.ps1 -Exe ... -More DARNER_AMBIENT_SPECULAR=0     the same where a hashtable
+#   .\scripts\build-darner.ps1 -Exe ... -Dlss off -NoMenu    as asked here, whatever the F1 menu saved (measuring runs)
+#   .\scripts\build-darner.ps1 -Exe ... -More DARNER_AMBIENT_SPECULAR=0     the same where a hashtable
 #       cannot be written (Steam's launch options); several pairs, comma-separated, in one -More
 #
 # In the game, F1 opens a settings menu (arrow keys pick and change, Enter does it). What it saves goes to
@@ -27,8 +29,14 @@
 param(
     [Parameter(Mandatory)][string]$Exe,
     # fast (the default): the fast build in target\fast, roughly 3 minutes from an empty build, but not optimised
-    # as one unit; release: the fully optimised one, more than 10 minutes to build, for performance tests.
-    [ValidateSet('diag', 'fast', 'release')][string]$Build = 'fast',
+    # as one unit; release: the fully optimised one, 10-15 minutes to build, for performance tests;
+    # fullrelease: release with profile-guided optimisation (scripts\pgo.ps1) in target\fullrelease, made over two
+    # starts: the first plays an instrumented build that records the profile, the next builds with it.
+    [ValidateSet('diag', 'fast', 'release', 'fullrelease')][string]$Build = 'fast',
+    # The build's darner.exe and darner.pdb deleted before it is built; with fullrelease, also the recorded
+    # profile (target\pgo-data), so stage 1 (the instrumented build and its recorded run) runs again.
+    # Not passed on by the F1 menu's restart.
+    [switch]$Rebuild,
     [switch]$SeriesS,
     # 1440: output and scene 2560x1440 (Series X, the image is patched); 1080to1440: scene 1920x1080 upscaled by
     # the title; 4k: the stock Series X output (3840x2160).
@@ -202,7 +210,7 @@ if ($Dlss -ne 'off' -and $FgType -ne 'fsr4') {
     # NVIDIA's files: where DARNER_STREAMLINE_DIR says, else where Get-NVIDIA-DLSS.cmd puts them, else darner.exe's.
     $sl = if ($env:DARNER_STREAMLINE_DIR) { $env:DARNER_STREAMLINE_DIR } else {
         @((Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'), (Join-Path $darnerHome 'nvidia-sdk\Streamline\bin\x64')) |
-            Where-Object { Test-Path (Join-Path $_ 'sl.interposer.dll') } | Select-Object -First 1
+        Where-Object { Test-Path (Join-Path $_ 'sl.interposer.dll') } | Select-Object -First 1
     }
     if (-not $sl) { $sl = Join-Path $repo 'nvidia-sdk\Streamline\bin\x64' }
     if (Test-Path (Join-Path $sl 'sl.interposer.dll')) {
@@ -219,7 +227,8 @@ if ($Dlss -ne 'off' -and $FgType -ne 'fsr4') {
             # (held back only when a frame-generation backend was made available on this adapter)
             $settings.DARNER_FRAMEGEN_ROOM_RESERVE = '1'
         }
-    } else {
+    }
+    else {
         Write-Host ((Get-DarnerText 'launcher.sdk.nvidia_missing') -f $sl)
         Write-Host (Get-DarnerText 'launcher.sdk.nvidia_fetch')
     }
@@ -227,7 +236,7 @@ if ($Dlss -ne 'off' -and $FgType -ne 'fsr4') {
 # AMD's FidelityFX DLLs: where DARNER_FIDELITYFX_DIR says, else where Get-AMD-FSR.cmd puts them, else darner.exe's.
 $fx = if ($env:DARNER_FIDELITYFX_DIR) { $env:DARNER_FIDELITYFX_DIR } else {
     @((Join-Path $repo 'amd-sdk\FidelityFX\bin'), (Join-Path $darnerHome 'amd-fidelityfx')) |
-        Where-Object { Test-Path (Join-Path $_ 'amd_fidelityfx_framegeneration_dx12.dll') } | Select-Object -First 1
+    Where-Object { Test-Path (Join-Path $_ 'amd_fidelityfx_framegeneration_dx12.dll') } | Select-Object -First 1
 }
 if (-not $fx) { $fx = Join-Path $repo 'amd-sdk\FidelityFX\bin' }
 if (Test-Path -LiteralPath $fx) { $fx = (Resolve-Path -LiteralPath $fx).ProviderPath }
@@ -299,7 +308,8 @@ foreach ($item in $More) {
     foreach ($pair in ("$item" -split ',(?=\s*DARNER_[A-Z0-9_]+\s*=)')) {
         if ($pair -match '^\s*(DARNER_[A-Z0-9_]+)\s*=(.*)$') {
             $moreSettings[$Matches[1]] = $Matches[2].Trim()
-        } elseif ("$pair") {
+        }
+        elseif ("$pair") {
             Write-Host ((Get-DarnerText 'launcher.args.invalid_more') -f $pair)
         }
     }
@@ -349,7 +359,8 @@ if ($SeriesS -and $sOut -in '1440', '4k') {
         if (-not $asked.Contains('DARNER_NATIVE_1440P')) { $settings.DARNER_NATIVE_1440P = '1' }
         if ($sOut -eq '4k' -and -not $asked.Contains('DARNER_NATIVE_SIZE')) { $settings.DARNER_NATIVE_SIZE = '3840x2160' }
         $settings.DARNER_MENU_S_OUT = $sOut
-    } else {
+    }
+    else {
         Write-Host "PICTURE SIZE $sOut needs DLSS on: the game's 1920x1080 this start"
         $settings.DARNER_MENU_S_OUT = ''
     }
@@ -360,7 +371,8 @@ if ($ForceMfg -and $settings.DARNER_DLSS -eq '1') {
     $mfgDll = Join-Path $mfgDir 'MFGUnlocker.dll'
     if (Test-Path -LiteralPath $mfgDll) {
         $settings.DARNER_MFG_UNLOCKER = '1'; $settings.DARNER_MFG_UNLOCKER_DLL = $mfgDll; $settings.DARNER_FORCE_MFG_RTX40 = '1'
-    } else {
+    }
+    else {
         Write-Warning (Get-DarnerText 'launcher.sdk.mfg_missing')
     }
 }
@@ -372,27 +384,151 @@ $settings.DARNER_MENU_FILE = $menuFile
 $settings.DARNER_MENU_PLAY = $MyInvocation.MyCommand.Path
 $settings.DARNER_MENU_CWD = $PWD.ProviderPath
 $settings.DARNER_MENU_ARGS = "-Exe `$env:DARNER_MENU_EXE -Build $Build$(if ($FrameGenReady -and -not $NoFrameGenReady) { ' -FrameGenReady' })$(if ($FixedStep) { ' -FixedStep' })" +
-    $(if ($Splash) { " -Splash '$($Splash -replace "'", "''")'" }) + $(if ($NoPreloadWindow) { ' -NoPreloadWindow' })
+$(if ($Splash) { " -Splash '$($Splash -replace "'", "''")'" }) + $(if ($NoPreloadWindow) { ' -NoPreloadWindow' })
 
-$darner = Join-Path $repo "target\$Build\darner.exe"
-if (-not (Test-Path $darner)) {
-    # Not built yet: built here, once.
-    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Write-Host ((Get-DarnerText 'launcher.build.rust_missing') -f $darner); exit 1 }
+if ($Build -eq 'fast') {
+    # Said at every start, so a frame rate or a report from this build is not taken for a release build's;
+    # before the build, so it is read while cargo works and not lost above its output.
+    Write-Host ('This is not a release build: This is a fast build (target/fast), which makes' + "`n" +
+        'compiling much faster, at the cost of a slight performance penalty. If you are' + "`n" +
+        'testing performance, or creating a release build, generate a fully optimized' + "`n" +
+        'build using the -Build release parameter (10-15 minutes).' + "`n" +
+        'If this is a release for public consumption, use the ''fullrelease'' build type,' + "`n" +
+        'which can take over 1 hour to run') -ForegroundColor Yellow
+} elseif ($Build -eq 'fullrelease') {
+    # Said before the build, as its first start alone can be an hour of building and recording.
+    Write-Host ('This is a fullrelease build (target/fullrelease): it generates a completely optimized' + "`n" +
+        'build, laid out by how the game runs (profile-guided optimization), for releases' + "`n" +
+        'for public consumption. It takes a long time: an instrumented build and a recorded' + "`n" +
+        'run first, then a build that can take over 1 hour. For performance testing, use' + "`n" +
+        'a release build (-Build release, 10-15 minutes); for normal development, use' + "`n" +
+        'the fast build (the default, no -Build).') -ForegroundColor Yellow
+}
+# fullrelease has folders of its own, one per stage: each builds with other compiler flags (pgo.ps1's RUSTFLAGS),
+# and in one folder each would rebuild everything the other made; in target\release, so would every -Build
+# release start. Stage 1 (instrumented) in target\pgo-stage1, stage 2 (the optimised exe) in target\fullrelease.
+$pgoStage1Dir = Join-Path $repo 'target\pgo-stage1'
+$pgoStage2Dir = Join-Path $repo 'target\fullrelease'
+$darner = if ($Build -eq 'fullrelease') { Join-Path $pgoStage2Dir 'release\darner.exe' } else { Join-Path $repo "target\$Build\darner.exe" }
+$pgoTraining = $false
+$pgoStage2 = $false
+# fullrelease's stage 2, run straight after stage 1's recorded run or at a start that finds the profile
+# recorded: built with the profile, then where the exe is and a command to try it. The game is not
+# started: a build for release is not played from here, it is the file to hand out (2026-12-04).
+function Complete-FullRelease {
+    # The game's switches from stage 1 are left in this window; the build reads none of them
+    # (DARNER_BUILD_NAME only), but stage 2 is built as from a clean window all the same.
+    Get-ChildItem Env:DARNER_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin 'DARNER_HOME', 'DARNER_CONFIG' } |
+        ForEach-Object { Remove-Item "Env:$($_.Name)" }
+    Remove-Item Env:LLVM_PROFILE_FILE -ErrorAction SilentlyContinue
+    # Before stage 2, whose own output is too long to find this in afterwards. rustc warns "function control
+    # flow change detected (hash mismatch)" for each function changed since stage 1 recorded the profile,
+    # and builds those without it.
+    Write-Host (Get-DarnerText 'launcher.build.pgo_hash_mismatch') -ForegroundColor Yellow
+    $began = Get-Date
+    $final = Join-Path $pgoStage2Dir 'release\darner.exe'
+    Push-Location $repo
+    try { & (Join-Path $PSScriptRoot 'pgo.ps1') use -TargetDir $pgoStage2Dir; $built = $true }
+    catch { Write-Host "$_"; $built = $false }
+    finally { Pop-Location }
+    if (-not $built) { Write-Host ((Get-DarnerText 'launcher.build.failed') -f $final); exit 1 }
+    if (-not (Test-Path -LiteralPath $final)) { Write-Host ((Get-DarnerText 'launcher.build.output_missing') -f $final); exit 1 }
+    # The command takes the game's exe, not its folder (darner play does not look inside a folder).
+    $game = $Exe
+    if (Test-Path -LiteralPath $game -PathType Container) { $game = Join-Path $game 'game_scarlett_master.exe' }
+    if (Test-Path -LiteralPath $game) { $game = (Resolve-Path -LiteralPath $game).ProviderPath }
+    Write-Host ''
+    Write-Host ((Get-DarnerText 'launcher.build.pgo_done') -f $final, ((Get-Date) - $began).TotalMinutes) -ForegroundColor Green
+    Write-Host "  & '$final' play '$game'"
+    exit 0
+}
+if ($Rebuild) {
+    # -Rebuild: this build's exe and pdb go first. With fullrelease, everything of it: both stages' folders
+    # whole, the recorded profile (target\pgo-data: the game's world-*.profraw, the merged profile and the
+    # helpers' others\) and target\pgo (both stages shared it until 2026-12-04), so stage 1 is built and
+    # recorded again from nothing. For a profile the code has since moved away from (the "hash mismatch"
+    # warnings of stage 2).
+    $gone = if ($Build -eq 'fullrelease') {
+        @($pgoStage1Dir, $pgoStage2Dir, (Join-Path $repo 'target\pgo-data'), (Join-Path $repo 'target\pgo'))
+    } else { @($darner, [IO.Path]::ChangeExtension($darner, 'pdb')) }
+    foreach ($item in $gone) {
+        if (-not (Test-Path -LiteralPath $item)) { continue }
+        try { Remove-Item -LiteralPath $item -Recurse -Force -ErrorAction Stop; Write-Host "Rebuild: deleted $item" }
+        catch { Write-Host "Rebuild: can't delete $item (is the game still running?): close it, then start this again."; exit 1 }
+    }
+}
+if (Get-Command cargo -ErrorAction SilentlyContinue) {
+    # cargo runs at every start, not only when darner.exe is missing: built once, the exe went on starting
+    # after a git pull, and the game played was not the checkout's. Cargo rebuilds only what changed; with
+    # nothing changed it compiles and links nothing (0.35 s for the release build, 2026-12-03).
     Write-Host (Get-DarnerText 'launcher.build.building')
     Push-Location $repo
     try {
         if ($Build -eq 'diag') { cargo build --locked --profile diag -p darner --features diagnostics }
         elseif ($Build -eq 'fast') { cargo build --locked --profile fast -p darner }
-        else { cargo build --release --locked -p darner }
-    } finally { Pop-Location }
+        elseif ($Build -eq 'release') { cargo build --release --locked -p darner }
+        else {
+            # A profile of the game recorded (world-*.profraw, named below; pgo.ps1 keeps it until the next
+            # instrument): built with it. None yet: the instrumented build, and this start records it. Any
+            # *.profraw is not enough: the instrumented exe's quick runs here (play-defaults, shader-model)
+            # write one each as they end, and a start whose game was closed early went on to the 45 to 70
+            # minute build with that profile of a second's helper (2026-12-04).
+            # pgo.ps1's merge needs llvm-profdata, which rustup ships as llvm-tools (not installed by default).
+            # Asked for here, at the start: missing, the profile run went ahead and the merge failed after it.
+            # From the repository's folder, so it goes to the toolchain rust-toolchain.toml pins.
+            $sysroot = "$(& rustc --print sysroot)".Trim()
+            if (-not (Get-ChildItem (Join-Path $sysroot 'lib\rustlib\*\bin\llvm-profdata.exe') -ErrorAction SilentlyContinue)) {
+                if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) { throw 'no llvm-profdata and no rustup to add it with: install llvm-tools for this toolchain' }
+                Write-Host 'fullrelease: adding llvm-tools (llvm-profdata, to merge the profile) ...'
+                rustup component add llvm-tools
+                if ($LASTEXITCODE -ne 0) { throw "rustup component add llvm-tools failed ($LASTEXITCODE)" }
+            }
+            $pgo = Join-Path $PSScriptRoot 'pgo.ps1'
+            if (Get-ChildItem (Join-Path $repo 'target\pgo-data') -Filter 'world-*.profraw' -ErrorAction SilentlyContinue) {
+                # Recorded already (stage 2 not done, or done and this start looks again): stage 2, below.
+                $pgoStage2 = $true
+            }
+            else {
+                & $pgo instrument -TargetDir $pgoStage1Dir
+                # This start plays stage 1's instrumented exe; stage 2's is built after it.
+                $darner = Join-Path $pgoStage1Dir 'release\darner.exe'
+                $pgoTraining = $true
+            }
+            $global:LASTEXITCODE = 0   # pgo.ps1 throws when a step fails
+        }
+    }
+    catch {
+        Write-Host "$_"; $global:LASTEXITCODE = 1
+    }
+    finally { Pop-Location }
+    # A failed build leaves the last darner.exe in place: started anyway, it would play the old code.
+    if ($LASTEXITCODE -ne 0) { Write-Host ((Get-DarnerText 'launcher.build.failed') -f $darner); exit 1 }
+    if ($pgoStage2) { Complete-FullRelease }
     if (-not (Test-Path $darner)) { Write-Host ((Get-DarnerText 'launcher.build.output_missing') -f $darner); exit 1 }
 }
-if ($Build -eq 'fast') {
-    # Said at every start, so a frame rate or a report from this build is not taken for a release build's.
-    Write-Host ('This is not a release build: This is a fast build (target/fast), which makes' + "`n" +
-        'compiling much faster, at the cost of a slight performance penalty. If you are' + "`n" +
-        'testing performance, or creating a release build, generate a fully optimized' + "`n" +
-        'build using the -Build release parameter (At least 10-15 mins)') -ForegroundColor Yellow
+elseif (-not (Test-Path $darner)) {
+    Write-Host ((Get-DarnerText 'launcher.build.rust_missing') -f $darner); exit 1
+}
+if ($pgoTraining) {
+    # The instrumented exe writes its profile only when DARNER_EXIT_AFTER_WORLD_S ends it (pgo.ps1), so this
+    # start sets it unless -More or the F1 menu gave one; closing the window records nothing. It counts from
+    # the first frame of the world, not from the start: the instrumented build took 3 min 5 s to get there
+    # (Series S, 2026-12-04), and a window closed 8 minutes after the start was 24 s short.
+    if (-not $asked.ContainsKey('DARNER_EXIT_AFTER_WORLD_S')) { $settings.DARNER_EXIT_AFTER_WORLD_S = '300' }
+    # Unattended to the world as well: Enter (A on the stand-in pad) every 3 s from 10 s, for up to 15 minutes,
+    # passes the start screens and continues the save, as scripts\bench.ps1 does; DARNER_KEYS_UNTIL=world
+    # stops it at the world's first frame, where A would skip cutscenes and talk to people. Keys given with
+    # -More are left alone.
+    if (-not $asked.ContainsKey('DARNER_KEYS')) {
+        $settings.DARNER_KEYS = ((10..900 | Where-Object { $_ % 3 -eq 1 }) | ForEach-Object { "${_}:Enter" }) -join ','
+        $settings.DARNER_KEYS_UNTIL = 'world'
+        $settings.Remove('DARNER_KEYS_FROM')
+    }
+    # The profile runtime writes where LLVM_PROFILE_FILE says. This exe's other runs here go to others\, which
+    # pgo.ps1 does not read; the game's is named world-<pid> just before it starts (below).
+    $pgoData = Join-Path $repo 'target\pgo-data'
+    $env:LLVM_PROFILE_FILE = Join-Path $pgoData 'others\%p.profraw'
+    Write-Host ((Get-DarnerText 'launcher.build.pgo_training') -f $settings.DARNER_EXIT_AFTER_WORLD_S) -ForegroundColor Yellow
 }
 if (-not (Test-Path -LiteralPath $Exe)) { Write-Host ((Get-DarnerText 'launcher.file_missing') -f $Exe); exit 1 }
 # Absolute before the folder changes below: the title is started from the repository's folder, where a
@@ -435,7 +571,7 @@ $settings.DARNER_MENU_EXE = $Exe
 # PowerShell session set $env:NVIDIA_ADA_MFG='1' and $env:NVIDIA_FRAMEGEN_X='4',
 # then run .\PLAY_FRAMEGEN.cmd 3. The multiplier override accepts 2 through 6.
 if ($env:NVIDIA_ADA_MFG -eq '1') {
-    $hostDir = Join-Path $repo "target\$Build\ada-mfg"
+    $hostDir = Join-Path (Split-Path -Parent $darner) 'ada-mfg'
     foreach ($file in 'dxgi.dll', 'renodx-mfgunlock.addon64') {
         if (-not (Test-Path -LiteralPath (Join-Path $hostDir $file) -PathType Leaf)) {
             throw ((Get-DarnerText 'launcher.sdk.ada_host_file_missing') -f $file, $hostDir)
@@ -494,22 +630,41 @@ try {
         $said = 'Preload {0} after {1:N1} min. Starting the game.' -f $how, $minutes
         $writer.WriteLine("# $said")
         $displayHow = if ($preloadWindow -and $preloadWindow.Skipped) { Get-DarnerText 'launcher.preload.result_skipped' }
-            elseif ($code -eq 0) { Get-DarnerText 'launcher.preload.result_done' }
-            else { (Get-DarnerText 'launcher.preload.result_failed') -f $code }
+        elseif ($code -eq 0) { Get-DarnerText 'launcher.preload.result_done' }
+        else { (Get-DarnerText 'launcher.preload.result_failed') -f $code }
         Write-Host ((Get-DarnerText 'launcher.preload.summary_with_start') -f $displayHow, $minutes)
         Complete-PreloadWindow $preloadWindow ((Get-DarnerText 'launcher.preload.summary') -f $displayHow, $minutes) ($code -eq 0)
     }
     # DLSS Enabler (winmm.dll beside darner.exe) stays off in a process with a console window or console output,
     # so the layer runs without a window and its output comes through a pipe.
+    if ($pgoTraining) { $env:LLVM_PROFILE_FILE = Join-Path $pgoData 'world-%p.profraw' }
     $env:VFG_BIN = $darner; $env:VFG_EXE = $Exe
     $psi = [Diagnostics.ProcessStartInfo]::new('cmd.exe', ('/d /s /c ""%VFG_BIN%" run "%VFG_EXE%" --console {0} --execute 2>&1"' -f $console))
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true
     $psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false); $psi.WorkingDirectory = $repo
     $p = [Diagnostics.Process]::Start($psi)
-    while ($null -ne ($line = $p.StandardOutput.ReadLine())) { $writer.WriteLine($line); $line }
+    # The DARNER_EXIT_AFTER_WORLD_S countdown in red, so a run that ends itself (fullrelease's profile run)
+    # is not closed by hand just before its end. Its colour codes come off first: they would reset the red.
+    $ansi = "$([char]27)\[[0-9;]*m"
+    while ($null -ne ($line = $p.StandardOutput.ReadLine())) {
+        $writer.WriteLine($line)
+        if ($line -match 'scheduled exit') { Write-Host ($line -replace $ansi, '') -ForegroundColor Red } else { $line }
+    }
     $p.WaitForExit()
     $global:LASTEXITCODE = $p.ExitCode
 }
 finally { Pop-Location; $writer.Dispose(); Close-PreloadWindow $preloadWindow }
+if ($pgoTraining) {
+    # Said either way, so a start that recorded nothing is not taken for one that did.
+    if (Get-ChildItem $pgoData -Filter 'world-*.profraw' -ErrorAction SilentlyContinue) {
+        # Stage 2 straight away: the run needed nobody, so the whole fullrelease needs nobody.
+        Write-Host (Get-DarnerText 'launcher.build.pgo_recorded') -ForegroundColor Yellow
+        Complete-FullRelease
+    }
+    else {
+        Write-Host (Get-DarnerText 'launcher.build.pgo_not_recorded') -ForegroundColor Yellow
+        exit 1
+    }
+}
 # What `darner run` returned: a title that failed is a failed start for whoever called this script.
 exit $LASTEXITCODE

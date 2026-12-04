@@ -485,7 +485,7 @@ enum Command {
     #[cfg(windows)]
     #[command(hide = true)]
     ShaderModel,
-    /// Print play mode's default switches, `NAME=VALUE` a line: what `scripts\play-nvidia.ps1`
+    /// Print play mode's default switches, `NAME=VALUE` a line: what `scripts\build-darner.ps1`
     /// starts the game with before its options, the F1 menu's choices and `-More` (#205).
     #[cfg(windows)]
     #[command(hide = true)]
@@ -906,11 +906,11 @@ fn main() -> Result<()> {
             title_args,
         } => {
             darner_hle::runtime::set_title_args(title_args);
-            // MFG Unlocker named by the script launcher (`play-nvidia.ps1 -ForceMfg` sets
+            // MFG Unlocker named by the script launcher (`build-darner.ps1 -ForceMfg` sets
             // DARNER_MFG_UNLOCKER_DLL), loaded as `play` loads it: before the device and Streamline.
             // MFG Unlocker when the F1 menu (or darner-settings.txt) turned it on: `darner play`
             // names the DLL itself in `DARNER_MFG_UNLOCKER_DLL`, while this path — what
-            // scripts\play-nvidia.ps1 and the Steam program that runs it use — only ever set
+            // scripts\build-darner.ps1 and the Steam program that runs it use — only ever set
             // `DARNER_MFG_UNLOCKER=1`, so the mod was on in the settings and never loaded in the
             // game. Only a start that runs the title loads it (`darner run` without `--execute`
             // binds the image and stops).

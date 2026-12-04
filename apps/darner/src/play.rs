@@ -1,7 +1,7 @@
 //! `darner play`, and `darner` started with no command at all (a double
 //! click): the title with the settings this fork plays with, so that the
 //! program alone, put beside the title's `game_scarlett_master.exe`, is all
-//! there is to start. What `scripts\play-nvidia.ps1` does, built in.
+//! there is to start. What `scripts\build-darner.ps1` does, built in.
 //!
 //! Nothing is written beside the program or into the title's folder: the
 //! settings the F1 menu saves (`darner-settings.txt`), the logs and NVIDIA's
@@ -62,7 +62,7 @@ const EXACT64_NO_RT: &str = "71883e40620a567a+7168dd781ca7efb9";
 /// 2026-12-03: none on the house's windows without it, there again with it).
 const EXACT64_RT: &str = "1";
 
-/// The settings the title is started with (`scripts\play-nvidia.ps1` has
+/// The settings the title is started with (`scripts\build-darner.ps1` has
 /// the same, with what each is for).
 const SETTINGS: &[(&str, &str)] = &[
     // Submission and copy machinery
@@ -590,7 +590,7 @@ pub(crate) struct Play {
 
 /// What a preload is, said before it begins.
 /// Play mode's default switches, `NAME=VALUE` a line ([`SETTINGS`]): `darner play-defaults`, read
-/// by `scripts\play-nvidia.ps1` so that its starts and `darner play`'s cannot drift apart (#205).
+/// by `scripts\build-darner.ps1` so that its starts and `darner play`'s cannot drift apart (#205).
 pub(crate) fn print_defaults() {
     for (name, value) in SETTINGS {
         println!("{name}={value}");
@@ -1546,7 +1546,7 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
     Ok(logs.join(format!("{LOG_PREFIX}{}-{}.log", stamp(now), std::process::id())))
 }
 
-/// The start of the built-in launcher's log names (scripts\play-nvidia.ps1's
+/// The start of the built-in launcher's log names (scripts\build-darner.ps1's
 /// are `darner-nvidia-<date>-<time>.log`, kept apart from these).
 const LOG_PREFIX: &str = "darner-play-";
 
@@ -1975,7 +1975,7 @@ pub(crate) fn load_mfg() {
     load_mfg_dll(&dll);
 }
 
-/// The same for `darner run` (what `scripts\play-nvidia.ps1` and the Steam program that runs
+/// The same for `darner run` (what `scripts\build-darner.ps1` and the Steam program that runs
 /// it start): that launcher only puts the F1 menu's `DARNER_MFG_UNLOCKER=1` into the
 /// environment and never named the DLL — that was `darner play`'s doing — so the mod was on in
 /// the settings and never loaded in a game started from the script. Loaded under the condition
@@ -2079,7 +2079,7 @@ fn prefer_hardware_rt(s: &mut BTreeMap<String, String>, card: impl FnOnce() -> b
 }
 
 /// [`prefer_hardware_rt`] on this process's environment, before the title starts: the one place
-/// both launchers go through (`darner play` and scripts\play-nvidia.ps1's `darner run`), and
+/// both launchers go through (`darner play` and scripts\build-darner.ps1's `darner run`), and
 /// before anything reads `DARNER_HW_RT` (the HLE module list, the translator).
 #[cfg(windows)]
 pub(crate) fn prefer_hardware_rt_env() {
@@ -2977,7 +2977,7 @@ mod tests {
     /// its own table must not set any of them to something else (the menu and `-More` still can).
     #[test]
     fn the_powershell_launcher_sets_no_play_default_differently() {
-        let script = include_str!("../../../scripts/play-nvidia.ps1");
+        let script = include_str!("../../../scripts/build-darner.ps1");
         let table = &script[script.find("$settings = @{").unwrap()..];
         let table = &table[..table.find("\n}").unwrap()];
         for line in table.lines().filter(|l| !l.trim_start().starts_with('#')) {
@@ -2985,7 +2985,7 @@ mod tests {
                 let Some((name, value)) = part.split_once('=') else { continue };
                 let (name, value) = (name.trim(), value.trim().trim_matches('\''));
                 if let Some((_, ours)) = SETTINGS.iter().find(|(n, _)| *n == name) {
-                    assert_eq!(value, *ours, "scripts\\play-nvidia.ps1 sets {name}={value}, play mode {name}={ours}");
+                    assert_eq!(value, *ours, "scripts\\build-darner.ps1 sets {name}={value}, play mode {name}={ours}");
                 }
             }
         }
