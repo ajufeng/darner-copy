@@ -484,8 +484,8 @@ fn line(g: &Gate) {
         let biggest: Vec<String> = s.biggest.iter().map(|(b, n)| format!("{n} {} MB", b >> 20)).collect();
         format!(
             "{} running (most at once {}), {} started, {} finished, {} waited to start ({} ms in all), {} put off after waiting; \
-             a draw waited on {} of those started: {} of them waited to start ({} ms in all), {} ran beside another under the soft floor \
-             (DARNER_COMPILE_WAITED_FIRST {}); \
+             compiles a draw waited on: {} started, {} times one waited at the gate first ({} ms in all, the ones put off included), \
+             {} ran beside another under the soft floor (DARNER_COMPILE_WAITED_FIRST {}); \
              one is expected to take {} MB (first guess {} MB; learned from {}: the mean {} MB, the biggest lately {} MB); \
              biggest measured: {}",
             s.running.len(),
