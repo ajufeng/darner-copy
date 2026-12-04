@@ -815,8 +815,7 @@ mod tests {
         let mut s = State::default();
         assert_eq!(start_as(&mut s, "early", short, false), Verdict::Allow);
         assert_eq!(start_as(&mut s, "asked", short, true), Verdict::Throttle, "as before: one at a time");
-        let mut free = State::default();
-        free.waited_waiting = 1;
+        let mut free = State { waited_waiting: 1, ..State::default() };
         assert_eq!(start_as(&mut free, "early", figures(20 * GB, 40 * GB), false), Verdict::Allow);
     }
 
