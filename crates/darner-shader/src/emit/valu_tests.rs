@@ -2893,6 +2893,47 @@ fn cbv_rows_past_4095_read_zeros() {
     }
 }
 
+/// Constant reads whose 32-bit address wraps past `u32::MAX` give 0, not the
+/// bytes of the row they wrap to (`DARNER_CB_ROWS`): the second dword of a
+/// scalar and of a per-lane `dwordx2` at byte 0xfffffffc, and a halfword at
+/// byte 0xffffffff (its high byte would be byte 0). Row 0 of the view holds
+/// 0x1111, read beside them: a wrapped read would show 0x1111 or 0x1100.
+#[test]
+fn cbv_reads_that_wrap_past_u32_max_read_zeros() {
+    if !super::shader::cb_rows_bounded() {
+        return;
+    }
+    let mut body = s_load_dwordx4_off(8, 4, 0).to_vec(); // constants at table[0]
+    body.extend(s_load_dwordx4_off(12, 4, 32)); // raw UAV at table[1]
+    body.extend([
+        0x7e02_02ff, 0xffff_fffc, // v_mov_b32 v1, 0xfffffffc
+        0x7e0a_02ff, 0xffff_ffff, // v_mov_b32 v5, 0xffffffff
+        0x7e0c_0501, // v_readfirstlane_b32 s6, v1
+        0xf424_0404, 0x0c00_0000, // s_buffer_load_dwordx2 s[16:17], s[8:11], s6
+        0xf420_0484, 0xfa00_0000, // s_buffer_load_dword s18, s[8:11], 0
+        0xe034_1000, 0x8002_0201, // buffer_load_dwordx2 v[2:3], v1, s[8:11], 0 offen
+        0xe028_1000, 0x8002_0405, // buffer_load_ushort v4, v5, s[8:11], 0 offen
+        0xbf8c_3f70, // s_waitcnt vmcnt(0)
+        0x7e10_0211, // v_mov_b32 v8, s17
+        0x7e12_0303, // v_mov_b32 v9, v3
+        0x7e14_0304, // v_mov_b32 v10, v4
+        0x7e16_0212, // v_mov_b32 v11, s18
+        0x340c_0084, // v_lshlrev_b32 v6, 4, v0
+        0xe078_1000, 0x8003_0806, // buffer_store_dwordx4 v[8:11], v6, s[12:15], 0 offen
+    ]);
+    let mut data = [0u32; 64]; // one 256-byte D3D12 CBV
+    data[0] = 0x1111;
+    let used = vec![table_buffer(ResourceType::Cbv, 0), table_buffer(ResourceType::Uav, 1)];
+    let shader = build_table_typed_cs(&body, used).expect("lower");
+    let strides = if super::shader::cbv_slot_guard() { vec![super::shader::VIEW_CONSTANT, 1] } else { Vec::new() };
+    let results = super::waterfall_tests::run_with_strides(&shader, &[View::Cbv(&data), View::RawUav(16)], &strides);
+    assert!(!results.is_empty(), "no SM 6.6 device available");
+    let expected: Vec<u32> = (0..4).flat_map(|_| [0, 0, 0, 0x1111]).collect();
+    for (backend, mut words) in results {
+        assert_eq!(words.remove(0), expected, "{backend} readback");
+    }
+}
+
 #[test]
 fn cbv_writes_report_the_instruction_offset() {
     for op in [0x18, 0x32] { // buffer_store_byte and buffer_atomic_add

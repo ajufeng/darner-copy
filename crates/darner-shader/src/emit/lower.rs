@@ -8073,14 +8073,9 @@ impl<'a> Lower<'a> {
                 Vec::new()
             };
             for (k, &r) in raw.iter().enumerate() {
-                let b = self.cur;
                 let x = match dwords.get(k) {
                     Some(&x) => x,
-                    None => {
-                        let off = self.s.m.i32(4 * k as u32);
-                        let a = self.s.m.bin(b, Bin::Add, addr, off);
-                        self.cbuffer_dword(h, a)
-                    }
+                    None => self.cbuffer_dword_at(h, addr, 4 * k as u32),
                 };
                 both.push((x, r));
             }
@@ -8168,7 +8163,9 @@ impl<'a> Lower<'a> {
                     self.s.m.i32(0)
                 }
                 Some(base) => {
-                    let byte = base + 4 * k;
+                    // (Past `u32::MAX` only with `DARNER_CB_ROWS=0`: the
+                    // check above gives 0 there otherwise.)
+                    let byte = base.wrapping_add(4 * k);
                     let row = match rows.get(&(byte >> 4)) {
                         Some(&r) => r,
                         None => {
@@ -8187,11 +8184,7 @@ impl<'a> Lower<'a> {
                     };
                     self.s.m.extract(c, row, (byte >> 2) & 3)
                 }
-                None => {
-                    let off = self.s.m.i32(4 * k);
-                    let a = self.s.m.bin(c, Bin::Add, addr, off);
-                    self.cbuffer_dword(h, a)
-                }
+                None => self.cbuffer_dword_at(h, addr, 4 * k),
             };
             read.push(x);
         }
@@ -8330,12 +8323,46 @@ impl<'a> Lower<'a> {
     /// view's real size below 64 KB stay unchecked (root views, and table
     /// views read at a uniform address or without a start bias).
     fn cbuffer_dword(&mut self, h: V, a: V) -> V {
+        self.cbuffer_dword_unless(h, a, None)
+    }
+
+    /// [`Lower::cbuffer_dword`] at byte `base + delta`: an address past
+    /// `u32::MAX` reads 0 too, not the row it wraps to ([`Lower::no_wrap`]).
+    fn cbuffer_dword_at(&mut self, h: V, base: V, delta: u32) -> V {
+        let fits = self.no_wrap(base, delta);
+        let a = if delta == 0 {
+            base
+        } else {
+            let d = self.s.m.i32(delta);
+            self.s.m.bin(self.cur, Bin::Add, base, d)
+        };
+        self.cbuffer_dword_unless(h, a, fits)
+    }
+
+    /// Whether `addr + delta` stays at or under `u32::MAX`, with
+    /// [`super::shader::cb_rows_bounded`] (`None` when off, or for no
+    /// `delta`): 32-bit address arithmetic wraps, and a wrapped address lands
+    /// on a low row of the view, whose bytes the console does not give there.
+    fn no_wrap(&mut self, addr: V, delta: u32) -> Option<V> {
+        if delta == 0 || !super::shader::cb_rows_bounded() {
+            return None;
+        }
+        let last = self.s.m.i32(u32::MAX - delta);
+        Some(self.s.m.cmp(self.cur, pred::IULE, addr, last))
+    }
+
+    /// [`Lower::cbuffer_dword`], also reading 0 where `fits` is false.
+    fn cbuffer_dword_unless(&mut self, h: V, a: V, fits: Option<V>) -> V {
         let c = self.cur;
         let four = self.s.m.i32(4);
         let ri = self.s.m.bin(c, Bin::LShr, a, four);
         let (ri, inside) = if super::shader::cb_rows_bounded() {
             let last = self.s.m.i32(4095);
             let inside = self.s.m.cmp(c, pred::IULE, ri, last);
+            let inside = match fits {
+                Some(fits) => self.s.m.bin(c, Bin::And, inside, fits),
+                None => inside,
+            };
             let zero = self.s.m.i32(0);
             let ri = self.s.m.select(c, inside, ri, zero);
             (ri, Some(inside))
@@ -8368,12 +8395,17 @@ impl<'a> Lower<'a> {
         x
     }
 
-    /// Read a byte or halfword through aligned dword loads.
+    /// Read a byte or halfword through aligned dword loads. `wraps_to_zero`
+    /// (constant buffers, [`super::shader::cb_rows_bounded`]): a halfword at
+    /// byte `u32::MAX` takes nothing from byte 0, where its address wraps.
+    /// (Raw buffers pass `false`: the rule follows the constant buffer row
+    /// bound, and their reads stay as they were.)
     fn load_subword(
         &mut self,
         byte: V,
         bits: u32,
         signed: bool,
+        wraps_to_zero: bool,
         dword: impl Fn(&mut Self, V) -> V,
     ) -> V {
         let c = self.cur;
@@ -8392,7 +8424,10 @@ impl<'a> Lower<'a> {
             let high = dword(self, last);
             let eight = self.s.m.i32(8);
             let high = self.s.m.bin(c, Bin::Shl, high, eight);
-            let crosses = self.s.m.cmp(c, pred::EQ, within, three);
+            let mut crosses = self.s.m.cmp(c, pred::EQ, within, three);
+            if wraps_to_zero && let Some(fits) = self.no_wrap(byte, 1) {
+                crosses = self.s.m.bin(c, Bin::And, crosses, fits);
+            }
             let zero = self.s.m.i32(0);
             let high = self.s.m.select(c, crosses, high, zero);
             x = self.s.m.bin(c, Bin::Or, x, high);
@@ -13976,14 +14011,17 @@ impl<'a> Lower<'a> {
             };
             let mut read = Vec::new();
             if let Some((bits, signed)) = narrow {
-                read.push(self.load_subword(byte, bits, signed, |l, at| l.cbuffer_dword(h, at)));
+                read.push(self.load_subword(byte, bits, signed, true, |l, at| l.cbuffer_dword(h, at)));
             } else {
                 let bounds = self.view_bounds(h, src);
                 for k in 0..count {
                     let a = self.view_byte(bounds, byte, 4 * k, 4);
                     read.push(match raw {
                         Some(_) => self.raw_dwords(h, a, 1)[0],
-                        None => self.cbuffer_dword(h, a),
+                        None => {
+                            let fits = self.no_wrap(byte, 4 * k);
+                            self.cbuffer_dword_unless(h, a, fits)
+                        }
                     });
                 }
             }
@@ -14057,7 +14095,7 @@ impl<'a> Lower<'a> {
                     let f = l.s.m.extract(c, r, 0);
                     l.as_int(f)
                 };
-                let x = self.load_subword(byte, bits, signed, dword);
+                let x = self.load_subword(byte, bits, signed, false, dword);
                 let Some(Operand::Vector { reg, .. }) = *data else {
                     return Err("a buffer result");
                 };
