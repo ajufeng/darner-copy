@@ -167,6 +167,7 @@ struct Bindings {
     buttons: Vec<(u8, u32)>,
     axes: [Vec<u8>; 10],
     sensitivity: f32,
+    explicit_sensitivity: Option<f32>,
 }
 
 fn key(name: &str) -> Option<u8> {
@@ -208,6 +209,7 @@ fn parse(file: &str) -> Result<Bindings, String> {
         buttons: Vec::new(),
         axes: Default::default(),
         sensitivity: 0.045,
+        explicit_sensitivity: None,
     };
     for (i, line) in file.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
@@ -218,12 +220,14 @@ fn parse(file: &str) -> Result<Bindings, String> {
         let (out, input) = line.split_once('=').ok_or_else(err)?;
         let out = out.trim();
         if out.eq_ignore_ascii_case("Sensitivity") {
-            b.sensitivity = input
+            let sens = input
                 .trim()
                 .parse::<f32>()
                 .ok()
                 .filter(|s| s.is_finite() && *s > 0.0)
                 .ok_or_else(err)?;
+            b.sensitivity = sens;
+            b.explicit_sensitivity = Some(sens);
             continue;
         }
         let keys = input
@@ -312,13 +316,26 @@ fn bound_controls(b: &Bindings) -> Vec<(PadControl, Vec<u8>)> {
     buttons.chain(axes).collect()
 }
 
-/// The bindings, read again each time F1's KEY BINDINGS wrote the file
-/// (`darner_gpu::MNK_BINDINGS_CHANGED`); a file that no longer reads keeps the last ones.
-fn config() -> Option<Arc<Bindings>> {
+/// The bindings and the `MNK_BINDINGS_CHANGED` count last synced, read again each time F1's
+/// KEY BINDINGS wrote the file; a file that no longer reads keeps the last ones.
+fn config_at() -> (u32, Option<Arc<Bindings>>) {
     static CONFIG: Mutex<(u32, Option<Option<Arc<Bindings>>>)> = Mutex::new((0, None));
     let changed = darner_gpu::MNK_BINDINGS_CHANGED.load(Relaxed);
     let mut c = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
-    refresh(&mut c, changed, load)
+    let b = refresh(&mut c, changed, load);
+    (c.0, b)
+}
+
+fn config() -> Option<Arc<Bindings>> {
+    config_at().1
+}
+
+/// The `MNK_BINDINGS_CHANGED` count last synced and the `Sensitivity` line in `bindings.ini`
+/// (`None` while mouse and keyboard is off, the file does not read, or it sets no
+/// `Sensitivity`).
+pub(crate) fn sensitivity_with_count() -> (u32, Option<f32>) {
+    let (at, b) = config_at();
+    (at, b.and_then(|b| b.explicit_sensitivity))
 }
 
 /// [`config`]'s rule: `state` is the write count last read at and what was read (`None`: not
@@ -585,7 +602,10 @@ mod tests {
         let b = parse(include_str!("../../../../bindings.ini")).unwrap();
         assert_eq!(b.axes[1], [1]);
         assert_eq!(b.axes[0], [2]);
+        assert_eq!(b.explicit_sensitivity, Some(0.135));
         assert!(b.buttons.contains(&(b'F', Y)));
+        assert_eq!(parse("MoveUp = W").unwrap().explicit_sensitivity, None);
+        assert_eq!(parse("Sensitivity = 0.2\nMoveUp = W").unwrap().explicit_sensitivity, Some(0.2));
         assert!(parse("RT=NotAKey").is_err());
     }
 

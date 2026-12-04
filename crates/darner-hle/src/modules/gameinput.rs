@@ -2038,6 +2038,9 @@ pub(crate) fn module() -> HleModule {
 const DEFAULT_MOUSE_SENS: f32 = 0.0015;
 const MIN_MOUSE_SENS: f32 = 0.00005;
 const MAX_MOUSE_SENS: f32 = 0.05;
+/// The `Sensitivity` shipped in `bindings.ini` (and F1's `KEY BINDINGS` base), mapped to
+/// [`DEFAULT_MOUSE_SENS`] when `DARNER_MOUSE_SENS` is not set.
+const DEFAULT_BINDINGS_SENS: f32 = 0.135;
 const DEFAULT_WHEEL_SENS: f32 = 0.008;
 const MIN_WHEEL_SENS: f32 = 0.0005;
 const MAX_WHEEL_SENS: f32 = 0.1;
@@ -2067,14 +2070,67 @@ static WHEEL_SCROLL_INVERT: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("DARNER_WHEEL_SCROLL_INVERT").is_some_and(|v| v == "1"));
 static MAP_DRAG_INVERT: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("DARNER_MAP_DRAG_INVERT").is_some_and(|v| v == "1"));
-static MOUSE_SENS_BITS: LazyLock<AtomicU32> = LazyLock::new(|| {
-    let sens = std::env::var("DARNER_MOUSE_SENS")
+/// Native camera radians per mouse count for `bindings.ini`'s `Sensitivity`
+/// (`0.135` shipped -> [`DEFAULT_MOUSE_SENS`], `0.0015`).
+fn sens_from_bindings(file_sens: f32) -> f32 {
+    let scaled =
+        (f64::from(file_sens) * f64::from(DEFAULT_MOUSE_SENS) / f64::from(DEFAULT_BINDINGS_SENS))
+            as f32;
+    scaled.clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS)
+}
+
+/// Initial native mouse sensitivity: `DARNER_MOUSE_SENS` when set, else `bindings.ini`'s
+/// `Sensitivity` scaled to native radians per count, else [`DEFAULT_MOUSE_SENS`].
+fn initial_mouse_sensitivity(env_sens: Option<f32>, file_sens: Option<f32>) -> f32 {
+    match env_sens {
+        Some(s) => s.clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS),
+        None => file_sens.map_or(DEFAULT_MOUSE_SENS, sens_from_bindings),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct NativeSensSync {
+    synced_at: u32,
+    last_file_sens_bits: Option<u32>,
+}
+
+impl NativeSensSync {
+    fn new(synced_at: u32, file_sens: Option<f32>) -> Self {
+        Self {
+            synced_at,
+            last_file_sens_bits: file_sens.map(f32::to_bits),
+        }
+    }
+
+    /// Advances to `read_at`. Returns a new native sensitivity only when `bindings.ini` sets a
+    /// `Sensitivity` whose value changed, so rebinding a key in F1 leaves an in-game `[`/`]`
+    /// adjustment or `DARNER_MOUSE_SENS` override intact.
+    fn update(&mut self, read_at: u32, file_sens: Option<f32>) -> Option<f32> {
+        self.synced_at = read_at;
+        let next_bits = file_sens?.to_bits();
+        if self.last_file_sens_bits == Some(next_bits) {
+            return None;
+        }
+        self.last_file_sens_bits = Some(next_bits);
+        file_sens.map(sens_from_bindings)
+    }
+}
+
+static NATIVE_SENS: LazyLock<(AtomicU32, AtomicU32, Mutex<NativeSensSync>)> = LazyLock::new(|| {
+    let env_sens = std::env::var("DARNER_MOUSE_SENS")
         .ok()
         .and_then(|v| v.trim().parse::<f32>().ok())
-        .filter(|v| v.is_finite())
-        .unwrap_or(DEFAULT_MOUSE_SENS)
-        .clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS);
-    AtomicU32::new(sens.to_bits())
+        .filter(|v| v.is_finite());
+    #[cfg(windows)]
+    let (synced_at, file_sens) = mnk::sensitivity_with_count();
+    #[cfg(not(windows))]
+    let (synced_at, file_sens) = (0, None);
+    let sens = initial_mouse_sensitivity(env_sens, file_sens);
+    (
+        AtomicU32::new(sens.to_bits()),
+        AtomicU32::new(synced_at),
+        Mutex::new(NativeSensSync::new(synced_at, file_sens)),
+    )
 });
 static WHEEL_SENS_BITS: LazyLock<AtomicU32> = LazyLock::new(|| {
     let sens = std::env::var("DARNER_WHEEL_SENS")
@@ -2775,7 +2831,29 @@ pub fn mouse_captured() -> bool {
 }
 
 pub fn mouse_sensitivity() -> f32 {
-    f32::from_bits(MOUSE_SENS_BITS.load(Ordering::Relaxed))
+    let (ref bits, ref synced_at, ref sync_lock) = *NATIVE_SENS;
+    #[cfg(windows)]
+    {
+        let changed = darner_gpu::MNK_BINDINGS_CHANGED.load(Ordering::Acquire);
+        if changed != synced_at.load(Ordering::Acquire) {
+            let mut state = lock(sync_lock);
+            if state.synced_at != changed {
+                let (read_at, file_sens) = mnk::sensitivity_with_count();
+                if let Some(next) = state.update(read_at, file_sens) {
+                    bits.store(next.to_bits(), Ordering::Relaxed);
+                    tracing::info!(
+                        sensitivity = format_args!("{next:.5}"),
+                        bindings = ?file_sens,
+                        "native mouse sensitivity updated from bindings.ini"
+                    );
+                }
+                synced_at.store(state.synced_at, Ordering::Release);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (synced_at, sync_lock);
+    f32::from_bits(bits.load(Ordering::Relaxed))
 }
 
 pub fn wheel_sensitivity() -> f32 {
@@ -2923,7 +3001,7 @@ fn clear_map_inputs() {
 pub fn adjust_mouse_sensitivity(factor: f32) -> f32 {
     let current = mouse_sensitivity();
     let next = (current * factor).clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS);
-    MOUSE_SENS_BITS.store(next.to_bits(), Ordering::Relaxed);
+    NATIVE_SENS.0.store(next.to_bits(), Ordering::Relaxed);
     tracing::info!(sensitivity = format_args!("{next:.5}"), "native mouse sensitivity updated");
     next
 }
@@ -5385,6 +5463,39 @@ mod tests {
         assert!(!should_capture_mouse(true, true, false, false));
         assert!(!should_capture_mouse(true, false, true, false));
         assert!(!should_capture_mouse(false, true, true, false));
+    }
+
+    #[test]
+    fn bindings_sensitivity_scales_to_native_and_syncs_only_on_sensitivity_edits() {
+        // Shipped `Sensitivity = 0.135` gives the exact `0.0015` native default.
+        assert_eq!(
+            sens_from_bindings(DEFAULT_BINDINGS_SENS).to_bits(),
+            DEFAULT_MOUSE_SENS.to_bits()
+        );
+        assert!((sens_from_bindings(0.270) - 0.0030).abs() < 1e-7);
+        // F1's full `0.015..=1.5` range stays inside `MIN_MOUSE_SENS..=MAX_MOUSE_SENS`.
+        let low = sens_from_bindings(0.015);
+        let high = sens_from_bindings(1.5);
+        assert!(low > MIN_MOUSE_SENS && high < MAX_MOUSE_SENS);
+        assert_eq!(sens_from_bindings(1e-6), MIN_MOUSE_SENS);
+        assert_eq!(sens_from_bindings(100.0), MAX_MOUSE_SENS);
+
+        // `DARNER_MOUSE_SENS` wins at startup; otherwise `bindings.ini` or the default applies.
+        assert_eq!(initial_mouse_sensitivity(None, None), DEFAULT_MOUSE_SENS);
+        assert_eq!(initial_mouse_sensitivity(None, Some(0.270)), sens_from_bindings(0.270));
+        assert_eq!(initial_mouse_sensitivity(Some(0.004), Some(0.270)), 0.004);
+        assert_eq!(initial_mouse_sensitivity(Some(1.0), None), MAX_MOUSE_SENS);
+
+        // Live sync: rebinding a key (same `Sensitivity`) returns `None` so `[`/`]` is kept;
+        // changing `MOUSE SENSITIVITY` in F1 updates at once.
+        let mut sync = NativeSensSync::new(0, Some(0.135));
+        assert_eq!(sync.update(1, Some(0.135)), None);
+        assert_eq!(sync.synced_at, 1);
+        assert_eq!(sync.update(2, Some(0.150)), Some(sens_from_bindings(0.150)));
+        assert_eq!(sync.update(3, Some(0.150)), None);
+        assert_eq!(sync.update(4, None), None);
+        assert_eq!(sync.update(5, Some(0.150)), None);
+        assert_eq!(sync.update(6, Some(0.120)), Some(sens_from_bindings(0.120)));
     }
 
     #[test]

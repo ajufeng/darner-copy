@@ -264,9 +264,10 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
     `DARNER_MOUSE_INVERT_Y=1`, `DARNER_WHEEL_SENS` (default `0.008`),
     `DARNER_WHEEL_SCROLL_INVERT=1`, `DARNER_MAP_DRAG_SENS` (default `2.5`),
     `DARNER_MAP_DRAG_INVERT=1`, `DARNER_MENU_MOUSE=0`,
-    `DARNER_VEHICLE_AUTO_CENTER=1`, `DARNER_NATIVE_MOUSE=0`. With native
-    aiming disabled, the existing **F1 > MOUSE AND KEYBOARD** mode uses the
-    custom keys and sensitivity in `bindings.ini`.
+    `DARNER_VEHICLE_AUTO_CENTER=1`, `DARNER_NATIVE_MOUSE=0`. `Sensitivity` in
+    `bindings.ini` (**F1 > CONTROLS > KEY BINDINGS > MOUSE SENSITIVITY**) scales
+    both native aiming (`0.135` = `0.0015`) and the `DARNER_NATIVE_MOUSE=0`
+    stick fallback (`DARNER_MOUSE_SENS` overrides the initial value).
 
 **Building it yourself instead**
 
@@ -1389,7 +1390,7 @@ For logs and tests:
 | `DARNER_BINDINGS_ONLY` | 1 = on | off (not set) | With mouse and keyboard and native mouse aiming, only the keys in `bindings.ini` press the pad's buttons, triggers and sticks (`LookUp`, `LookDown`, `LookLeft` and `LookRight` push the right stick beside the mouse, for actions that need it held, such as car jacking and fishing): the built-in keys (Enter, Space, E, X, Y, H, Z, C, I/J/K/L and the others) stop working unless the file lists them. Off, the file's keys are added to the built-in ones. (#312) | A key bound to another action no longer also does its built-in one. |
 | `DARNER_MOUSE_CAPTURE` | 1 = on | off (not set) | Keeps the mouse inside the game window and hides the pointer while you play. Also in F1: CONTROLS > MOUSE CAPTURE. | None. |
 | `DARNER_MOUSE_INVERT_Y` | 1 = on | off (not set) | Inverts up and down for mouse look. | None. |
-| `DARNER_MOUSE_SENS` | a number | 0.0015 with MOUSE AND KEYBOARD, 0.06 otherwise | Mouse look speed. With MOUSE AND KEYBOARD on: camera turn per mouse count (0.00005 to 0.05; the [ and ] keys change it while playing). With only mouse capture: right-stick push per pixel moved. | None. |
+| `DARNER_MOUSE_SENS` | a number | `Sensitivity` in `bindings.ini` (0.0015 at the default 0.135) with MOUSE AND KEYBOARD, 0.06 otherwise | Mouse look speed. With MOUSE AND KEYBOARD on: camera turn per mouse count (0.00005 to 0.05; overrides `bindings.ini` at start, while F1's KEY BINDINGS > MOUSE SENSITIVITY and the [ and ] keys change it while playing). With only mouse capture: right-stick push per pixel moved. | None. |
 | `DARNER_PAD_BUTTONS` | 12 button numbers, comma-separated (A, B, X, Y, LB, RB, LT, RT, View, Menu, LS, RS; 0 for none), plus 4 for a D-pad sent as buttons | not set: the layout for the pad's maker | The button layout of a generic USB pad (a no-name controller). `darner pads` shows which numbers your pad sends. Use it if buttons are mixed up on such a pad. | None. |
 | `DARNER_VEHICLE_AUTO_CENTER` | 1 = on | off (not set) | 1 swings the camera back behind a vehicle you drive. Off leaves the camera where you turned it. F8 switches it while playing. Also in F1: CONTROLS > VEHICLE AUTO-CENTER. | None. |
 | `DARNER_WHEEL_SCROLL_INVERT` | 1 = on | off (not set) | Reverses the mouse wheel in the game's menus, the map's zoom and the selection wheels. | None. |
