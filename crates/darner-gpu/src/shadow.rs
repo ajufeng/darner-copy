@@ -1038,16 +1038,21 @@ pub(crate) fn paged_sweep(frame: u64) {
     }
 }
 
-/// Mode 3, once in 30 frames, with `DARNER_PAGE_DEAD_S` (`crate::pagebuf::dead_after`): the
-/// windows written straight in that hold tiles under title memory freed that long ago are put
-/// on the list of copies the next send looks at, with nothing to send: its take makes those
-/// tiles give their memory back (`crate::pagebuf::Paged::take_dead`). A window nobody writes
-/// any more is not looked at otherwise.
+/// Mode 3, once in 30 frames: with `DARNER_PAGE_DEAD_S` (`crate::pagebuf::dead_after`) the
+/// windows written straight in that hold tiles under title memory freed that long ago, and with
+/// `DARNER_PAGE_DRAIN` (`crate::pagebuf::drain`) those that hold tiles in the heap being emptied
+/// (`crate::pagebuf::drain_pick`), are put on the list of copies the next send looks at, with
+/// nothing to send: its take makes those tiles give their memory back
+/// (`crate::pagebuf::Paged::take_dead`) or move (`crate::pagebuf::Paged::take_drain`). A window
+/// nobody writes any more is not looked at otherwise.
 pub(crate) fn paged_dead_sweep(frame: u64) {
-    let Some(after) = crate::pagebuf::dead_after() else {
+    let after = crate::pagebuf::dead_after();
+    let draining = crate::pagebuf::drain();
+    if (after.is_none() && !draining) || frame == 0 || !crate::pagebuf::three() || !frame.is_multiple_of(30) {
         return;
-    };
-    if frame == 0 || !crate::pagebuf::three() || !frame.is_multiple_of(30) {
+    }
+    let place = if draining { crate::pagebuf::drain_pick() } else { None };
+    if after.is_none() && place.is_none() {
         return;
     }
     let copies: Vec<Arc<Shadow>> =
@@ -1059,7 +1064,7 @@ pub(crate) fn paged_dead_sweep(frame: u64) {
         let Some(paged) = card.paged.as_ref() else {
             continue;
         };
-        if paged.dead_due(after)
+        if (after.is_some_and(|after| paged.dead_due(after)) || place.is_some_and(|place| paged.drain_due(place)))
             && !card.touched.swap(true, Ordering::AcqRel)
             && let Some(me) = card.me.get()
         {
@@ -2155,6 +2160,12 @@ pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, DirtyRanges)>, Vec<
                     // their memory back, in the order of the queue.
                     if let Some(after) = crate::pagebuf::dead_after() {
                         plan.unmap.extend(paged.take_dead(after, &plan.direct));
+                    }
+                    // `DARNER_PAGE_DRAIN`: its tiles in the heap being emptied move to other heaps.
+                    if let Some(place) = crate::pagebuf::draining()
+                        && let Some(host) = host()
+                    {
+                        plan.left = paged.take_drain(&host.device, place, &mut plan.direct);
                     }
                     // `DARNER_PAGE_BUFFERS=4`: hot tiles' moves and sends.
                     if crate::pagebuf::four()
