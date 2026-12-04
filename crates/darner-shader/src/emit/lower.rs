@@ -444,6 +444,8 @@ struct Lower<'a> {
     /// `DARNER_MASK_RECIPES`: per lane boolean, the i1 operations it takes and whether its
     /// recipe ([`Recipe`]) takes fewer than its decision nodes.
     recipe_cost: HashMap<Bool, (usize, bool)>,
+    /// Those whose search the depth limit cut, with the depth it started at.
+    recipe_cost_cut: HashMap<Bool, (usize, bool, usize)>,
     /// Per lane boolean: its node count and the variables it tests.
     bool_shape: HashMap<Bool, (usize, std::rc::Rc<Vec<u32>>)>,
     /// Recipes [`Self::boolean`] is inside of (bounded: native stack).
@@ -1832,6 +1834,7 @@ impl<'a> Lower<'a> {
             cur: 0,
             bools: HashMap::new(),
             recipe_cost: HashMap::new(),
+            recipe_cost_cut: HashMap::new(),
             bool_shape: HashMap::new(),
             recipe_nest: 0,
             lane_bits: HashMap::new(),
@@ -4734,8 +4737,7 @@ impl<'a> Lower<'a> {
         }
         if crate::structure::mask_recipes()
             && self.recipe_nest < 4 * crate::structure::RECIPE_DEPTH
-            && let (_, true) = self.recipe_cost(b, 0)
-            && let Some(rc) = self.x.st.bools.recipe(b)
+            && let Some(rc) = self.recipe_plan(b, at)
         {
             self.recipe_nest += 1;
             let v = self.boolean_recipe(rc, at);
@@ -4814,34 +4816,75 @@ impl<'a> Lower<'a> {
     /// the recipe's operands test no variable `b` does not (so each is made of values the
     /// nodes would read) and take fewer operations than `b`'s nodes, one each.
     fn recipe_cost(&mut self, b: Bool, depth: usize) -> (usize, bool) {
+        let (cost, by_recipe, _) = self.recipe_cost_cut(b, depth);
+        (cost, by_recipe)
+    }
+
+    /// `b`'s recipe, where [`Self::boolean`] at `at` makes `b` in fewer operations by it
+    /// than by its nodes: operands already made there cost nothing.
+    fn recipe_plan(&mut self, b: Bool, at: usize) -> Option<Recipe> {
+        let rc = self.x.st.bools.recipe(b)?;
+        if !self.recipe_fits(b, rc) {
+            return None;
+        }
+        let (nodes, _) = self.bool_shape(b);
+        let mut cost = 1usize;
+        for x in rc.operands() {
+            if !self.bools.contains_key(&(at, x)) {
+                cost += self.recipe_cost(x, 0).0;
+            }
+        }
+        (cost < nodes).then_some(rc)
+    }
+
+    /// Whether `rc`'s operands test no variable `b` does not.
+    fn recipe_fits(&mut self, b: Bool, rc: Recipe) -> bool {
+        let (_, vars) = self.bool_shape(b);
+        rc.operands().into_iter().all(|x| {
+            let (_, xv) = self.bool_shape(x);
+            xv.iter().all(|v| vars.binary_search(v).is_ok())
+        })
+    }
+
+    /// [`Self::recipe_cost`], and whether the depth limit cut the search (such a cost is
+    /// not remembered: asked again from nearer the top, the recipe may be followed).
+    fn recipe_cost_cut(&mut self, b: Bool, depth: usize) -> (usize, bool, bool) {
         if b == Bool::TRUE || b == Bool::FALSE {
-            return (0, false);
+            return (0, false, false);
         }
-        if let Some(&c) = self.recipe_cost.get(&b) {
-            return c;
+        if let Some(&(c, r)) = self.recipe_cost.get(&b) {
+            return (c, r, false);
         }
-        let (nodes, vars) = self.bool_shape(b);
-        let mut best = (nodes, false);
-        if depth < crate::structure::RECIPE_DEPTH
-            && let Some(rc) = self.x.st.bools.recipe(b)
+        // (one found from as near the top or nearer: as good, and the search stays linear)
+        if let Some(&(c, r, d)) = self.recipe_cost_cut.get(&b)
+            && d <= depth
         {
-            let mut cost = 1usize;
-            let mut fits = true;
-            for x in rc.operands() {
-                let (_, xv) = self.bool_shape(x);
-                if !xv.iter().all(|v| vars.binary_search(v).is_ok()) {
-                    fits = false;
-                    break;
+            return (c, r, true);
+        }
+        let (nodes, _) = self.bool_shape(b);
+        let mut best = (nodes, false);
+        let mut cut = false;
+        if let Some(rc) = self.x.st.bools.recipe(b) {
+            if depth >= crate::structure::RECIPE_DEPTH {
+                cut = true;
+            } else if self.recipe_fits(b, rc) {
+                let mut cost = 1usize;
+                for x in rc.operands() {
+                    let (c, _, xcut) = self.recipe_cost_cut(x, depth + 1);
+                    cost += c;
+                    cut |= xcut;
                 }
-                cost += self.recipe_cost(x, depth + 1).0;
-            }
-            if fits && cost < nodes {
-                best = (cost, true);
+                if cost < nodes {
+                    best = (cost, true);
+                }
             }
         }
-        // (A cost found at the depth limit is the nodes' own: kept, it stays exact.)
-        self.recipe_cost.insert(b, best);
-        best
+        if cut {
+            self.recipe_cost_cut.insert(b, (best.0, best.1, depth));
+        } else {
+            self.recipe_cost.insert(b, best);
+        }
+        (best.0, best.1, cut)
     }
 
     /// Intersects a tracked lane-mask boolean `on` with [`Self::partial_active`]
