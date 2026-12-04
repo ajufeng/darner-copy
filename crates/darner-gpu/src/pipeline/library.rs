@@ -713,6 +713,7 @@ fn made_by_another_build(dir: &Path, keep_old: bool) -> bool {
 const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
+mod early_history;
 
 fn device_adapter(device: &ID3D12Device) -> Option<DXGI_ADAPTER_DESC1> {
     // SAFETY: the queries use the live D3D12 device and DXGI adapters.
@@ -1357,6 +1358,10 @@ fn save_inner(now: bool) -> std::io::Result<usize> {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
     let Some(dir) = DIR.get() else { return Ok(0) };
+    let checkpoint_early = early_history::enabled();
+    if now && checkpoint_early {
+        early_history::checkpoint(std::time::Duration::from_millis(200));
+    }
     // Keep periodic and shutdown saves in order through publication.
     let mut last = if now {
         LAST.lock().unwrap_or_else(|e| e.into_inner())
@@ -1404,19 +1409,26 @@ fn save_inner(now: bool) -> std::io::Result<usize> {
             0
         }
     };
-    if !USED_CHANGED.swap(false, Ordering::Relaxed) && bytes == 0 {
+    if !LISTS_CHANGED.swap(false, Ordering::Relaxed) && bytes == 0 {
         return saved;
     }
-    // Both lists describe title pipelines and stay shared across adapters.
-    let used: Vec<String> = used().iter().flatten().cloned().collect();
+    let (early, legacy_early) = if checkpoint_early {
+        (used().as_ref().map_or(0, HashSet::len), None)
+    } else {
+        let keys: Vec<String> = used().iter().flatten().cloned().collect();
+        (keys.len(), Some(keys))
+    };
     let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
     let written = std::fs::create_dir_all(dir)
         .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
-        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
+        .and_then(|()| match legacy_early {
+            Some(keys) => write_atomically(&dir.join(EARLY_FILE), keys.join("\n").as_bytes()),
+            None => Ok(()),
+        });
     match written {
         Ok(()) => tracing::info!(
             bytes,
-            early = used.len(),
+            early,
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
@@ -1425,7 +1437,7 @@ fn save_inner(now: bool) -> std::io::Result<usize> {
             "host pipeline library saved"
         ),
         Err(error) => {
-            USED_CHANGED.store(true, Ordering::Relaxed);
+            LISTS_CHANGED.store(true, Ordering::Relaxed);
             tracing::warn!(%error, "shared pipeline lists not saved");
         }
     }
@@ -1941,7 +1953,7 @@ pub(crate) fn slow_ms(key: &str) -> u64 {
 pub(crate) fn note_time(key: &str, ms: u64) {
     if ms < SLOW_MS {
         if slow_ones().as_mut().and_then(|s| s.remove(key)).is_some() {
-            USED_CHANGED.store(true, Ordering::Relaxed);
+            LISTS_CHANGED.store(true, Ordering::Relaxed);
         }
         return;
     }
@@ -1950,13 +1962,13 @@ pub(crate) fn note_time(key: &str, ms: u64) {
     if ms > *known {
         *known = ms;
         // With the next save of the early list.
-        USED_CHANGED.store(true, Ordering::Relaxed);
+        LISTS_CHANGED.store(true, Ordering::Relaxed);
     }
 }
 
 /// Title pipeline keys requested by draws or dispatches (this run and the last).
 static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-static USED_CHANGED: AtomicBool = AtomicBool::new(false);
+static LISTS_CHANGED: AtomicBool = AtomicBool::new(false);
 
 fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
     let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
@@ -2010,7 +2022,12 @@ pub(crate) fn note_used(key: &str) -> bool {
         return false;
     }
     if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
-        USED_CHANGED.store(true, Ordering::Relaxed);
+        if early_history::enabled() {
+            drop(used);
+            early_history::changed();
+        } else {
+            LISTS_CHANGED.store(true, Ordering::Relaxed);
+        }
     }
     true
 }
