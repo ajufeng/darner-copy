@@ -779,18 +779,37 @@ fn finish_preload(done: std::io::Result<std::process::ExitStatus>, warmup_mark: 
     match done {
         Ok(s) if s.success() => {
             if let Some(mark) = warmup_mark {
-                // The marker records a completed preload. Its presence alone matters.
-                let written = mark.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
-                    std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(mark)
-                });
-                if let Err(e) = written {
-                    println!("{}", tr_format("play.preload.marker_failed", &[&mark.display(), &e]));
-                }
+                write_mark(mark);
             }
             println!("{}", tr_format("play.preload.finished", &[&minutes]));
         }
         Ok(s) => println!("{}", tr_format("play.preload.stopped", &[&s, &minutes])),
         Err(e) => println!("{}", tr_format("play.preload.spawn_failed", &[&e])),
+    }
+}
+
+/// The marker records a completed preload. Its presence alone matters.
+fn write_mark(mark: &Path) {
+    let written = mark.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+        std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(mark)
+    });
+    if let Err(e) = written {
+        println!("{}", tr_format("play.preload.marker_failed", &[&mark.display(), &e]));
+    }
+}
+
+/// `darner preload` from a shell or a script, over every known pipeline of the whole title:
+/// recorded for this darner.exe's bytes as the first start's preload window records its own, so
+/// the next `darner play` does not run the whole preload a second time (it did, 30.6 min, after
+/// a script's `darner preload <game folder> --all` that had just finished).
+/// Not with a named cache (benches, tests): the mark is for the default cache.
+pub(crate) fn record_preload() {
+    if darner_core::folders::cache_named() {
+        return;
+    }
+    let program = std::env::current_exe().ok();
+    if let Some(mark) = home().ok().zip(program).and_then(|(home, program)| mark_path(&home, &program)) {
+        write_mark(&mark);
     }
 }
 
@@ -3029,6 +3048,23 @@ mod tests {
         assert_eq!(warmup_mark(dir.path(), &program).as_deref(), Some(mark.as_path()));
 
         finish_preload(Ok(ExitStatus::from_raw(0)), Some(&mark), 0.0);
+        assert!(mark.is_file());
+        assert!(warmup_mark(dir.path(), &program).is_none());
+    }
+
+    #[test]
+    fn a_preload_mark_can_be_written_twice() {
+        // The preload window's `darner preload --all` records it, then the start that opened the
+        // window records it again: the second write keeps it.
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("launcher");
+        std::fs::write(&program, b"test launcher").unwrap();
+        let mark = mark_path(dir.path(), &program).unwrap();
+        assert!(!mark.parent().unwrap().exists());
+
+        write_mark(&mark);
+        assert!(warmup_mark(dir.path(), &program).is_none());
+        write_mark(&mark);
         assert!(mark.is_file());
         assert!(warmup_mark(dir.path(), &program).is_none());
     }
