@@ -2390,11 +2390,9 @@ fn needs_pipelines(pipelines: &Path, library: &Path, ours: Option<&str>) -> bool
         let loaded = ours.is_none_or(|ours| {
             std::fs::read_to_string(dir.join("host-pipelines.translator")).is_ok_and(|theirs| theirs.trim() == ours.trim())
         });
-        loaded
-            && std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
-                e.file_name().to_string_lossy().starts_with("host-pipelines.bin")
-                    && e.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
-            })
+        loaded && ["host-pipelines.bin", "host-pipelines.next"].into_iter().any(|name| {
+            std::fs::metadata(dir.join(name)).is_ok_and(|m| m.is_file() && m.len() > 0)
+        })
     }
     let mut cards = std::fs::read_dir(library.join("adapters")).into_iter().flatten().flatten();
     let made = made_in(library, ours) || cards.any(|card| made_in(&card.path(), ours));
@@ -3300,6 +3298,13 @@ mod tests {
         std::fs::write(deeper.join("host-pipelines.bin"), [1u8; 8]).unwrap();
         std::fs::write(deeper.join("host-pipelines.translator"), "ours 1").unwrap();
         assert!(needs_pipelines(&pipelines, &shared, Some("ours 1")));
+
+        // The runtime recognizes an exact primary or pending name, not a backup.
+        std::fs::write(scoped.join("host-pipelines.translator"), "ours 1").unwrap();
+        std::fs::rename(scoped.join("host-pipelines.bin"), scoped.join("host-pipelines.bin.bak")).unwrap();
+        assert!(needs_pipelines(&pipelines, &shared, Some("ours 1")));
+        std::fs::write(scoped.join("host-pipelines.next"), [1u8; 8]).unwrap();
+        assert!(!needs_pipelines(&pipelines, &shared, Some("ours 1")));
     }
 
     #[test]
