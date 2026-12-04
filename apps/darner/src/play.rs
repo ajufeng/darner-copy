@@ -2360,7 +2360,13 @@ pub(crate) fn preload_needed(ready: &Ready) -> Option<PathBuf> {
         return None;
     }
     let cfg = darner_core::Config::load().ok()?;
-    let empty = needs_pipelines(&cfg.cache_dir.join("pipelines"));
+    // `DARNER_LIBRARY_KEEP_OLD=1`: the game loads a library whoever made it.
+    let ours = if std::env::var_os("DARNER_LIBRARY_KEEP_OLD").is_some_and(|v| v == "1") {
+        None
+    } else {
+        darner_hle::modules::d3d12x::shader_translator_id()
+    };
+    let empty = needs_pipelines(&cfg.cache_dir.join("pipelines"), ours.as_deref());
     if empty && ready.preload_mark.is_some() {
         println!("{}", tr("play.preload.cache_empty"));
         println!("{}", tr("play.preload.duration"));
@@ -2370,18 +2376,26 @@ pub(crate) fn preload_needed(ready: &Ready) -> Option<PathBuf> {
 
 /// The title's pipeline book is there (what a preload makes from) but no host
 /// pipelines were made from it. Without a book a preload has nothing to make,
-/// and the game records one as it plays.
-fn needs_pipelines(pipelines: &Path) -> bool {
-    fn made_in(dir: &Path) -> bool {
+/// and the game records one as it plays. With `ours` (this build's translator id), host
+/// pipelines count only beside a `host-pipelines.translator` that names it: the game starts
+/// an empty library in place of another build's (#192), which `clear_stale_shaders` leaves in
+/// a cache folder the caller named.
+fn needs_pipelines(pipelines: &Path, ours: Option<&str>) -> bool {
+    fn made_in(dir: &Path, ours: Option<&str>) -> bool {
+        let loaded = ours.is_none_or(|ours| {
+            std::fs::read_to_string(dir.join("host-pipelines.translator")).is_ok_and(|theirs| theirs.trim() == ours.trim())
+        });
         std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
             if e.file_type().is_ok_and(|t| t.is_dir()) {
-                made_in(&e.path())
+                made_in(&e.path(), ours)
             } else {
-                e.file_name().to_string_lossy().starts_with("host-pipelines.bin") && e.metadata().is_ok_and(|m| m.len() > 0)
+                loaded
+                    && e.file_name().to_string_lossy().starts_with("host-pipelines.bin")
+                    && e.metadata().is_ok_and(|m| m.len() > 0)
             }
         })
     }
-    pipelines.join("known-pipelines.bin").is_file() && !made_in(pipelines)
+    pipelines.join("known-pipelines.bin").is_file() && !made_in(pipelines, ours)
 }
 
 /// Finds the title, puts the settings into the environment and names the
@@ -3242,11 +3256,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("adapters/gpu0")).unwrap();
         // No book: nothing to make.
-        assert!(!needs_pipelines(&dir));
+        assert!(!needs_pipelines(&dir, None));
         std::fs::write(dir.join("known-pipelines.bin"), [1u8; 8]).unwrap();
-        assert!(needs_pipelines(&dir));
+        assert!(needs_pipelines(&dir, None));
         std::fs::write(dir.join("adapters/gpu0/host-pipelines.bin"), [1u8; 8]).unwrap();
-        assert!(!needs_pipelines(&dir));
+        assert!(!needs_pipelines(&dir, None));
+        // A library the game will not load (no mark, or another build's) is none made.
+        assert!(needs_pipelines(&dir, Some("ours 1")));
+        std::fs::write(dir.join("adapters/gpu0/host-pipelines.translator"), "theirs 1").unwrap();
+        assert!(needs_pipelines(&dir, Some("ours 1")));
+        std::fs::write(dir.join("adapters/gpu0/host-pipelines.translator"), "ours 1").unwrap();
+        assert!(!needs_pipelines(&dir, Some("ours 1")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
