@@ -1344,8 +1344,9 @@ fn save_inner(now: bool) -> std::io::Result<usize> {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
     let Some(dir) = DIR.get() else { return Ok(0) };
-    if now {
-        early_history::checkpoint();
+    let checkpoint_early = early_history::enabled();
+    if now && checkpoint_early {
+        early_history::checkpoint(std::time::Duration::from_millis(200));
     }
     // Keep periodic and shutdown saves in order through publication.
     let mut last = if now {
@@ -1394,13 +1395,22 @@ fn save_inner(now: bool) -> std::io::Result<usize> {
             0
         }
     };
-    if !SLOW_CHANGED.swap(false, Ordering::Relaxed) && bytes == 0 {
+    if !LISTS_CHANGED.swap(false, Ordering::Relaxed) && bytes == 0 {
         return saved;
     }
-    let early = used().as_ref().map_or(0, HashSet::len);
+    let (early, legacy_early) = if checkpoint_early {
+        (used().as_ref().map_or(0, HashSet::len), None)
+    } else {
+        let keys: Vec<String> = used().iter().flatten().cloned().collect();
+        (keys.len(), Some(keys))
+    };
     let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
     let written = std::fs::create_dir_all(dir)
-        .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()));
+        .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
+        .and_then(|()| match legacy_early {
+            Some(keys) => write_atomically(&dir.join(EARLY_FILE), keys.join("\n").as_bytes()),
+            None => Ok(()),
+        });
     match written {
         Ok(()) => tracing::info!(
             bytes,
@@ -1413,8 +1423,8 @@ fn save_inner(now: bool) -> std::io::Result<usize> {
             "host pipeline library saved"
         ),
         Err(error) => {
-            SLOW_CHANGED.store(true, Ordering::Relaxed);
-            tracing::warn!(%error, "slow pipeline list not saved");
+            LISTS_CHANGED.store(true, Ordering::Relaxed);
+            tracing::warn!(%error, "shared pipeline lists not saved");
         }
     }
     saved
@@ -1929,7 +1939,7 @@ pub(crate) fn slow_ms(key: &str) -> u64 {
 pub(crate) fn note_time(key: &str, ms: u64) {
     if ms < SLOW_MS {
         if slow_ones().as_mut().and_then(|s| s.remove(key)).is_some() {
-            SLOW_CHANGED.store(true, Ordering::Relaxed);
+            LISTS_CHANGED.store(true, Ordering::Relaxed);
         }
         return;
     }
@@ -1938,13 +1948,13 @@ pub(crate) fn note_time(key: &str, ms: u64) {
     if ms > *known {
         *known = ms;
         // With the next save of the early list.
-        SLOW_CHANGED.store(true, Ordering::Relaxed);
+        LISTS_CHANGED.store(true, Ordering::Relaxed);
     }
 }
 
 /// Title pipeline keys requested by draws or dispatches (this run and the last).
 static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-static SLOW_CHANGED: AtomicBool = AtomicBool::new(false);
+static LISTS_CHANGED: AtomicBool = AtomicBool::new(false);
 
 fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
     let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1998,8 +2008,12 @@ pub(crate) fn note_used(key: &str) -> bool {
         return false;
     }
     if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
-        drop(used);
-        early_history::changed();
+        if early_history::enabled() {
+            drop(used);
+            early_history::changed();
+        } else {
+            LISTS_CHANGED.store(true, Ordering::Relaxed);
+        }
     }
     true
 }
