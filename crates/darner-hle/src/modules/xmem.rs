@@ -2194,6 +2194,106 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     })
 }
 
+/// Where DirectStorage writes title memory `[at, at + len)` when views kept
+/// in our books alone show all of it, one after another ([`soft_views`]):
+/// the section's own view of their pages, as for a destination given by
+/// page number ([`page_window`]). `None` otherwise: the destination is
+/// written at the title's address.
+///
+/// Why: a destination given by address was written there through the kernel,
+/// which needs a view of the host's: such a view was made one first
+/// (`darner_gpu::kernel_writing`, 99.8 % of the views made real in a drive
+/// with `DARNER_SOFT_VIEWS=1`), a map and later an unmap, each waiting for
+/// the process's address-space lock with the title's streaming thread. The
+/// title maps its pool a page a call, so a destination often spans views.
+pub(crate) fn soft_targets(at: usize, len: usize) -> Option<SoftTargets> {
+    let end = at.checked_add(len)?;
+    if len == 0 || !maybe_lazy(at, len) {
+        return None;
+    }
+    // The views, under the lock; their sections' views after it (a first
+    // one is a map).
+    let mut views: Vec<(usize, usize, Slice)> = Vec::new();
+    {
+        let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+        let mut pos = at;
+        while pos < end {
+            let (&base, (size, slice)) = lazy.range(..=pos).next_back()?;
+            if pos >= base + size || base % PAGE != 0 || size % PAGE != 0 {
+                return None;
+            }
+            views.push((base, *size, slice.clone()));
+            pos = base + size;
+        }
+    }
+    let mut targets = SoftTargets { pieces: Vec::new(), slices: Vec::new(), within: at % PAGE, len };
+    for (base, size, slice) in views {
+        let (from, to) = (at.max(base), end.min(base + size));
+        let first = (from - base) / PAGE;
+        let pages = (to - base).div_ceil(PAGE) - first;
+        let window = slice.section.window(slice.index + first, pages)? + (from - base) % PAGE;
+        match targets.pieces.last_mut() {
+            Some((start, n, _)) if *start + *n == window => *n += to - from,
+            _ => targets.pieces.push((window, to - from, slice.section.clone())),
+        }
+        targets.slices.extend((first..first + pages).map(|k| Some(Slice { section: slice.section.clone(), index: slice.index + k })));
+    }
+    Some(targets)
+}
+
+/// [`soft_targets`]: where the bytes go in the sections' own views (address,
+/// bytes, the section held), in order; the pages they land in, a slice a
+/// page, the first holding the write's first byte `within` into it.
+pub(crate) struct SoftTargets {
+    pieces: Vec<(usize, usize, Arc<Section>)>,
+    slices: Vec<Option<Slice>>,
+    within: usize,
+    len: usize,
+}
+
+impl SoftTargets {
+    /// Runs `fill` on the destination's bytes: in place when they are one
+    /// piece, else through a buffer copied to the pieces. As in place, the
+    /// buffer starts with the bytes there, and only the `n` bytes `fill` says
+    /// it produced go back: a zlib stream may end short of the destination,
+    /// whose rest keeps what it held (the title packs small textures side by
+    /// side).
+    pub(crate) fn fill<E>(&mut self, mut fill: impl FnMut(&mut [u8]) -> Result<usize, E>) -> Result<usize, E> {
+        if let [(at, n, _)] = self.pieces[..] {
+            // SAFETY: committed bytes of the section's view, held by the piece.
+            return fill(unsafe { std::slice::from_raw_parts_mut(at as *mut u8, n) });
+        }
+        let mut data = vec![0u8; self.len];
+        let mut done = 0;
+        for &(at, k, _) in &self.pieces {
+            // SAFETY: `k` committed bytes of the section's view, held by the piece.
+            unsafe { std::ptr::copy_nonoverlapping(at as *const u8, data[done..].as_mut_ptr(), k) };
+            done += k;
+        }
+        let n = fill(&mut data)?.min(self.len);
+        let mut done = 0;
+        for &(at, k, _) in &self.pieces {
+            let k = k.min(n - done);
+            // SAFETY: `k` committed bytes of the section's view, held by the piece.
+            unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), at as *mut u8, k) };
+            done += k;
+        }
+        Ok(n)
+    }
+
+    /// The bytes are there: the GPU side is told at every address that shows
+    /// their pages, the title's own among them, as [`pages_written`] tells it.
+    pub(crate) fn written(&self) {
+        for (at, bytes) in shown_of(&self.slices, self.within, self.within + self.len) {
+            if stream_notice() {
+                darner_gpu::stream_memory_written(at, bytes, true);
+            } else {
+                darner_gpu::title_memory_written(at, bytes, true);
+            }
+        }
+    }
+}
+
 /// The title addresses that show bytes `[offset, offset + len)` of `pages`
 /// now, byte for byte, as runs (address, bytes) in address order: a write
 /// to the pages through a view of our own ([`page_window`],
@@ -2213,6 +2313,14 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
         let table = page_table();
         touched.iter().map(|page| table.pages.get(page).cloned()).collect()
     };
+    shown_of(&slices, offset, end)
+}
+
+/// [`shown_at`] of the pages `slices`, the first of which holds byte
+/// `offset` of the write (`offset % PAGE` into it) and the last its byte
+/// `end - 1`.
+fn shown_of(slices: &[Option<Slice>], offset: usize, end: usize) -> Vec<(usize, usize)> {
+    let first = offset / PAGE;
     let mut pieces: Vec<(usize, usize)> = Vec::new();
     {
         let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
@@ -5986,6 +6094,58 @@ mod tests {
         map_pages(pool as *mut c_void, 4, std::ptr::null(), true);
         assert_eq!(host(heap + 2 * PAGE), MEM_RESERVE);
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn writes_into_views_in_the_books_alone_go_to_their_pages() {
+        use_soft_views();
+        let mut pages = [0usize; 3];
+        let mut n = 3;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let pool = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
+        let in_books = |at: usize| LAZY.read().unwrap().contains_key(&at);
+        let write = |at: usize, bytes: &[u8]| {
+            let mut targets = soft_targets(at, bytes.len()).expect("in views in the books");
+            assert_eq!(targets.fill(|out: &mut [u8]| -> Result<usize, ()> {
+                out.copy_from_slice(bytes);
+                Ok(out.len())
+            }), Ok(bytes.len()));
+            targets.written();
+        };
+        // The title maps its pool a call a page: pages 0 and 1 in order (one
+        // run of the section), then page 2 before page 0 (two runs).
+        for (k, page) in [pages[0], pages[1], pages[2], pages[0]].iter().enumerate() {
+            assert_eq!(map_pages((pool + k * PAGE) as *mut c_void, 1, page, true) as usize, pool + k * PAGE);
+        }
+        // Across the seam of two views of one run: in place.
+        write(pool + PAGE - 3, &[1, 2, 3, 4, 5, 6]);
+        assert_eq!(page_bytes(pages[0])[PAGE - 3..], [1, 2, 3]);
+        assert_eq!(page_bytes(pages[1])[..3], [4, 5, 6]);
+        // Across views of pages out of order: through a buffer.
+        write(pool + 3 * PAGE - 2, &[7, 8, 9, 10]);
+        assert_eq!(page_bytes(pages[2])[PAGE - 2..], [7, 8]);
+        assert_eq!(page_bytes(pages[0])[..2], [9, 10]);
+        // A fill that ends short of the destination leaves the rest as it held.
+        let mut targets = soft_targets(pool + 3 * PAGE - 2, 4).expect("in views in the books");
+        assert_eq!(targets.fill(|out: &mut [u8]| -> Result<usize, ()> {
+            out[..3].copy_from_slice(&[11, 12, 13]);
+            Ok(3)
+        }), Ok(3));
+        assert_eq!(page_bytes(pages[2])[PAGE - 2..], [11, 12]);
+        assert_eq!(page_bytes(pages[0])[..2], [13, 10]);
+        write(pool + 3 * PAGE - 2, &[7, 8, 9, 10]);
+        // No view was made one of the host's, and the views read what was written.
+        assert!((0..4).all(|k| in_books(pool + k * PAGE)));
+        let mut out = [0u8; 4];
+        assert_eq!(soft_read(pool + 3 * PAGE, out.as_mut_ptr(), 4), (true, 4));
+        assert_eq!(out, [9, 10, 0, 0]);
+        // Past the views, or where none is: written at the address.
+        assert!(soft_targets(pool + 4 * PAGE - 2, 4).is_none());
+        assert!(soft_targets(pool + 4 * PAGE, 1).is_none());
+        assert!(soft_targets(pool, 0).is_none());
+        map_pages(pool as *mut c_void, 4, std::ptr::null(), true);
+        assert!(soft_targets(pool, 1).is_none());
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
     }
 
     /// A reader of title memory in place (holding the runtime's reading

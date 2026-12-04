@@ -2877,6 +2877,13 @@ fn into_destination(
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
+        // In views kept in our books alone: through the sections' own views,
+        // as a page destination, so no view need be made one of the host's.
+        if let Some(mut targets) = super::xmem::soft_targets(request.destination as usize, len) {
+            let filled = targets.fill(&mut fill).map(drop);
+            targets.written();
+            return filled;
+        }
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
