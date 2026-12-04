@@ -31,6 +31,16 @@
 //! at most a second, then the pipeline is made again a second later
 //! (`pipeline::make`, `RETRY_AFTER_MS`), and is never recorded as refused.
 //!
+//! A compile a draw is waiting on (a pipeline worker making a pipeline with
+//! waiters, see [`asked`], or any thread other than the workers) goes first
+//! (`DARNER_COMPILE_WAITED_FIRST`, on): while one waits to start, no compile
+//! nobody waits on is let start, and under the soft floor one such compile
+//! may run beside the one that runs anyway. The commit floor holds for it as
+//! for any other. Before, under the soft floor a frame's pipeline queued among
+//! the workers' early compiles and took its turn by chance: one 32 GB run
+//! (issue #70) had a pass over the screen wait 7.6 s, with 374 of 743 compiles
+//! held at the gate.
+//!
 //! `DARNER_COMPILE_MEMORY=0` leaves the admission out (compiles are still
 //! measured and logged).
 //!
@@ -41,8 +51,9 @@
 //! the same compile window are still counted, which errs towards a dearer
 //! compile, the safe side.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, Once, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::memguard::{Figures, Floors, Verdict};
@@ -78,6 +89,44 @@ fn on() -> bool {
         );
         on
     })
+}
+
+/// Whether a compile a draw waits on goes first (`DARNER_COMPILE_WAITED_FIRST`,
+/// on; `0`: every compile takes its turn alike, as before).
+fn waited_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_COMPILE_WAITED_FIRST").is_none_or(|v| v != "0"))
+}
+
+/// Whether a draw is waiting on what this thread makes now.
+type Asked = Arc<dyn Fn() -> bool + Send + Sync>;
+
+thread_local! {
+    /// Set by a pipeline worker for the length of one pipeline ([`asked`]).
+    static ASKED: RefCell<Option<Asked>> = const { RefCell::new(None) };
+}
+
+/// Runs `make` with `waited` telling [`begin`] whether a draw waits on the
+/// compile it is asked for. Asked again while the compile waits to start: a
+/// draw may come to wait on it meanwhile ([`nudge`]).
+pub(crate) fn asked<R>(waited: Asked, make: impl FnOnce() -> R) -> R {
+    struct Reset(Option<Asked>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            ASKED.with(|a| *a.borrow_mut() = before);
+        }
+    }
+    let _reset = Reset(ASKED.with(|a| a.borrow_mut().replace(waited)));
+    make()
+}
+
+/// A draw began to wait on a pipeline: compiles waiting to start look again
+/// at once, instead of at their next look (200 ms).
+pub(crate) fn nudge() {
+    if let Some(g) = GATE.get() {
+        g.changed.notify_all();
+    }
 }
 
 /// What compiles are expected to take, from what they took.
@@ -127,6 +176,8 @@ struct Running {
     peak_private: u64,
     /// The most compiles that ran with this one (itself included).
     overlap: u64,
+    /// A draw waited on it when it started.
+    waited: bool,
 }
 
 #[derive(Default)]
@@ -145,11 +196,23 @@ struct State {
     /// The biggest compiles measured: (bytes, program name).
     biggest: Vec<(u64, String)>,
     started_since_line: u64,
+    /// Compiles a draw waits on go first ([`waited_first`]).
+    first: bool,
+    /// Compiles a draw waits on that are waiting to start now.
+    waited_waiting: usize,
+    /// Of the compiles started, those a draw waited on; of them, those that
+    /// had to wait to start, and for how long; and those let start beside the
+    /// one running under the soft floor.
+    waited_started: u64,
+    waited_held: u64,
+    waited_held_ms: u64,
+    beside: u64,
 }
 
 impl State {
     /// Admits a compile if the rule says so; the figures are the system's now.
     /// Returns the verdict and, if admitted, the compile's id.
+    #[cfg(test)]
     fn try_start(
         &mut self,
         name: &str,
@@ -159,22 +222,60 @@ impl State {
         gated: bool,
         just_failed: bool,
     ) -> (Verdict, u64) {
+        self.try_start_as(name, figures, floors, private, gated, just_failed, false)
+    }
+
+    /// [`State::try_start`] for a compile a draw may be waiting on (`waited`).
+    #[allow(clippy::too_many_arguments)]
+    fn try_start_as(
+        &mut self,
+        name: &str,
+        figures: Option<Figures>,
+        floors: Floors,
+        private: u64,
+        gated: bool,
+        just_failed: bool,
+        waited: bool,
+    ) -> (Verdict, u64) {
         let mut verdict = if gated {
             admit(figures, floors, self.running.len(), self.estimator.expected(), just_failed)
         } else {
             Verdict::Allow
         };
+        let mut beside = false;
         // Short of free physical memory (a soft floor): compiles go one at a
         // time, never refused for that alone.
         if verdict == Verdict::Throttle && self.running.is_empty() {
             verdict = Verdict::Allow;
+        } else if verdict == Verdict::Throttle
+            && self.first
+            && waited
+            && !just_failed
+            && !self.running.iter().any(|r| r.waited)
+        {
+            // One a draw waits on does not queue behind one nobody waits on:
+            // it runs beside it (the commit floor was asked above).
+            verdict = Verdict::Allow;
+            beside = true;
+        }
+        // One nobody waits on lets the ones a draw waits on go first.
+        if verdict == Verdict::Allow && gated && self.first && !waited && self.waited_waiting > 0 {
+            verdict = Verdict::Throttle;
         }
         let id = self.next_id;
         if verdict == Verdict::Allow {
             self.next_id += 1;
             self.started += 1;
             self.started_since_line += 1;
-            self.running.push(Running { id, name: name.to_owned(), private_at_start: private, peak_private: private, overlap: 1 });
+            self.beside += u64::from(beside);
+            self.running.push(Running {
+                id,
+                name: name.to_owned(),
+                private_at_start: private,
+                peak_private: private,
+                overlap: 1,
+                waited,
+            });
             let n = self.running.len() as u64;
             self.most_at_once = self.most_at_once.max(n);
             for r in &mut self.running {
@@ -216,10 +317,14 @@ struct Gate {
     changed: Condvar,
 }
 
+static GATE: OnceLock<Gate> = OnceLock::new();
+
 fn gate() -> &'static Gate {
-    static GATE: OnceLock<Gate> = OnceLock::new();
     static SAMPLER: Once = Once::new();
-    let g = GATE.get_or_init(|| Gate { state: Mutex::new(State::default()), changed: Condvar::new() });
+    let g = GATE.get_or_init(|| Gate {
+        state: Mutex::new(State { first: waited_first(), ..State::default() }),
+        changed: Condvar::new(),
+    });
     SAMPLER.call_once(|| {
         if let Err(e) = std::thread::Builder::new().name("darner-compile-memory".into()).spawn(sampler) {
             tracing::warn!(error = %e, "no compile memory sampler");
@@ -255,17 +360,49 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
     let patience = if worker { WAIT_WORKER } else { WAIT_OTHER };
     let began = Instant::now();
     let mut waited = false;
+    // A thread other than the workers makes what a draw waits on; a worker
+    // says so for the pipeline it makes ([`asked`]).
+    let asked = ASKED.with(|a| a.borrow().clone());
+    let draw_waits = || !worker || asked.as_ref().is_some_and(|f| f());
+    // Whether this compile is counted in `waited_waiting` now.
+    let mut counted = false;
     let mut state = g.state.lock().unwrap_or_else(|e| e.into_inner());
+    // Leaves the count of compiles a draw waits on, however the wait ends.
+    // (What a draw waited is counted with the switch off too, to compare.)
+    let leave = |state: &mut State, counted: bool, waited: bool, asked_now: bool| {
+        state.waited_waiting -= usize::from(counted);
+        if waited && asked_now {
+            state.waited_held += 1;
+            state.waited_held_ms += began.elapsed().as_millis() as u64;
+        }
+    };
     loop {
         let figures = crate::memguard::figures_now();
         let private = process_memory().private;
-        let (verdict, id) = state.try_start(name, figures, floors, private, gated, crate::residency::upload_refused());
+        let asked_now = draw_waits();
+        let urgent = state.first && asked_now;
+        let (verdict, id) =
+            state.try_start_as(name, figures, floors, private, gated, crate::residency::upload_refused(), urgent);
         if verdict == Verdict::Allow {
+            leave(&mut state, counted, waited, asked_now);
+            state.waited_started += u64::from(asked_now);
             if waited {
                 state.waited += 1;
                 state.waited_ms += began.elapsed().as_millis() as u64;
             }
+            if counted {
+                // The ones held for it look again.
+                g.changed.notify_all();
+            }
             return Some(Permit { id });
+        }
+        if urgent != counted {
+            if urgent {
+                state.waited_waiting += 1;
+            } else {
+                state.waited_waiting -= 1;
+            }
+            counted = urgent;
         }
         // Under the soft floor of free physical memory a compile waits for
         // the ones running (there is one: with none it is let start) and is
@@ -278,6 +415,10 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
         // holding that thread.
         let impatient = !worker && began.elapsed() >= patience;
         if (verdict.refuses() && (state.running.is_empty() || began.elapsed() >= patience)) || impatient {
+            leave(&mut state, counted, waited, asked_now);
+            if counted {
+                g.changed.notify_all();
+            }
             if waited {
                 state.waited += 1;
                 state.waited_ms += began.elapsed().as_millis() as u64;
@@ -343,6 +484,8 @@ fn line(g: &Gate) {
         let biggest: Vec<String> = s.biggest.iter().map(|(b, n)| format!("{n} {} MB", b >> 20)).collect();
         format!(
             "{} running (most at once {}), {} started, {} finished, {} waited to start ({} ms in all), {} put off after waiting; \
+             a draw waited on {} of those started: {} of them waited to start ({} ms in all), {} ran beside another under the soft floor \
+             (DARNER_COMPILE_WAITED_FIRST {}); \
              one is expected to take {} MB (first guess {} MB; learned from {}: the mean {} MB, the biggest lately {} MB); \
              biggest measured: {}",
             s.running.len(),
@@ -352,6 +495,11 @@ fn line(g: &Gate) {
             s.waited,
             s.waited_ms,
             s.deferred,
+            s.waited_started,
+            s.waited_held,
+            s.waited_held_ms,
+            s.beside,
+            if s.first { "on" } else { "off" },
             s.estimator.expected() >> 20,
             FIRST_GUESS >> 20,
             s.estimator.samples,
@@ -606,6 +754,86 @@ mod tests {
         }
         let sizes: Vec<u64> = s.biggest.iter().map(|b| b.0 / GB).collect();
         assert_eq!(sizes, vec![5, 4, 3]);
+    }
+
+    fn first() -> State {
+        State { first: true, ..State::default() }
+    }
+
+    fn start_as(s: &mut State, name: &str, f: Option<Figures>, waited: bool) -> Verdict {
+        s.try_start_as(name, f, floors(), 0, true, false, waited).0
+    }
+
+    #[test]
+    fn under_the_soft_floor_a_compile_a_draw_waits_on_runs_beside_the_one_running() {
+        let short = figures(GB / 2, 40 * GB);
+        let mut s = first();
+        assert_eq!(start_as(&mut s, "early", short, false), Verdict::Allow, "one always runs");
+        assert_eq!(start_as(&mut s, "early 2", short, false), Verdict::Throttle, "the next nobody waits on waits");
+        assert_eq!(start_as(&mut s, "asked", short, true), Verdict::Allow, "one a draw waits on does not");
+        assert_eq!(s.beside, 1);
+        // One beside at a time: a second a draw waits on waits for the first.
+        let second = start_as(&mut s, "asked 2", short, true);
+        assert_eq!(second, Verdict::Throttle);
+        assert!(!second.refuses());
+        // Its end frees the place for the next.
+        let asked = s.running.iter().find(|r| r.waited).map(|r| r.id).unwrap();
+        s.finish(asked, 0);
+        assert_eq!(start_as(&mut s, "asked 2", short, true), Verdict::Allow);
+    }
+
+    #[test]
+    fn the_commit_floor_and_a_failed_allocation_hold_for_a_compile_a_draw_waits_on() {
+        // Out of commit: refused, waited on or not.
+        let mut s = first();
+        assert!(start_as(&mut s, "asked", figures(40 * GB, GB), true).refuses());
+        // An allocation that just failed: no second compile, waited on or not.
+        let mut failed = first();
+        let f = figures(GB / 2, 40 * GB);
+        assert_eq!(failed.try_start_as("early", f, floors(), 0, true, true, false).0, Verdict::Allow);
+        assert_eq!(failed.try_start_as("asked", f, floors(), 0, true, true, true).0, Verdict::Throttle);
+    }
+
+    #[test]
+    fn while_a_compile_a_draw_waits_on_waits_none_other_starts() {
+        let roomy = figures(20 * GB, 40 * GB);
+        let mut s = first();
+        s.waited_waiting = 1;
+        assert_eq!(start_as(&mut s, "early", roomy, false), Verdict::Throttle, "it goes first, even with room");
+        assert_eq!(start_as(&mut s, "asked", roomy, true), Verdict::Allow);
+        s.waited_waiting = 0;
+        assert_eq!(start_as(&mut s, "early", roomy, false), Verdict::Allow);
+        // The admission off (DARNER_COMPILE_MEMORY=0): nothing waits for it.
+        let mut off = first();
+        off.waited_waiting = 1;
+        assert_eq!(off.try_start_as("early", roomy, floors(), 0, false, false, false).0, Verdict::Allow);
+    }
+
+    #[test]
+    fn with_waited_first_off_every_compile_takes_its_turn_alike() {
+        let short = figures(GB / 2, 40 * GB);
+        let mut s = State::default();
+        assert_eq!(start_as(&mut s, "early", short, false), Verdict::Allow);
+        assert_eq!(start_as(&mut s, "asked", short, true), Verdict::Throttle, "as before: one at a time");
+        let mut free = State::default();
+        free.waited_waiting = 1;
+        assert_eq!(start_as(&mut free, "early", figures(20 * GB, 40 * GB), false), Verdict::Allow);
+    }
+
+    #[test]
+    fn a_worker_says_whether_a_draw_waits_on_what_it_makes() {
+        let now = || ASKED.with(|a| a.borrow().as_ref().map(|f| f()));
+        assert_eq!(now(), None);
+        let waiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let w = Arc::clone(&waiting);
+        asked(Arc::new(move || w.load(Ordering::SeqCst)), || {
+            assert_eq!(now(), Some(false));
+            waiting.store(true, Ordering::SeqCst);
+            assert_eq!(now(), Some(true), "asked again: a draw came to wait");
+            asked(Arc::new(|| false), || assert_eq!(now(), Some(false)));
+            assert_eq!(now(), Some(true), "the outer one is back");
+        });
+        assert_eq!(now(), None, "and none after");
     }
 
     /// A compile that is put off tells its maker (the thread's flag), and a
