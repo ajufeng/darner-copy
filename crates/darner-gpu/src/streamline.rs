@@ -1204,7 +1204,7 @@ fn game_device() -> Option<ID3D12Device> {
 /// before a start; `None` where either cannot be read.
 pub fn ram_and_page_files() -> Option<(u64, Vec<String>)> {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW};
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ, RegGetValueW};
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let key = wide(Path::new(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management"));
     let name = wide(Path::new("PagingFiles"));
@@ -1217,7 +1217,7 @@ pub fn ram_and_page_files() -> Option<(u64, Vec<String>)> {
             return None;
         }
         let read = |buf: *mut u16, size: &mut u32| {
-            RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_MULTI_SZ, std::ptr::null_mut(), buf.cast(), size)
+            RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_MULTI_SZ | RRF_RT_REG_SZ, std::ptr::null_mut(), buf.cast(), size)
         };
         let mut size = 0u32;
         if read(std::ptr::null_mut(), &mut size) != ERROR_SUCCESS {
