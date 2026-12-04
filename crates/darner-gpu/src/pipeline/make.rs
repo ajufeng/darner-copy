@@ -1161,7 +1161,7 @@ fn base_priority(screens_only: bool) -> i32 {
 fn boost(p: &Pending, up: bool) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
-        OpenThread, SetThreadPriority, THREAD_PRIORITY_NORMAL, THREAD_SET_LIMITED_INFORMATION,
+        OpenThread, SetThreadPriority, THREAD_PRIORITY_NORMAL, THREAD_SET_INFORMATION,
     };
     if !boosting() {
         return;
@@ -1175,7 +1175,9 @@ fn boost(p: &Pending, up: bool) {
     // worker that moved on meanwhile takes its base again at its next
     // pipeline.
     unsafe {
-        let thread = OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, id);
+        // The full right: Wine refuses a priority change through a handle
+        // with only the limited one, which Windows accepts.
+        let thread = OpenThread(THREAD_SET_INFORMATION, 0, id);
         if thread.is_null() {
             return;
         }
