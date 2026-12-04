@@ -377,8 +377,8 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 
 /// The folder that holds the library's file: `DARNER_LIBRARY_DIR` when it names one (a
 /// library shared by several cache folders, as proposed upstream in #1583), else the
-/// pipelines folder. The done marks stay in the pipelines folder either way.
-fn library_folder(pipelines: &Path, shared_dir: Option<std::ffi::OsString>) -> PathBuf {
+/// pipelines folder. The pipeline book and done marks stay there either way.
+pub(crate) fn library_folder(pipelines: &Path, shared_dir: Option<std::ffi::OsString>) -> PathBuf {
     match shared_dir {
         Some(d) if !d.is_empty() => PathBuf::from(d),
         _ => pipelines.to_path_buf(),
