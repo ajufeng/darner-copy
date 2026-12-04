@@ -745,8 +745,13 @@ fn read_scoped(dir: &Path) -> std::io::Result<Option<Blob>> {
                 None => Blob::read(&path),
             };
         };
-        if next.try_exists()? {
-            std::fs::rename(&next, &path)?;
+        if next.try_exists()? && let Err(promotion) = std::fs::rename(&next, &path) {
+            // An open reader can block replacement of the primary on Windows.
+            // A zero-byte pending file is present but cannot replace the primary.
+            return match Blob::read(&next)? {
+                Some(Blob::None) | None => Err(promotion),
+                Some(blob) => Ok(Some(blob)),
+            };
         }
     }
     Blob::read(&path)
@@ -2425,6 +2430,49 @@ mod tests {
         // The next start reads the new one, wherever the save left it.
         assert_eq!(read_scoped(dir.path()).unwrap().unwrap().bytes(), &new[..]);
         assert!(!dir.path().join(NEXT_FILE).exists());
+    }
+
+    #[test]
+    fn a_busy_primary_does_not_hide_the_pending_library() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIBRARY_FILE);
+        let next = dir.path().join(NEXT_FILE);
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::write(&next, b"latest").unwrap();
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path).unwrap();
+        assert_eq!(read_scoped(dir.path()).unwrap().unwrap().bytes(), b"latest");
+        assert!(next.is_file());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        drop(reader);
+        assert_eq!(read_scoped(dir.path()).unwrap().unwrap().bytes(), b"latest");
+        assert!(!next.exists());
+    }
+
+    #[test]
+    fn an_empty_pending_library_does_not_hide_the_busy_primary() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIBRARY_FILE);
+        let next = dir.path().join(NEXT_FILE);
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::write(&next, b"").unwrap();
+        let _reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)
+            .unwrap();
+
+        let (blob, _, _) = load_cache(dir.path(), Some(dir.path().to_owned()), true);
+        assert_eq!(blob.bytes(), b"old");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
     }
 
     /// The bytes at `at` of the pattern the test below writes.
