@@ -282,6 +282,7 @@ if ($env:DARNER_PRELOAD_JOBS) { $settings.DARNER_PRELOAD_JOBS = $env:DARNER_PREL
 $asked = @{}   # switches the F1 menu or -More set: play mode's defaults never replace them
 foreach ($k in $menu.Keys) {
     if ($k -like 'DARNER_MENU_*') { continue }
+    if ($k -eq 'DARNER_FRAMEGEN_X' -and $menu.Contains('DARNER_MENU_FRAMEGEN')) { continue }
     $asked[$k] = $true
     if ($k -eq 'DARNER_TEXTURE_ROOM_PERCENT') { $settings.Remove('DARNER_FRAMEGEN_ROOM_RESERVE') }
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }

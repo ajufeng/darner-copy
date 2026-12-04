@@ -1285,7 +1285,8 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     }
     // 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
     let (mut framegen, mut times) = (o.framegen.is_some(), o.framegen.unwrap_or(2));
-    if let Some(saved) = saved("DARNER_MENU_FRAMEGEN") {
+    let saved_framegen = saved("DARNER_MENU_FRAMEGEN");
+    if let Some(saved) = saved_framegen {
         let n = saved.parse::<u32>().ok().filter(|n| (1..=6).contains(n));
         framegen = n.is_some();
         if let Some(n) = n.filter(|n| *n >= 2) {
@@ -1396,6 +1397,10 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("DARNER_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("DARNER_MENU_") && k != "DARNER_REFLEX") {
+        // The old plain factor remains a fallback for files with no F1 choice.
+        if k == "DARNER_FRAMEGEN_X" && saved_framegen.is_some() {
+            continue;
+        }
         if k == "DARNER_TEXTURE_ROOM_PERCENT" {
             s.remove("DARNER_FRAMEGEN_ROOM_RESERVE");
         }
@@ -3696,6 +3701,31 @@ DARNER_MENU_ULTRA=1
         assert!(!s.contains_key("DARNER_FSR_FRAMEGEN"));
         // DLSS frame generation itself is fine with DLAA
         assert_eq!(get("DARNER_FRAMEGEN"), Some("1"));
+    }
+
+    #[test]
+    fn the_saved_framegen_choice_takes_precedence_over_a_legacy_factor() {
+        let sdk = Some(Path::new("sdk"));
+        let mut opts = options();
+        opts.framegen_ready = true;
+        for (text, expected) in [
+            ("DARNER_MENU_FRAMEGEN=2\nDARNER_FRAMEGEN_X=4\n", "2"),
+            ("DARNER_MENU_FRAMEGEN=0\nDARNER_FRAMEGEN_X=4\n", "0"),
+            ("DARNER_FRAMEGEN_X=4\n", "4"),
+        ] {
+            let (settings, _) = settings(&opts, &parse_menu(text), sdk);
+            assert_eq!(settings["DARNER_FRAMEGEN_X"], expected);
+        }
+        let menu = parse_menu("DARNER_MENU_FRAMEGEN=2\nDARNER_FRAMEGEN_X=4\n");
+        for key in ["DARNER_FRAMEGEN_X", "VICTORY_FRAMEGEN_X"] {
+            opts.more = vec![format!("{key}=5")];
+            let (settings, _) = settings(&opts, &menu, sdk);
+            assert_eq!(settings["DARNER_FRAMEGEN_X"], "5");
+        }
+        opts.more.clear();
+        opts.fg_type = "fsr4".to_owned();
+        let (settings, _) = settings(&opts, &menu, None);
+        assert_eq!(settings["DARNER_FRAMEGEN_X"], "2");
     }
 
     /// A blanked DARNER_THIN does not turn DLSS frame generation off: it needs the line.
