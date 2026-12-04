@@ -441,6 +441,176 @@ fn a_window_written_straight_into_its_tiles_round_trip_in_mode_three() {
     unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
 }
 
+/// `DARNER_PAGE_DEAD_S` through the real path of a submission, on the card `DARNER_ADAPTER`
+/// names: of a window written straight into its tiles, the tiles wholly under
+/// memory the title freed that long ago give their memory back at the next send, with nothing
+/// written (they read zeros; the pool has their tiles again once the submissions have run). A
+/// tile written anything but zeros since its memory was freed stays, a tile freed in part stays,
+/// nothing leaves before its time, and a tile that left gets memory again, whole from title
+/// memory, when a refresh finds bytes there. Run with `DARNER_PAGE_BUFFERS=3` and
+/// `DARNER_PAGE_DEAD_S=1` (else skipped).
+#[test]
+#[ignore = "on the card DARNER_ADAPTER names, with DARNER_PAGE_BUFFERS=3 and DARNER_PAGE_DEAD_S=1: run it by name with --ignored --nocapture"]
+fn tiles_under_freed_title_memory_give_their_memory_back_in_mode_three() {
+    use crate::pagebuf::STATS;
+    let Some(host) = crate::pagebuf::test_card() else {
+        return;
+    };
+    let Some(after) = crate::pagebuf::dead_after() else {
+        eprintln!("not DARNER_PAGE_DEAD_S; skipped");
+        return;
+    };
+    if !crate::pagebuf::three() || !super::cards() || !host.card_ready() || crate::pagebuf::tier(&host.device) < 2 {
+        eprintln!("not DARNER_PAGE_BUFFERS=3 on an adapter of tiled resources tier 2, or no copies with two sides; skipped");
+        return;
+    }
+    // SAFETY: fresh zeroed pages of the test's own, freed at the end.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+    assert_ne!(base, 0);
+    // SAFETY: the test's pages; no list is in the air between the submissions.
+    let title = |at: usize, len: usize| unsafe { std::slice::from_raw_parts_mut((base + at) as *mut u8, len) };
+    let (buffer, paged) = crate::pagebuf::make_direct_on(&host.device, BYTES as u64).expect("a reserved buffer written straight in");
+    let (staging, mirror) = super::CardCpu::lazy(BYTES as u64).expect("a mirror only reserved");
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, mirror, gpu, base as u64, BYTES as u64);
+    shadow.window = true;
+    shadow.card = Some(super::Card {
+        staging,
+        before: Default::default(),
+        before_lock: Default::default(),
+        dirty: Default::default(),
+        sent: Default::default(),
+        touched: Default::default(),
+        me: Default::default(),
+        nomirror: Default::default(),
+        size: BYTES as u64,
+        arena: super::Arena::No,
+        system: true,
+        paged: Some(paged.clone()),
+        seen: None,
+        onepass: Default::default(),
+    });
+    // (As `made_window` does for such a window.)
+    shadow.card.as_ref().unwrap().nomirror.off.store(true, Ordering::SeqCst);
+    let shadow = Arc::new(shadow);
+    super::carded(&shadow);
+    let readback = host.read_back_buffer(BYTES as u64).expect("readback");
+    let given = || paged.bytes().0 / TILE as u64;
+    let stat = |i: usize| STATS[i].load(Ordering::Relaxed);
+    let equal = |card: &[u8], step: &str| {
+        assert_eq!(first_difference(card, title(0, BYTES)), None, "{step}: the card's side is title memory");
+    };
+    // Whether shaders read tile `tile` of the window through `cpu`, a tile's place in the PC's
+    // memory: a byte put there behind the window's back shows on the card or does not.
+    let reads = |cpu: usize, tile: usize, step: &str| {
+        assert_ne!(cpu, 0, "{step}");
+        // SAFETY: a tile of a pool heap the CPU sees, mapped for as long as the heap lives (the
+        // window's other tiles hold it); no list is in the air; the byte is put back.
+        let was = unsafe { std::ptr::replace((cpu + 777) as *mut u8, 0xee) };
+        let card = read_card(host, &shadow, &readback, step);
+        // SAFETY: as above.
+        unsafe { *((cpu + 777) as *mut u8) = was };
+        card[tile * TILE + 777] == 0xee
+    };
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(u64::from(after) * 100 + 250));
+    let sent = stat(25);
+
+    // 1. Tiles 1, 2, 3 and 5 hold bytes.
+    for tile in [1usize, 2, 3, 5] {
+        title(tile * TILE + 64, 8).copy_from_slice(&[tile as u8, 1, 2, 3, 4, 5, 6, 7]);
+    }
+    let card = submit(host, &shadow, &readback, |_| {}, "tiles 1, 2, 3 and 5");
+    equal(&card, "tiles 1, 2, 3 and 5");
+    assert_eq!(given(), 4);
+    let leaving = stat(18);
+    let (cpu1, cpu2) = (paged.cpu_of(1), paged.cpu_of(2));
+    assert!(reads(cpu1, 1, "tile 1 with memory"), "shaders read tile 1 where the CPU writes it");
+
+    // 2. The title frees the memory of tiles 1 to 3 and of half of tile 5; what is there next
+    // shows zeros in tiles 1 and 2 (fresh pages), and tile 3 is written again. Nothing leaves
+    // before its time.
+    crate::inplace::title_memory_freeing(base + TILE, 3 * TILE);
+    crate::inplace::title_memory_freeing(base + 5 * TILE, TILE / 2);
+    title(TILE, 2 * TILE).fill(0);
+    title(3 * TILE + 9000, 4).copy_from_slice(&[7, 7, 7, 7]);
+    let card = submit(host, &shadow, &readback, |_| {}, "tiles 1 to 3 freed, 3 written again");
+    equal(&card, "tiles 1 to 3 freed, 3 written again");
+    assert_eq!(given(), 4, "nothing leaves before its time");
+    super::paged_dead_sweep(30);
+    let card = submit(host, &shadow, &readback, |_| {}, "a look before the time");
+    equal(&card, "a look before the time");
+    assert_eq!(given(), 4, "nothing leaves before its time, looked at or not");
+    assert!(reads(cpu1, 1, "tile 1 before the time"), "tile 1 still maps its memory");
+
+    // 3. After the time, with nothing written: the look puts the window on the next send's list,
+    // and tiles 1 and 2 give their memory back (3 was written again; 5 was freed in part).
+    wait();
+    let unmapped = stat(6);
+    super::paged_dead_sweep(60);
+    let card = submit(host, &shadow, &readback, |_| {}, "after the time");
+    assert_eq!(given(), 2, "tiles 1 and 2 left");
+    equal(&card, "after the time");
+    assert_eq!(paged.placed(), (0, 2), "in the PC's memory");
+    assert!(stat(6) > unmapped, "their mapping went on the queue");
+    assert_eq!((paged.cpu_of(1), paged.cpu_of(2)), (0, 0), "no memory");
+    assert_ne!((paged.cpu_of(3), paged.cpu_of(5)), (0, 0), "tiles 3 and 5 stay");
+    assert!(!reads(cpu1, 1, "tile 1 after it left"), "shaders no longer read tile 1's old memory");
+    assert!(!reads(cpu2, 2, "tile 2 after it left"), "shaders no longer read tile 2's old memory");
+
+    // 4. Later looks take nothing more, and what left is back in the pool after the submissions
+    // it waits for.
+    wait();
+    super::paged_dead_sweep(90);
+    let card = submit(host, &shadow, &readback, |_| {}, "a later look");
+    equal(&card, "a later look");
+    assert_eq!(given(), 2);
+    // (Things let go wait some submissions more: `crate::host` `bury_lag`.)
+    for _ in 0..200 {
+        if stat(18) == leaving {
+            break;
+        }
+        read_card(host, &shadow, &readback, "submissions for what left");
+    }
+    assert_eq!(stat(18), leaving, "no tile waits for submissions any more");
+
+    // 5. The title writes tile 1 again: it gets memory, the whole tile from title memory, and
+    // shaders read it there. Tile 2 stays without.
+    title(TILE + 30000, 4).copy_from_slice(&[4, 3, 2, 1]);
+    title(2 * TILE - 4, 4).copy_from_slice(&[9, 8, 7, 6]);
+    let card = submit(host, &shadow, &readback, |_| {}, "tile 1 written again");
+    equal(&card, "tile 1 written again");
+    assert_eq!(given(), 3);
+    assert_eq!(paged.cpu_of(2), 0);
+    assert!(reads(paged.cpu_of(1), 1, "tile 1 with memory again"), "shaders read tile 1 where the CPU writes it now");
+
+    // 6. The whole window freed and showing zeros: every tile leaves. Then every tile is
+    // written: all of them have memory again.
+    crate::inplace::title_memory_freeing(base, BYTES);
+    title(0, BYTES).fill(0);
+    let card = submit(host, &shadow, &readback, |_| {}, "the whole window freed");
+    equal(&card, "the whole window freed");
+    wait();
+    super::paged_dead_sweep(120);
+    let card = submit(host, &shadow, &readback, |_| {}, "the whole window freed, after the time");
+    equal(&card, "the whole window freed, after the time");
+    assert_eq!(given(), 0, "every tile left");
+    for tile in 0..TILES {
+        title(tile * TILE + 128, 4).copy_from_slice(&[0xa0 + tile as u8, 1, 2, 3]);
+    }
+    let card = submit(host, &shadow, &readback, |_| {}, "the whole window written");
+    equal(&card, "the whole window written");
+    assert_eq!(given(), TILES as u64);
+    assert_eq!(stat(25), sent, "nothing of the window went up by a send");
+    assert!(paged.is_direct());
+
+    eprintln!("{}", crate::pagebuf::line());
+    eprintln!("{}", crate::pagebuf::class_line());
+    drop(shadow);
+    // SAFETY: the test's pages; every list has run.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+}
+
 /// The card's side of `shadow`, whole, read on the card with nothing refreshed or sent for it
 /// (no title byte goes in first): what shaders see through its tile mappings now.
 fn read_card(host: &crate::host::Host, shadow: &Arc<Shadow>, readback: &ID3D12Resource, step: &str) -> Vec<u8> {

@@ -935,6 +935,20 @@ pub(crate) fn direct_windows() -> Vec<(Arc<Shadow>, Arc<crate::pagebuf::Paged>)>
         .collect()
 }
 
+/// Diagnostics, mode 3: the tiles under freed title memory of every copy held page by page, by age.
+#[cfg(feature = "diagnostics")]
+fn paged_dead_line() -> String {
+    let all: Vec<Arc<Shadow>> =
+        PAGED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(_, _, weak)| weak.upgrade()).collect();
+    let mut ages = [0u64; 4];
+    for shadow in &all {
+        if let Some(paged) = shadow.card.as_ref().and_then(|c| c.paged.as_ref()) {
+            paged.dead_now(&mut ages);
+        }
+    }
+    crate::pagebuf::dead_line(ages)
+}
+
 /// `shadow`, held page by page, is noted in [`PAGED`]; the copies let go are dropped from it
 /// once it has doubled since that was last done.
 fn paged_noted(shadow: &Arc<Shadow>) {
@@ -1021,6 +1035,36 @@ pub(crate) fn paged_sweep(frame: u64) {
         let (ranges, asked) = paged.want_card(left);
         left -= asked.min(left);
         shadow.card_changed_runs(ranges.into_iter());
+    }
+}
+
+/// Mode 3, once in 30 frames, with `DARNER_PAGE_DEAD_S` (`crate::pagebuf::dead_after`): the
+/// windows written straight in that hold tiles under title memory freed that long ago are put
+/// on the list of copies the next send looks at, with nothing to send: its take makes those
+/// tiles give their memory back (`crate::pagebuf::Paged::take_dead`). A window nobody writes
+/// any more is not looked at otherwise.
+pub(crate) fn paged_dead_sweep(frame: u64) {
+    let Some(after) = crate::pagebuf::dead_after() else {
+        return;
+    };
+    if frame == 0 || !crate::pagebuf::three() || !frame.is_multiple_of(30) {
+        return;
+    }
+    let copies: Vec<Arc<Shadow>> =
+        PAGED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(_, _, weak)| weak.upgrade()).collect();
+    for shadow in copies {
+        let Some(card) = &shadow.card else {
+            continue;
+        };
+        let Some(paged) = card.paged.as_ref() else {
+            continue;
+        };
+        if paged.dead_due(after)
+            && !card.touched.swap(true, Ordering::AcqRel)
+            && let Some(me) = card.me.get()
+        {
+            TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        }
     }
 }
 
@@ -2107,6 +2151,11 @@ pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, DirtyRanges)>, Vec<
                     // `DARNER_PAGE_BUFFERS=3`: tiles a refresh wrote straight in, mapped ahead of
                     // this send's list (with no bytes of theirs in it).
                     plan.direct = paged.take_pending();
+                    // `DARNER_PAGE_DEAD_S`: tiles under title memory freed that long ago give
+                    // their memory back, in the order of the queue.
+                    if let Some(after) = crate::pagebuf::dead_after() {
+                        plan.unmap.extend(paged.take_dead(after, &plan.direct));
+                    }
                     // `DARNER_PAGE_BUFFERS=4`: hot tiles' moves and sends.
                     if crate::pagebuf::four()
                         && let Some(host) = host()
@@ -2476,6 +2525,10 @@ pub(crate) fn page_report(frame: u64) {
     }
     if crate::pagebuf::on() {
         tracing::info!("{}", crate::pagebuf::line());
+        #[cfg(feature = "diagnostics")]
+        if crate::pagebuf::three() {
+            tracing::info!("{}", paged_dead_line());
+        }
         tracing::info!("{}", crate::pagebuf::frame_line(frame));
     }
     if crate::pagebuf::two() || crate::pagebuf::three() {
