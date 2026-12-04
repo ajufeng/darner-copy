@@ -563,7 +563,30 @@ pub fn keep_preloaded_library() -> std::io::Result<()> {
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+pub fn make(dir: &Path, which: &[usize], each: impl FnMut(usize, Option<(f64, bool)>)) {
+    make_while(dir, which, || true, each);
+}
+
+/// Calls `f` with each of `which` in order, and stops before the next one as soon as
+/// `keep_going` says no: the one in hand is always finished.
+fn for_each_while<T: Copy>(which: &[T], mut keep_going: impl FnMut() -> bool, mut f: impl FnMut(T)) {
+    for &item in which {
+        if !keep_going() {
+            break;
+        }
+        f(item);
+    }
+}
+
+/// As [`make`], but checks `keep_going` before each pipeline and stops when it says no: the
+/// pipeline in hand is finished, the rest are left (`darner preload`'s stop, which then saves
+/// the library with what was made).
+pub fn make_while(
+    dir: &Path,
+    which: &[usize],
+    keep_going: impl FnMut() -> bool,
+    mut each: impl FnMut(usize, Option<(f64, bool)>),
+) {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
         places.insert(hash, (stage, at, len));
@@ -583,15 +606,15 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         file.read_exact(&mut bytes).ok()?;
         Some(bytes)
     };
-    for n in which {
-        let Some(entry) = entries.get(n) else { continue };
-        each(*n, None);
+    for_each_while(which, keep_going, |n| {
+        let Some(entry) = entries.get(&n) else { return };
+        each(n, None);
         let began = std::time::Instant::now();
         let made = parse(entry, &mut read)
             .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
             .is_some();
-        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
-    }
+        each(n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+    });
 }
 
 /// The shaders and graphics states of the pipelines known in `dir` whose keys
@@ -792,6 +815,23 @@ impl GraphicsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_leaves_the_pipeline_in_hand_finished_and_the_rest_unmade() {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut made = Vec::new();
+        // The stop comes while the second is being made: it still ends, the third never begins.
+        for_each_while(&[10, 11, 12], || !stop.load(std::sync::atomic::Ordering::Relaxed), |n| {
+            if n == 11 {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            made.push(n);
+        });
+        assert_eq!(made, vec![10, 11]);
+        let mut all = Vec::new();
+        for_each_while(&[1, 2, 3], || true, |n| all.push(n));
+        assert_eq!(all, vec![1, 2, 3]);
+    }
 
     #[test]
     fn a_state_comes_back_as_it_was() {

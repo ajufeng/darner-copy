@@ -811,6 +811,8 @@ fn main() -> Result<()> {
             if let Some(n) = jobs {
                 println!("Preloading on {n} threads at a time (DARNER_PRELOAD_JOBS / --jobs).");
             }
+            // The window's stop (`DARNER_PRELOAD_SAVE_PARTIAL=1`): read from stdin only when it asked.
+            warm::stop::listen();
             play::explain_preload();
             // DARNER_PRELOAD_CONTROLS=1: the window's limit and pause arrive on stdin.
             preload_gate::start();
@@ -828,6 +830,10 @@ fn main() -> Result<()> {
                 }
             );
             warm::run(jobs, None, false, used, None)?;
+            if warm::stop::requested() {
+                // Asked to stop before step 3 began (the window only asks during it, or its pipe closed).
+                return Ok(());
+            }
             warm::into_library(jobs)
         }
         #[cfg(windows)]

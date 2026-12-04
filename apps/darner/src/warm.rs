@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 
 mod schedule;
 mod progress;
+pub(crate) mod stop;
 mod stderr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -699,11 +700,12 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
                 };
                 match queue {
                     Some(queue) => {
-                        while let Some(range) = queue.take() {
-                            known::make(dir, &all[range], &each);
+                        while !stop::requested() {
+                            let Some(range) = queue.take() else { break };
+                            known::make_while(dir, &all[range], || !stop::requested(), &each);
                         }
                     }
-                    None => known::make(dir, &these, each),
+                    None => known::make_while(dir, &these, || !stop::requested(), each),
                 }
             })?;
         }
@@ -720,18 +722,63 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         }
         Ok(())
     })?;
+    let stopped = stop::requested();
+    if stopped {
+        println!("stopped by the window: the pipelines in hand are made");
+    }
     println!("saving the pipeline library");
-    known::keep_preloaded_library().context("saving the preloaded host pipeline library")?;
+    final_save(
+        stopped,
+        &dir,
+        &keys,
+        &finished,
+        record.as_mut(),
+        known::keep_library,
+        known::keep_library_stamped,
+        || known::keep_preloaded_library().context("saving the preloaded host pipeline library"),
+    )?;
+    println!("{}", final_line(stopped, made.load(Ordering::Relaxed), all.len(), began.elapsed().as_secs_f64()));
+    Ok(())
+}
+
+/// The last line of step 3. A pass that ran to its end says "N of M in the pipeline library in S s",
+/// which the window reads as the library saved and finished (`preload_ui::saved_line`, and so
+/// `DARNER_PRELOAD_RESUME`'s record). A stopped one says something else, so nothing reads it as finished.
+pub(crate) fn final_line(stopped: bool, made: usize, all: usize, secs: f64) -> String {
+    if stopped {
+        format!("stopped early: {made} pipelines made, the rest ({all} to make in all) left for the next preload; library saved after {secs:.0} s")
+    } else {
+        format!("{made} of {all} in the pipeline library in {secs:.0} s")
+    }
+}
+
+/// Step 3's last save, once the workers are joined. A pass that ran to its end publishes the
+/// library (`preload`) and, when a record is kept, removes it: everything is in the library.
+/// A stopped pass (`stopped`) saves what was made with the same save as the chunked ones
+/// (`keep`, or `keep_stamped` with a record, which writes the record for what that save
+/// holds) and leaves the record, so the next pass goes on from it; it is not an error that
+/// pipelines are left.
+#[allow(clippy::too_many_arguments)]
+fn final_save(
+    stopped: bool,
+    dir: &Path,
+    keys: &[String],
+    finished: &Mutex<Vec<usize>>,
+    record: Option<&mut progress::Record>,
+    keep: impl FnOnce(),
+    keep_stamped: impl FnOnce() -> Option<String>,
+    preload: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if stopped {
+        progress::save_round(dir, keys, finished, record, keep, keep_stamped);
+        return Ok(());
+    }
+    let recording = record.is_some();
+    preload()?;
     if recording {
         // Everything is in the library now: no record is left to skip by.
-        progress::clear(&dir);
+        progress::clear(dir);
     }
-    println!(
-        "{} of {} in the pipeline library in {:.0} s",
-        made.load(Ordering::Relaxed),
-        all.len(),
-        began.elapsed().as_secs_f64()
-    );
     Ok(())
 }
 
@@ -882,8 +929,76 @@ fn make(dir: &Path, these: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stopped_pass_does_not_print_the_line_that_says_finished() {
+        let done = super::final_line(false, 5595, 5595, 212.0);
+        assert_eq!(done, "5595 of 5595 in the pipeline library in 212 s");
+        let stopped = super::final_line(true, 120, 5595, 40.0);
+        assert!(!stopped.contains(" in the pipeline library in "));
+        assert!(!stopped.contains(" in the library"));
+        assert!(!stopped.contains(" of "));
+    }
+
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+
+    const KEY_A: &str = "0123456789abcdef0123456789abcdef";
+    const KEY_B: &str = "fedcba9876543210fedcba9876543210";
+
+    fn a_record(keys: &[&str]) -> super::progress::Record {
+        super::progress::Record {
+            key: "k".into(),
+            card: "c".into(),
+            library: "1-aa".into(),
+            keys: keys.iter().map(|k| (*k).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_stopped_step_saves_what_it_made_and_records_it_instead_of_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = vec![KEY_A.to_owned(), KEY_B.to_owned()];
+        // The first was made before the stop; the second was never begun.
+        let finished = std::sync::Mutex::new(vec![0]);
+        let mut record = a_record(&[]);
+        super::final_save(
+            true,
+            dir.path(),
+            &keys,
+            &finished,
+            Some(&mut record),
+            || panic!("the plain save is not the one with a record"),
+            || Some("9-bb".into()),
+            || panic!("a stopped step does not publish: pipelines are left"),
+        )
+        .unwrap();
+        let read = super::progress::read(dir.path()).expect("the record is written");
+        assert_eq!((read.keys, read.library.as_str()), (vec![KEY_A.to_owned()], "9-bb"));
+        // Without a record: the plain save, nothing written.
+        let other = tempfile::tempdir().unwrap();
+        let mut saved = 0;
+        super::final_save(true, other.path(), &keys, &finished, None, || saved += 1, || panic!("no record"), || panic!("no publish")).unwrap();
+        assert_eq!(saved, 1);
+        assert!(!super::progress::path(other.path()).exists());
+    }
+
+    #[test]
+    fn a_step_that_ran_to_its_end_publishes_and_clears_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = vec![KEY_A.to_owned()];
+        let finished = std::sync::Mutex::new(vec![]);
+        let mut record = a_record(&[KEY_A]);
+        super::progress::write(dir.path(), &record).unwrap();
+        let mut published = 0;
+        super::final_save(false, dir.path(), &keys, &finished, Some(&mut record), || panic!(), || panic!(), || {
+            published += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(published, 1);
+        assert!(!super::progress::path(dir.path()).exists());
+    }
 
     #[test]
     fn a_progress_line_is_due_by_time_or_by_a_hundredth_whichever_comes_first() {
