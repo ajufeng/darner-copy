@@ -112,7 +112,16 @@ if ($Language -and $Language.Trim()) { $env:DARNER_MENU_LANGUAGE = $Language.Tri
 $darnerMessages = Get-DarnerMessages (Get-DarnerLanguage -SettingsFile $menuFile)
 $menu = [ordered]@{}
 if (-not $NoMenu -and (Test-Path -LiteralPath $menuFile)) {
-    foreach ($line in Get-Content -LiteralPath $menuFile) {
+    # F1 writes UTF-8 without a BOM. Keep compatibility with older local files.
+    $settingsPath = (Get-Item -LiteralPath $menuFile).FullName
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    try {
+        $text = $utf8.GetString([IO.File]::ReadAllBytes($settingsPath))
+        $menuLines = $text.TrimStart([char]0xfeff) -split '\r\n|\n|\r'
+    } catch [Text.DecoderFallbackException] {
+        $menuLines = Get-Content -LiteralPath $menuFile
+    }
+    foreach ($line in $menuLines) {
         if ($line -match '^\s*(DARNER_[A-Z0-9_]+)\s*=(.*)$') { $menu[$Matches[1]] = $Matches[2].Trim() }
     }
 }
