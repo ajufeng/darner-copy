@@ -5,15 +5,18 @@
 //!
 //! With it on, the window of `darner play` (`preload_ui`) writes one line at a time to the
 //! stdin of `darner preload`: `limit <percent>`, `pause` or `go`. This process reads them
-//! on a small thread. Each of the three steps asks [`wait_turn`] before it takes its next
-//! piece of work (the next shader, the next chunk of pipelines for a child process, the
-//! next pipeline of the library), so:
+//! on a small thread. Each of the three steps asks [`wait_turn`] for a permit before each
+//! operation (one shader, one chunk of pipelines for a child process with its retries, one
+//! pipeline of the library) and drops it when the operation is done, so:
 //!
-//! - a limit of `p` percent lets `max(1, ceil(p x threads / 100))` of a step's threads work;
-//!   the others park until the limit goes up;
-//! - a pause parks all of them;
-//! - work that has begun always finishes. A step 2 child process (40 pipelines) runs on
-//!   until it is done, and no child is started while parked, so nothing is waiting for a
+//! - a limit of `p` percent lets `max(1, ceil(p x threads / 100))` operations run at once.
+//!   No worker owns a slot: whichever asks while a permit is free takes it, so a worker
+//!   that has to wait never holds back work the others can do, and every step still ends
+//!   (the library's fixed slices all get done, only slower);
+//! - a pause hands out no new permit;
+//! - a limit lowered or a pause applies to the next permit asked for, and work that has
+//!   begun always finishes. A step 2 child process (40 pipelines) runs on
+//!   until it is done, and no child is started while waiting, so nothing is waiting for a
 //!   line from a child and the 180 s silent-child watchdog (`warm::run_child`) has nothing
 //!   to time.
 //!
@@ -86,11 +89,25 @@ pub(crate) fn slots(percent: usize, threads: usize) -> usize {
 pub(crate) struct Gate {
     percent: AtomicUsize,
     paused: AtomicBool,
+    /// Permits out now.
+    running: AtomicUsize,
+}
+
+/// One operation's permit: held while it runs, given back on drop.
+#[must_use = "the permit is held until it is dropped"]
+pub(crate) struct Turn<'a>(Option<&'a Gate>);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        if let Some(gate) = self.0 {
+            gate.running.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 impl Gate {
     pub(crate) const fn new() -> Self {
-        Gate { percent: AtomicUsize::new(100), paused: AtomicBool::new(false) }
+        Gate { percent: AtomicUsize::new(100), paused: AtomicBool::new(false), running: AtomicUsize::new(0) }
     }
 
     pub(crate) fn apply(&self, control: Control) {
@@ -101,14 +118,30 @@ impl Gate {
         }
     }
 
-    /// Whether thread number `slot` (from 0) of `threads` may not take new work now.
-    pub(crate) fn parked(&self, slot: usize, threads: usize) -> bool {
-        self.paused.load(Ordering::Relaxed) || slot >= slots(self.percent.load(Ordering::Relaxed), threads)
+    /// Takes a permit if one is free now (not paused, fewer than the limit of `threads` out).
+    fn try_enter(&self, threads: usize) -> Option<Turn<'_>> {
+        if self.paused.load(Ordering::Relaxed) {
+            return None;
+        }
+        let limit = slots(self.percent.load(Ordering::Relaxed), threads);
+        let mut out = self.running.load(Ordering::Acquire);
+        loop {
+            if out >= limit {
+                return None;
+            }
+            match self.running.compare_exchange_weak(out, out + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Turn(Some(self))),
+                Err(now) => out = now,
+            }
+        }
     }
 
-    /// Returns when thread `slot` of `threads` may take its next piece of work.
-    fn wait(&self, slot: usize, threads: usize) {
-        while self.parked(slot, threads) {
+    /// Returns with a permit once one is free: for one operation of a step of `threads` workers.
+    pub(crate) fn enter(&self, threads: usize) -> Turn<'_> {
+        loop {
+            if let Some(turn) = self.try_enter(threads) {
+                return turn;
+            }
             std::thread::sleep(PARKED);
         }
     }
@@ -122,12 +155,11 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_PRELOAD_CONTROLS").is_some_and(|v| v == "1"))
 }
 
-/// Called by a worker thread (number `slot` from 0, of `threads` in its step) before it
-/// takes its next piece of work. Returns at once when the controls are off.
-pub(crate) fn wait_turn(slot: usize, threads: usize) {
-    if enabled() {
-        GATE.wait(slot, threads);
-    }
+/// Called by a worker thread (of `threads` in its step) before each operation: the permit
+/// it holds while the operation runs. Returns at once, with nothing to hold, when the
+/// controls are off.
+pub(crate) fn wait_turn(threads: usize) -> Turn<'static> {
+    if enabled() { GATE.enter(threads) } else { Turn(None) }
 }
 
 /// Reads the control lines from `input` until it ends; each one understood is applied to `gate`.
@@ -188,31 +220,49 @@ mod tests {
     }
 
     #[test]
-    fn the_limit_parks_the_higher_threads_and_pause_parks_all() {
+    fn the_limit_caps_the_permits_and_pause_hands_out_none() {
         let gate = Gate::new();
-        assert!((0..8).all(|s| !gate.parked(s, 8)));
+        let all: Vec<_> = (0..8).map(|_| gate.try_enter(8).expect("100 %")).collect();
+        assert!(gate.try_enter(8).is_none());
+        drop(all);
         gate.apply(Control::Limit(50));
-        let working: Vec<usize> = (0..8).filter(|&s| !gate.parked(s, 8)).collect();
-        assert_eq!(working, [0, 1, 2, 3]);
-        // The same percentage on a step with fewer threads.
-        assert_eq!((0..3).filter(|&s| !gate.parked(s, 3)).count(), 2);
-        gate.apply(Control::Pause);
-        assert!((0..8).all(|s| gate.parked(s, 8)));
-        gate.apply(Control::Go);
-        assert_eq!((0..8).filter(|&s| !gate.parked(s, 8)).count(), 4);
+        let held: Vec<_> = (0..4).map(|_| gate.try_enter(8).expect("50 % of 8")).collect();
+        assert!(gate.try_enter(8).is_none());
+        // The same percentage on a step with fewer threads (2 of 3), and one always works.
+        assert!(gate.try_enter(3).is_none(), "4 are out already");
+        drop(held);
+        let two: Vec<_> = (0..3).filter_map(|_| gate.try_enter(3)).collect();
+        assert_eq!(two.len(), 2);
+        drop(two);
+        gate.apply(Control::Limit(1));
+        assert!(gate.try_enter(8).is_some());
         gate.apply(Control::Limit(100));
-        assert!((0..8).all(|s| !gate.parked(s, 8)));
+        gate.apply(Control::Pause);
+        assert!(gate.try_enter(8).is_none());
+        gate.apply(Control::Go);
+        assert!(gate.try_enter(8).is_some());
     }
 
     #[test]
-    fn a_parked_thread_goes_on_when_the_limit_is_raised() {
+    fn a_permit_is_given_back_and_pause_lets_work_in_progress_finish() {
+        let gate = Gate::new();
+        gate.apply(Control::Limit(25));
+        let one = gate.try_enter(4).unwrap();
+        gate.apply(Control::Pause);
+        assert!(gate.try_enter(4).is_none());
+        drop(one);
+        assert_eq!(gate.running.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_waiting_worker_goes_on_when_the_limit_is_raised() {
         use std::sync::Arc;
         let gate = Arc::new(Gate::new());
         gate.apply(Control::Pause);
         let (done, waiter) = (Arc::new(AtomicBool::new(false)), Arc::clone(&gate));
         let flag = Arc::clone(&done);
         let t = std::thread::spawn(move || {
-            waiter.wait(0, 4);
+            let _turn = waiter.enter(4);
             flag.store(true, Ordering::SeqCst);
         });
         std::thread::sleep(Duration::from_millis(250));
@@ -222,18 +272,49 @@ mod tests {
         assert!(done.load(Ordering::SeqCst));
     }
 
+    /// The library step: every worker owns a fixed slice and takes a permit per pipeline.
+    /// At 50 % every slice must still be done, and never more than the limit at once.
+    #[test]
+    fn fixed_slices_all_get_done_below_max() {
+        use std::sync::Arc;
+        use std::sync::mpsc::channel;
+        let gate = Arc::new(Gate::new());
+        gate.apply(Control::Limit(50));
+        let (now, most, done) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (tx, rx) = channel();
+        let (g, n, m, d) = (Arc::clone(&gate), Arc::clone(&now), Arc::clone(&most), Arc::clone(&done));
+        std::thread::spawn(move || {
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        for _ in 0..3 {
+                            let _turn = g.enter(4);
+                            m.fetch_max(n.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(5));
+                            n.fetch_sub(1, Ordering::SeqCst);
+                            d.fetch_add(1, Ordering::SeqCst);
+                        }
+                    });
+                }
+            });
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(20)).expect("the slices did not all finish at 50 %");
+        assert_eq!(done.load(Ordering::SeqCst), 12);
+        assert!(most.load(Ordering::SeqCst) <= 2, "{} at once", most.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn the_listener_applies_what_it_understands_and_ignores_the_rest() {
         let gate = Gate::new();
         listen_to(&gate, &b"limit 10\nnonsense\npause\n\nlimit 80\ngo\n"[..]);
-        assert!(!gate.parked(0, 4));
-        assert!(!gate.parked(3, 4), "80 % of 4 is 4 slots");
+        assert!(!gate.paused.load(Ordering::Relaxed));
         assert_eq!(gate.percent.load(Ordering::Relaxed), 80);
         // Ending in a pause stays paused: the end of the input changes nothing.
         listen_to(&gate, &b"pause\n"[..]);
-        assert!(gate.parked(0, 4));
+        assert!(gate.try_enter(4).is_none());
         listen_to(&gate, &b""[..]);
-        assert!(gate.parked(0, 4));
+        assert!(gate.try_enter(4).is_none());
     }
 
     #[test]
@@ -241,7 +322,7 @@ mod tests {
         // The test environment does not set the switch; nothing waits.
         if std::env::var_os("DARNER_PRELOAD_CONTROLS").is_none() {
             assert!(!enabled());
-            wait_turn(5, 1);
+            let _turn = wait_turn(1);
         }
     }
 }
