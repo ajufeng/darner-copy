@@ -3734,7 +3734,8 @@ impl State {
         // marked done, held until what it finds is queued for the next
         // submission, `crate::host::heap_order`.)
         let ordered = crate::host::heap_order::on().then(crate::host::heap_order::open);
-        if host.buffer_frame.swap(frame, Ordering::Relaxed) == frame {
+        // Publish the open pass before another list sees this frame as taken.
+        if host.buffer_frame.swap(frame, Ordering::AcqRel) == frame {
             // (Its submission waits for the pass, `heap_order::take_into`.)
             if ordered.is_some() {
                 list.skipped_heap_pass();

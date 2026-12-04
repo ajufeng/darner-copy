@@ -5686,9 +5686,10 @@ enum Step {
 #[derive(Default)]
 struct Deferred {
     framegen_camera: crate::streamline::fsr::camera::Recording,
-    /// The list skipped the frame's heap buffer pass, done by another list
-    /// (`DARNER_THIN_HEAP_ORDER`): its submission waits for that pass.
-    skipped_heap_pass: bool,
+    /// Passes opened when a list that skipped the heap buffer pass closed.
+    /// None means the list did not skip a pass. The maximum value holds the
+    /// whole-epoch fallback when a list has skipped a pass but has no close mark.
+    heap_pass_mark: Option<u64>,
     /// Texture passes opened when the list closed (`crate::texture::hoist`):
     /// its submission waits for those. `None`: not closed through
     /// [`HostList::close`], all are waited for.
@@ -5856,7 +5857,7 @@ impl Deferred {
         self.texture_backs.clear();
         self.budget_zeroed = false;
         self.indirect_readable = 0;
-        self.skipped_heap_pass = false;
+        self.heap_pass_mark = None;
         self.upload_mark = None;
         self.framegen_camera = Default::default();
         // The list's submissions finished: its frame generation snapshots
@@ -11889,7 +11890,7 @@ impl Host {
         if let Some(first) = runs.first()
             && heap_order::on()
         {
-            heap_order::take_into(first, runs.iter().any(|r| r.deferred().skipped_heap_pass));
+            heap_order::take_into(first, runs.iter().filter_map(|r| r.deferred().heap_pass_mark).max());
         }
         next("submit: upscaling bookkeeping");
         // Upscalings these lists recorded, in submission order: the next
@@ -13299,6 +13300,9 @@ impl HostList {
         // (Its reads of slots by index are all recorded by now.)
         if crate::texture::hoist::on() {
             self.deferred().upload_mark = Some(crate::texture::hoist::opened());
+        }
+        if self.deferred().heap_pass_mark.is_some() {
+            self.deferred().heap_pass_mark = Some(heap_order::opened());
         }
         crate::cardmeter::end_pipeline(
             &self.list,
@@ -15302,7 +15306,7 @@ impl HostList {
     /// The list read the heap's buffers by index without doing the frame's
     /// heap buffer pass itself (`heap_order`).
     pub(crate) fn skipped_heap_pass(&self) {
-        self.deferred().skipped_heap_pass = true;
+        self.deferred().heap_pass_mark = Some(u64::MAX);
     }
 
     /// Whether `key` was asked about ([`HostList::first_use`]) since the
