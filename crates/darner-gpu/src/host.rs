@@ -18821,6 +18821,10 @@ struct SwapChainRetry {
 }
 
 impl SwapChainRetry {
+    fn waiting(&self, now: Instant) -> bool {
+        self.next_attempt.is_some_and(|next| now < next)
+    }
+
     /// `Some(result)` when the call may be made now (a failed call waits a
     /// second before the next), `None` while it may not.
     fn attempt<T, E>(
@@ -18828,7 +18832,7 @@ impl SwapChainRetry {
         now: Instant,
         operation: impl FnOnce() -> Result<T, E>,
     ) -> Option<Result<T, E>> {
-        if self.next_attempt.is_some_and(|next| now < next) {
+        if self.waiting(now) {
             return None;
         }
         let result = operation();
@@ -20124,6 +20128,9 @@ impl Host {
         }
         let buffers = swap_buffers_for(swap_buffers_switch(), crate::streamline::fsr::live_swap_chain(), crate::streamline::framegen_asked());
         if (p.width, p.height, p.format, p.buffers) != (width, height, format, buffers) {
+            if retry.waiting(Instant::now()) {
+                return None;
+            }
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::streamline::resizing();
