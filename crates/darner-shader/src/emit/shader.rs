@@ -49,8 +49,12 @@ pub fn view_start_remainder() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_VIEW_START_REMAINDER").is_none_or(|v| v != "0"))
 }
 
-/// An access through a view that carries a start remainder only adds it (on
-/// by default; `DARNER_VIEW_START_FAST=0`: the checked lowering). The host's
+/// An access through a view that carries a start remainder only adds it
+/// (`DARNER_VIEW_START_FAST=1`; off by default: the checked lowering). Off by
+/// default because the fast form lets a read past a view's logical end return
+/// the buffer's next words, where main's test
+/// `emit::valu_tests::unaligned_raw_table_views_add_the_remainder_and_obey_logical_bounds`
+/// expects zero (it fails with the switch on: RTX 2070 SUPER, 2026-12-04). The host's
 /// widened view already ends where the console view ends
 /// (`descriptor/host/viewstart.rs`, `window`), so the card's own bounds check
 /// keeps reads and writes inside it; the shader then needs neither the view's
@@ -59,7 +63,7 @@ pub fn view_start_remainder() -> bool {
 /// hardware ray tracing: the card's frame 54.2 -> 51.6 ms.
 pub fn view_start_fast() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_VIEW_START_FAST").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_VIEW_START_FAST").is_some_and(|v| v == "1"))
 }
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.

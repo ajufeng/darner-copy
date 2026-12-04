@@ -1252,8 +1252,8 @@ cache-key-of-child={}", blake3::Hash::from_bytes(build()));
             return;
         }
         let default = key_with(ME, &[SWITCH], &[]);
-        let checked = key_with(ME, &[SWITCH], &[(SWITCH, "0")]);
-        assert_ne!(default, checked);
+        let fast = key_with(ME, &[SWITCH], &[(SWITCH, "1")]);
+        assert_ne!(default, fast);
     }
 
     /// `darner play` sets `DARNER_BVH_MISS=1` in every run, and the menu's
