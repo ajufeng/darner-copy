@@ -18932,6 +18932,8 @@ mod swap_buffers_tests {
 pub(crate) struct PresentComposition {
     pub(crate) placement: [crate::compose::Placement; 2],
     pub(crate) output_format: Option<DXGI_FORMAT>,
+    /// A composer failure can fall back once to showing the unplaced base plane.
+    pub(crate) fallback_to_base: bool,
 }
 
 /// The swap chain and whether making or resizing it may be tried now: a
@@ -20091,7 +20093,8 @@ impl Host {
         frame: u64,
         video: bool,
     ) -> Option<bool> {
-        let PresentComposition { placement, output_format } = composition;
+        let PresentComposition { placement, output_format, fallback_to_base } = composition;
+        let can_fallback = output_format.is_none() && !fallback_to_base;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let base_view = crate::compose::view(&desc);
@@ -20102,7 +20105,7 @@ impl Host {
         });
         // The composer's work: the base plane's view format, and the overlay
         // if there is one (both must be views a shader can read).
-        let exposure_on = output_format.is_none() && crate::compose::exposure_active();
+        let exposure_on = can_fallback && crate::compose::exposure_active();
         let planes = match (base_view, over) {
             (Some(base_fmt), Some(over)) => Some((base_fmt, Some(over))),
             (Some(base_fmt), None) if !placement[0].is_whole(desc.Width, desc.Height) => Some((base_fmt, None)),
@@ -20149,10 +20152,11 @@ impl Host {
         }
         let state_u32 = state;
         let show_base_only = || {
-            if output_format.is_some() {
+            if !can_fallback {
                 return None;
             }
-            self.present_planes(texture, state_u32, None, frame, video)
+            let composition = PresentComposition { fallback_to_base: true, ..Default::default() };
+            self.present_placed(texture, state_u32, None, composition, frame, video)
         };
         let p = presenter.as_mut()?;
         // The present held back for an even pace ([`pace`]) is shown first:
@@ -20177,7 +20181,7 @@ impl Host {
             match made {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
-                    tracing::warn!(error = %e, fallback = output_format.is_none(), "two-plane composer not made");
+                    tracing::warn!(error = %e, fallback = can_fallback, "two-plane composer not made");
                     // The mutex goes back first: the fallback present locks it again.
                     drop(presentation);
                     return show_base_only();
@@ -20226,7 +20230,7 @@ impl Host {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
-                    tracing::warn!(error = %e, fallback = output_format.is_none(), "two-plane composer not made after resize");
+                    tracing::warn!(error = %e, fallback = can_fallback, "two-plane composer not made after resize");
                     // The mutex goes back first: the fallback present locks it again.
                     drop(presentation);
                     return show_base_only();
@@ -20327,7 +20331,7 @@ impl Host {
                         drop(back);
                         // The mutex goes back first: the fallback present locks it again.
                         drop(presentation);
-                        tracing::warn!(%err, fallback = output_format.is_none(), "could not record display composite");
+                        tracing::warn!(%err, fallback = can_fallback, "could not record display composite");
                         return show_base_only();
                     }
                     // Once for two planes, once for one plane placed.
