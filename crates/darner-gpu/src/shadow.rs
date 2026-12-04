@@ -961,11 +961,26 @@ fn paged_noted(shadow: &Arc<Shadow>) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The ranges [`paged_freed`] was asked about on this thread, for the tests that look at who
+    /// reaches it (a real paged copy needs the adapter).
+    static PAGED_FREED_ASKED: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The ranges [`paged_freed`] was asked about on this thread since the last call.
+#[cfg(test)]
+pub(crate) fn paged_freed_asked() -> Vec<(u64, u64)> {
+    PAGED_FREED_ASKED.with(|asked| std::mem::take(&mut *asked.borrow_mut()))
+}
+
 /// `DARNER_PAGE_BUFFERS=2`: the title frees or decommits title memory `[at, at + len)`, or the
 /// runtime maps other pages there (`crate::inplace::title_memory_freeing`). The tiles of copies
 /// held page by page that lie wholly inside and that the card never wrote give their memory back
 /// at the next send ([`Shadow::pages_freed`]).
 pub(crate) fn paged_freed(at: u64, len: u64) {
+    #[cfg(test)]
+    PAGED_FREED_ASKED.with(|asked| asked.borrow_mut().push((at, len)));
     // `DARNER_PAGE_BUFFERS=3`: nothing is unmapped; the bytes under tiles that keep their memory
     // are counted for the report.
     if len != 0 && crate::pagebuf::three() {
