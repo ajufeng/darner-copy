@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 mod schedule;
+mod progress;
 mod stderr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -568,6 +569,11 @@ pub(crate) fn save_every_from(value: Option<&str>) -> Option<Duration> {
     (s > 0).then(|| Duration::from_secs(s.max(LEAST_S)))
 }
 
+/// `DARNER_PRELOAD_SAVE_PARTIAL=1`: step 3 saves in chunks and records what each save holds (`progress`).
+pub(crate) fn save_partial_on() -> bool {
+    progress::on()
+}
+
 /// Counts a library worker out when its thread ends, however it ends.
 struct WorkerGone<'a>(&'a AtomicUsize);
 
@@ -590,6 +596,32 @@ fn save_in_chunks(alive: &AtomicUsize, every: Duration, mut save: impl FnMut()) 
             last = Instant::now();
         }
     }
+}
+
+/// `DARNER_PRELOAD_SAVE_PARTIAL=1`, before step 3 makes anything: opens the library and,
+/// when the record in `dir` was written with this very library (and translator, driver,
+/// card), leaves the pipelines it lists out of `all`. Returns the record the saves go on
+/// from: that one, or a new one with no pipelines.
+fn resume_from_record(dir: &Path, keys: &[String], all: &mut Vec<usize>) -> progress::Record {
+    println!("opening the pipeline library");
+    let stamp = known::library_stamp();
+    let (key, card) = (known::fingerprint(), fingerprint().1);
+    let fresh = || progress::Record { key: key.clone(), card: card.clone(), library: String::new(), keys: Vec::new() };
+    let Some(record) = progress::read(dir) else { return fresh() };
+    let Some(stored) = record.stored(&key, &card, stamp.as_deref()) else {
+        println!(
+            "DARNER_PRELOAD_SAVE_PARTIAL: {} is for another library, translator, driver or card; making them all",
+            progress::FILE
+        );
+        return fresh();
+    };
+    let (left, skipped) = progress::left_to_make(all, keys, &stored);
+    println!(
+        "DARNER_PRELOAD_SAVE_PARTIAL: {skipped} pipelines are in the library an earlier preload saved, {} left to make",
+        left.len()
+    );
+    *all = left;
+    record
 }
 
 /// `darner preload`'s last step: the pipelines a run makes while it loads
@@ -619,6 +651,10 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    // `DARNER_PRELOAD_SAVE_PARTIAL=1`: what an earlier, stopped pass saved is left out (the
+    // library is opened first to see that it is the one the record was written with), and
+    // each chunked save records what it holds (`progress`). Off: none of this.
+    let mut record = progress::on().then(|| resume_from_record(&dir, &keys, &mut all));
     // `DARNER_PRELOAD_SCHEDULE=1`: the longest recorded first, and chunks handed out as threads
     // free up, in place of the stripes below.
     let queue = schedule::on().then(|| {
@@ -629,25 +665,35 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     });
     let threads = library_workers(jobs, all.len());
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
-    println!("opening the pipeline library");
+    if record.is_none() {
+        println!("opening the pipeline library");
+    }
     let began = Instant::now();
     let throttle = Throttle::new(began, all.len());
     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let (alive, save_every) = (AtomicUsize::new(0), save_every_from(std::env::var("DARNER_PRELOAD_SAVE_EVERY").ok().as_deref()));
+    let save_every = if record.is_some() { Some(progress::interval(save_every)) } else { save_every };
+    // Made and stored since the last recorded save (switch on only).
+    let finished = Mutex::new(Vec::<usize>::new());
+    let recording = record.is_some();
     std::thread::scope(|s| -> Result<()> {
         for t in 0..threads {
             let these: Vec<usize> = if queue.is_some() { Vec::new() } else { all.iter().copied().skip(t).step_by(threads).collect() };
             let (count, made, dir, alive, throttle, queue, all) = (&count, &made, &dir, &alive, &throttle, &queue, &all);
+            let finished = &finished;
             alive.fetch_add(1, Ordering::AcqRel);
             spawn_library_worker(s, t, move || {
                 let _gone = WorkerGone(alive);
-                let each = |_: usize, came: Option<(f64, bool)>| {
+                let each = |n: usize, came: Option<(f64, bool)>| {
                     let Some((_, there)) = came else {
                         // Before the next pipeline (DARNER_PRELOAD_CONTROLS=1 only).
                         crate::preload_gate::wait_turn(t, threads);
                         return;
                     };
                     made.fetch_add(usize::from(there), Ordering::Relaxed);
+                    if recording && there {
+                        lock(finished).push(n);
+                    }
                     let n = count.fetch_add(1, Ordering::Relaxed) + 1;
                     throttle.line(n);
                 };
@@ -662,16 +708,24 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
             })?;
         }
         if let Some(every) = save_every {
-            let alive = &alive;
+            let (alive, dir, keys, finished, record) = (&alive, &dir, &keys, &finished, &mut record);
             std::thread::Builder::new()
                 .name("darner-pipelines-save".into())
-                .spawn_scoped(s, move || save_in_chunks(alive, every, known::keep_library))
+                .spawn_scoped(s, move || {
+                    save_in_chunks(alive, every, || {
+                        progress::save_round(dir, keys, finished, record.as_mut(), known::keep_library, known::keep_library_stamped)
+                    })
+                })
                 .context("spawning the library saver")?;
         }
         Ok(())
     })?;
     println!("saving the pipeline library");
     known::keep_preloaded_library().context("saving the preloaded host pipeline library")?;
+    if recording {
+        // Everything is in the library now: no record is left to skip by.
+        progress::clear(&dir);
+    }
     println!(
         "{} of {} in the pipeline library in {:.0} s",
         made.load(Ordering::Relaxed),

@@ -280,7 +280,8 @@ fn activity_line(p: &Progress, now: Instant) -> Option<String> {
 }
 
 /// The window's hint under the description: step 3's pipelines are written to the
-/// library only when it finishes, unless `DARNER_PRELOAD_SAVE_EVERY` saves them on the way.
+/// library only when it finishes, unless `DARNER_PRELOAD_SAVE_EVERY` or
+/// `DARNER_PRELOAD_SAVE_PARTIAL` saves them on the way.
 fn play_hint(p: &Progress, saves_on_the_way: bool) -> &'static str {
     if p.step == 3 && !saves_on_the_way { "preload.play_now_description_store" } else { "preload.play_now_description" }
 }
@@ -622,7 +623,7 @@ mod window {
     unsafe fn paint(dc: HDC, client: &RECT) {
         let p = progress();
         let (mut step, count, activity) = lines(&p, Instant::now());
-        let hint = super::play_hint(&p, crate::warm::save_every_from(std::env::var("DARNER_PRELOAD_SAVE_EVERY").ok().as_deref()).is_some());
+        let hint = super::play_hint(&p, crate::warm::save_every_from(std::env::var("DARNER_PRELOAD_SAVE_EVERY").ok().as_deref()).is_some() || crate::warm::save_partial_on());
         let log = super::LOG_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let resume = super::RESUME.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if !resume.is_empty() {
@@ -938,6 +939,12 @@ mod tests {
         // an opening line first (the preload can say it before the count line): step 3
         let p = after(&["opening the pipeline library"]);
         assert_eq!((p.step, p.activity), (3, Activity::Opening));
+        // DARNER_PRELOAD_SAVE_PARTIAL: opening first, its own lines, then the count of those left
+        let skipped = "DARNER_PRELOAD_SAVE_PARTIAL: 500 pipelines are in the library an earlier preload saved, 322 left to make";
+        let other = "DARNER_PRELOAD_SAVE_PARTIAL: library-progress.txt is for another library, translator, driver or card; making them all";
+        let left = "into the pipeline library: 322 pipelines (loading and slow ones), 8 threads";
+        let p = after(&["opening the pipeline library", skipped, other, left]);
+        assert_eq!((p.step, p.done, p.total, p.activity), (3, 0, 322, Activity::Opening));
     }
 
     #[test]

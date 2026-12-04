@@ -142,6 +142,84 @@ pub(crate) static MAKE_US: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BLOB: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SAVED: AtomicU64 = AtomicU64::new(0);
 
+/// Stamps of the library's file ([`stamp_of`]) are taken only once a preload with
+/// `DARNER_PRELOAD_SAVE_PARTIAL=1` asked for one ([`opened_stamp`], [`save_stamped`]):
+/// otherwise a save does what it always did.
+static STAMPS: AtomicBool = AtomicBool::new(false);
+/// The library's files this process wrote, and the stamp of the last one (or, before
+/// any, of the blob it was made from).
+static WRITES: AtomicU64 = AtomicU64::new(0);
+static STAMP: Mutex<Option<String>> = Mutex::new(None);
+/// Bytes from each end of the file that a stamp hashes.
+const STAMP_PART: usize = 64 << 10;
+
+/// What tells one saved library from another without reading it all: its length and
+/// the hash of its first and last [`STAMP_PART`] bytes (a 2 GB file is not hashed whole
+/// at every save). A save that adds pipelines changes the length or the end.
+fn stamp_of(len: usize, head: &[u8], tail: &[u8]) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(head);
+    h.update(tail);
+    format!("{len}-{}", &h.finalize().to_hex()[..16])
+}
+
+/// [`stamp_of`] the bytes of a library in memory.
+fn bytes_stamp(bytes: &[u8]) -> String {
+    let part = STAMP_PART.min(bytes.len());
+    stamp_of(bytes.len(), &bytes[..part], &bytes[bytes.len() - part..])
+}
+
+/// [`stamp_of`] the library file at `path`.
+fn file_stamp(path: &Path) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let len = usize::try_from(file.metadata()?.len()).map_err(std::io::Error::other)?;
+    let part = STAMP_PART.min(len);
+    let (mut head, mut tail) = (vec![0; part], vec![0; part]);
+    file.read_exact(&mut head)?;
+    file.seek(SeekFrom::Start((len - part) as u64))?;
+    file.read_exact(&mut tail)?;
+    Ok(stamp_of(len, &head, &tail))
+}
+
+/// Opens the library (if it is not open yet) and returns the stamp of the bytes it was
+/// made from, when the host took them ([`warm`]); `None` for a new, refused or dropped
+/// library (another driver, adapter or translator). From now on saves are stamped.
+pub(super) fn opened_stamp() -> Option<String> {
+    STAMPS.store(true, Ordering::Release);
+    let library = library()?;
+    if !library.warm {
+        return None;
+    }
+    let stamp = bytes_stamp(library._blob.bytes());
+    let mut last = STAMP.lock().unwrap_or_else(|e| e.into_inner());
+    if WRITES.load(Ordering::Acquire) == 0 && last.is_none() {
+        *last = Some(stamp.clone());
+    }
+    Some(stamp)
+}
+
+/// As [`save`] with `now`, and the stamp of the library's file as it now holds every
+/// pipeline stored before the call: that of the file this save wrote, or of the last one
+/// (or the blob opened) when nothing was stored since. `None` when that is not certain:
+/// nothing written for want of the writer lock or an error, no folder to save to, a
+/// compacted library, a stamp that could not be read.
+pub(super) fn save_stamped() -> Option<String> {
+    STAMPS.store(true, Ordering::Release);
+    let library = library()?;
+    library.cache.as_ref()?;
+    let before = WRITES.load(Ordering::Acquire);
+    // Pipelines made during an earlier save wait in `LATER` and are not counted in
+    // `added` yet; the save stores them first, so they make it write.
+    let nothing_new = library.added.load(Ordering::Relaxed) == 0 && LATER.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    let saved = save_inner(true).ok()?;
+    let stamp = STAMP.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if WRITES.load(Ordering::Acquire) != before {
+        return stamp;
+    }
+    (nothing_new && saved == 0 && !COMPACTED.load(Ordering::Relaxed)).then_some(stamp).flatten()
+}
+
 /// Whether the library's file is mapped ([`Blob`]) and saved through a
 /// mapping. On by default; `DARNER_LIBRARY_MAP=0` uses buffers, as before.
 fn mapped() -> bool {
@@ -1528,6 +1606,8 @@ fn save_library(library: &Library, now: bool) -> std::io::Result<usize> {
         SAVING.store(false, Ordering::Relaxed);
         result
     };
+    // Taken from the written file before it is renamed (`DARNER_PRELOAD_SAVE_PARTIAL` only).
+    let stamp = STAMPS.load(Ordering::Acquire).then(|| serialised.as_ref().ok().and_then(|()| file_stamp(&tmp).ok()));
     let in_place = match serialised.and_then(|()| replace_library(dir, &tmp)) {
         Ok(in_place) => in_place,
         Err(error) => {
@@ -1535,6 +1615,10 @@ fn save_library(library: &Library, now: bool) -> std::io::Result<usize> {
             return Err(error);
         }
     };
+    if let Some(stamp) = stamp {
+        *STAMP.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
+        WRITES.fetch_add(1, Ordering::AcqRel);
+    }
     library.added.store(0, Ordering::Relaxed);
     SAVED.store(size as u64, Ordering::Relaxed);
     if in_place && library.mapped_scoped {
@@ -2003,6 +2087,28 @@ pub(crate) fn note_used(key: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// `DARNER_PRELOAD_SAVE_PARTIAL`'s stamp is the same from the bytes in memory and from
+    /// the file, and tells apart files of another length or other ends, small or large.
+    #[test]
+    fn a_library_stamp_is_the_same_from_memory_and_from_the_file() {
+        use super::{STAMP_PART, bytes_stamp, file_stamp};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host-pipelines.bin");
+        for len in [0, 10, STAMP_PART + 7, 3 * STAMP_PART] {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(file_stamp(&path).unwrap(), bytes_stamp(&bytes), "{len} bytes");
+        }
+        let a: Vec<u8> = vec![1; 3 * STAMP_PART];
+        let mut longer = a.clone();
+        longer.push(1);
+        let mut other_end = a.clone();
+        *other_end.last_mut().unwrap() = 2;
+        assert_ne!(bytes_stamp(&a), bytes_stamp(&longer));
+        assert_ne!(bytes_stamp(&a), bytes_stamp(&other_end));
+        assert!(file_stamp(&dir.path().join("missing.bin")).is_err());
+    }
+
     /// A crash names the pipeline being made, on the crashing thread.
     #[test]
     fn a_crash_names_the_pipeline_being_made() {

@@ -540,6 +540,20 @@ pub fn keep_library() {
     super::library::save(true);
 }
 
+/// The stamp (length and hash of its ends) of the saved library the host took when the
+/// library [`use_library`] names was opened (it is opened now if it was not), or `None`
+/// for a new or refused one. `DARNER_PRELOAD_SAVE_PARTIAL` only: from this call on, the
+/// saves of this process are stamped too.
+pub fn library_stamp() -> Option<String> {
+    super::library::opened_stamp()
+}
+
+/// As [`keep_library`], and the stamp of the library's file that now holds every
+/// pipeline stored before the call; `None` when that is not certain (nothing written).
+pub fn keep_library_stamped() -> Option<String> {
+    super::library::save_stamped()
+}
+
 /// Finishes an offline preload by publishing its host pipeline library.
 pub fn keep_preloaded_library() -> std::io::Result<()> {
     super::library::save_preload()
