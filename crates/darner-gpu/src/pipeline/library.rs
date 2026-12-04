@@ -735,15 +735,28 @@ fn adapter_dir(root: &Path, adapter: &DXGI_ADAPTER_DESC1) -> PathBuf {
     ))
 }
 
+/// An empty pending file has no library data to prefer over the primary.
+fn read_pending_or_primary(pending: &Path, primary: &Path) -> std::io::Result<Option<Blob>> {
+    match Blob::read(pending)? {
+        Some(Blob::None) | None => Blob::read(primary),
+        Some(blob) => Ok(Some(blob)),
+    }
+}
+
 fn read_scoped(dir: &Path) -> std::io::Result<Option<Blob>> {
     let path = dir.join(LIBRARY_FILE);
     let next = dir.join(NEXT_FILE);
     if next.try_exists()? {
-        let Some(_writer) = writer(dir, std::time::Duration::ZERO) else {
-            return match Blob::read(&next)? {
-                Some(blob) => Ok(Some(blob)),
-                None => Blob::read(&path),
-            };
+        let _writer = match writer(dir, std::time::Duration::ZERO) {
+            Some(writer) => {
+                if std::fs::metadata(&next).is_ok_and(|meta| meta.is_file() && meta.len() == 0) {
+                    // Remove the empty snapshot while the writer lease is held.
+                    let _ = std::fs::remove_file(&next);
+                    return Blob::read(&path);
+                }
+                writer
+            }
+            None => return read_pending_or_primary(&next, &path),
         };
         if next.try_exists()? && let Err(promotion) = std::fs::rename(&next, &path) {
             // An open reader can block replacement of the primary on Windows.
@@ -778,11 +791,7 @@ fn load_cache(root: &Path, scoped: Option<PathBuf>, keep_old: bool) -> (Blob, Op
     }
     // The old cache may hold a pending save. Read it without promoting it:
     // an older executable or another adapter may still use these files.
-    let legacy = Blob::read(&root.join(NEXT_FILE))
-        .and_then(|blob| match blob {
-            Some(_) => Ok(blob),
-            None => Blob::read(&root.join(LIBRARY_FILE)),
-        });
+    let legacy = read_pending_or_primary(&root.join(NEXT_FILE), &root.join(LIBRARY_FILE));
     match legacy {
         Ok(blob) => (blob.unwrap_or(Blob::None), scoped, false),
         Err(error) => {
@@ -2339,6 +2348,37 @@ mod tests {
         assert!(blob.bytes().is_empty());
         assert_eq!(save_to, Some(scoped));
         assert!(found);
+    }
+
+    #[test]
+    fn an_empty_pending_library_does_not_replace_the_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIBRARY_FILE);
+        let next = dir.path().join(NEXT_FILE);
+        std::fs::write(&path, b"primary").unwrap();
+        std::fs::write(&next, b"").unwrap();
+
+        let writer = writer(dir.path(), std::time::Duration::ZERO).unwrap();
+        assert_eq!(read_scoped(dir.path()).unwrap().unwrap().bytes(), b"primary");
+        assert!(next.exists());
+        drop(writer);
+
+        assert_eq!(read_scoped(dir.path()).unwrap().unwrap().bytes(), b"primary");
+        assert_eq!(std::fs::read(&path).unwrap(), b"primary");
+        assert!(!next.exists());
+    }
+
+    #[test]
+    fn an_empty_pending_legacy_file_does_not_hide_the_primary() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(LIBRARY_FILE), b"legacy").unwrap();
+        let pending = root.path().join(NEXT_FILE);
+        std::fs::write(&pending, b"").unwrap();
+
+        let (blob, _, loaded_scoped) = load_cache(root.path(), None, true);
+        assert_eq!(blob.bytes(), b"legacy");
+        assert!(!loaded_scoped);
+        assert!(pending.exists());
     }
 
     #[test]
