@@ -550,18 +550,35 @@ pub(crate) fn neutral_all_kinds() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_NEUTRAL_ALL_KINDS").is_none_or(|v| v != "0"))
 }
 
-/// The gray (0x80 in every channel) stand-in texture of `kind`, made once.
+/// The gray stand-in for this kind. Cache a successful allocation and retry
+/// a failed allocation at most once a second for each kind.
 fn neutral_of(kind: Neutral) -> Option<&'static ID3D12Resource> {
-    NEUTRALS[kind as usize].get_or_init(|| make_neutral(kind)).as_ref()
+    static RETRY_AT: [std::sync::Mutex<u64>; 4] = [const { std::sync::Mutex::new(0) }; 4];
+    let index = kind as usize;
+    let texture = &NEUTRALS[index];
+    if let Some(made) = texture.get() {
+        return Some(made);
+    }
+    let mut retry_at = RETRY_AT[index].lock().unwrap_or_else(|e| e.into_inner());
+    texture.get().or_else(|| {
+        if crate::host::coarse_ms() < *retry_at {
+            return None;
+        }
+        if let Some(made) = make_neutral(kind) {
+            return Some(texture.get_or_init(|| made));
+        }
+        *retry_at = crate::host::coarse_ms().saturating_add(1_000);
+        None
+    })
 }
 
-static NEUTRALS: [std::sync::OnceLock<Option<ID3D12Resource>>; 4] = [const { std::sync::OnceLock::new() }; 4];
+static NEUTRALS: [std::sync::OnceLock<ID3D12Resource>; 4] = [const { std::sync::OnceLock::new() }; 4];
 
 /// Whether `raw` is one of the gray stand-ins made so far ([`neutral_of`]).
 fn is_neutral(raw: usize) -> bool {
     NEUTRALS
         .iter()
-        .any(|n| n.get().and_then(Option::as_ref).is_some_and(|t| windows::core::Interface::as_raw(t) as usize == raw))
+        .any(|n| n.get().is_some_and(|t| windows::core::Interface::as_raw(t) as usize == raw))
 }
 
 /// Makes the gray stand-in of `kind` ([`neutral_of`]): one level of
