@@ -3045,8 +3045,16 @@ pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync
 
 /// Bytes per element and typed integer format bits of a buffer view, decoded
 /// in a single pass over the view descriptor; `(None, 0)` if not a buffer view.
+/// A constant buffer view: [`VIEW_CONSTANT`] with no stride, if it has bytes
+/// (one of 0 is made null-sized, and a constant read through it stops NVIDIA
+/// cards at its first row).
+///
+/// [`VIEW_CONSTANT`]: darner_shader::emit::VIEW_CONSTANT
 fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
     use darner_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    if let &View::Constant(_, size) = view {
+        return (None, if size > 0 { darner_shader::emit::VIEW_CONSTANT } else { 0 });
+    }
     let Some((stride, raw, format)) = view_elements(view) else {
         return (None, 0);
     };
@@ -5728,7 +5736,10 @@ impl HostHeap {
         }
         let (stride, kind) = view.map_or((None, 0), view_stride_and_kind);
         if !darner_shader::emit::view_start_remainder() {
-            self.write_stride(index, stride.unwrap_or(0) | kind);
+            // (A constant buffer view's word once it is made, not before:
+            // `mirror_inner`.)
+            let constant = matches!(view, Some(View::Constant(..)));
+            self.write_stride(index, if constant { 0 } else { stride.unwrap_or(0) | kind });
         }
         let was = if stride.is_some() {
             self.buffers.put(index);
@@ -5740,6 +5751,23 @@ impl HostHeap {
             self.changed.put(index);
         }
         stale
+    }
+
+    /// Slot `index`'s word made 0 if it says [`VIEW_CONSTANT`], before its
+    /// descriptor changes (another word stays: it still fits the old view).
+    ///
+    /// [`VIEW_CONSTANT`]: darner_shader::emit::VIEW_CONSTANT
+    fn clear_constant_word(&self, index: u32) {
+        use darner_shader::emit::{VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED};
+        if let Some((_, _, data)) = &self.strides
+            && index < darner_shader::emit::SLOT_STRIDES_COUNT
+        {
+            // SAFETY: inside the mapping, as in `write_stride`.
+            let old = unsafe { (*data as *const u32).add(index as usize).read_volatile() };
+            if old & (VIEW_INTEGER | VIEW_SIGNED) == VIEW_CONSTANT {
+                self.write_stride(index, 0);
+            }
+        }
     }
 
     /// Writes `word` (stride | format kind) for view-heap slot `index` into
@@ -6364,9 +6392,11 @@ impl HostHeap {
         if self.sampler {
             self.null_sampler(index);
         } else {
+            // (The word first: GPU work that runs meanwhile must not read
+            // the null view as a constant buffer on an old word.)
+            self.write_stride(index, 0);
             null_view(self.at(index));
             self.put(index);
-            self.write_stride(index, 0);
         }
         self.clear_twin(index);
         self.keep(index, None);
@@ -6662,7 +6692,11 @@ impl HostHeap {
         } else {
             self.twin_made(index, false);
         }
-        self.write_stride(index, 0);
+        // (A constant buffer view: shaders read a table entry as constants
+        // only where this says so; not one of 0 bytes, which stops NVIDIA
+        // cards at its first row too.)
+        let word = if desc.SizeInBytes > 0 { darner_shader::emit::VIEW_CONSTANT } else { 0 };
+        self.write_stride(index, word);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
         self.keep_ref(index, holds.then_some(buffer));
@@ -6691,7 +6725,8 @@ impl HostHeap {
         }
         self.put(index);
         self.twin_made(index, true);
-        self.write_stride(index, 0);
+        // (A null constant buffer view where the bytes are not on 256.)
+        self.write_stride(index, if cbv.BufferLocation != 0 { darner_shader::emit::VIEW_CONSTANT } else { 0 });
         self.keep(index, Some(buffer.clone()));
         true
     }
@@ -7105,6 +7140,9 @@ impl HostHeap {
                 None
             };
             if kept.is_some() || !self.sampler {
+                // (Before the descriptor: GPU work that runs meanwhile must
+                // not read the new one as constants on the old word.)
+                self.clear_constant_word(index);
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
@@ -7112,8 +7150,23 @@ impl HostHeap {
                 // Publication on title slots is still volatile. Keep the
                 // old word when a deferred update keeps the old descriptor.
                 // Otherwise update it immediately after the descriptor(s).
-                let word = if kept.is_some() || view.is_buffer() { view_stride_word(&view) } else { 0 };
+                // A constant buffer view not made (waiting for a draw, or
+                // refused) shows a null one: never [`VIEW_CONSTANT`] over
+                // it, or shaders read it as one and NVIDIA cards stop
+                // ("Invalid Constant Address LDC", 2026-12-04: indirect mesh
+                // draws read title slots no draw's table had made).
+                // (One of 0 bytes is made null-sized: `view_stride_and_kind`
+                // gives it no word.)
+                //
+                // [`VIEW_CONSTANT`]: darner_shader::emit::VIEW_CONSTANT
+                let constant = matches!(view, View::Constant(..));
+                let word = if kept.is_some() || view.is_buffer() && !constant { view_stride_word(&view) } else { 0 };
                 self.write_stride(index, word | (bias << darner_shader::emit::VIEW_START_SHIFT));
+            } else if matches!(view, View::Constant(..)) {
+                // (Without the remainder the other words are written before
+                // the view is made, `note_buffer_at`; a constant buffer
+                // view's only once it is.)
+                self.write_stride(index, if kept.is_some() { view_stride_word(&view) } else { 0 });
             }
             self.keep(index, kept.flatten().or(stand_in));
             self.note_tlas_slot(index, if later { None } else { tlas_view_va(&view) });
@@ -12535,6 +12588,45 @@ void main() {
         let last = first + heap.dynamic - 1;
         heap.release(heap.id(), last, 1, true);
         assert_eq!(heap.dynamic(2), None);
+    }
+
+    /// A title slot given a constant buffer view that waits for a draw (or is
+    /// refused) shows a null one, and its word must not say
+    /// [`VIEW_CONSTANT`]: indirect draws read title slots no draw's table
+    /// made, and a constant read through the null view stops NVIDIA cards
+    /// ("Invalid Constant Address LDC", 2026-12-04).
+    ///
+    /// [`VIEW_CONSTANT`]: darner_shader::emit::VIEW_CONSTANT
+    #[test]
+    fn constant_views_not_made_do_not_publish_a_constant_word() {
+        use darner_shader::emit::VIEW_CONSTANT;
+        let Some(heap) = HostHeap::new(false, 4) else { return };
+        let Some((_, _, data)) = heap.strides else { panic!("no stride table") };
+        let word = |slot: u32| -> u32 {
+            // SAFETY: inside `SLOT_STRIDES_COUNT` mapping of `heap.strides`.
+            unsafe { (data as *const u32).add(slot as usize).read_volatile() }
+        };
+        let record = |view| {
+            let [i, generation] = crate::descriptor::words_for(view);
+            [VIEW_TAG, i, generation]
+        };
+        // Waiting for a draw: a null view, word 0, also over an older word.
+        let constant = record(View::Constant(0x0000_0010_4321_0000, 256));
+        heap.write_stride(1, VIEW_CONSTANT);
+        heap.mirror(1, constant.as_ptr() as u64, false);
+        assert_eq!(word(1), 0, "a constant buffer view waiting for a draw");
+    }
+
+    /// Only a constant buffer view with bytes is [`VIEW_CONSTANT`]: one of 0
+    /// is made null-sized, and a constant read through it stops NVIDIA cards.
+    ///
+    /// [`VIEW_CONSTANT`]: darner_shader::emit::VIEW_CONSTANT
+    #[test]
+    fn constant_buffer_views_of_no_bytes_have_no_constant_word() {
+        use darner_shader::emit::VIEW_CONSTANT;
+        assert_eq!(view_stride_and_kind(&View::Constant(0x0000_0010_4321_0000, 256)), (None, VIEW_CONSTANT));
+        assert_eq!(view_stride_and_kind(&View::Constant(0x0000_0010_4321_0000, 0)), (None, 0));
+        assert_eq!(view_stride_word(&View::Constant(0x0000_0010_4321_0000, 0)), 0);
     }
 
     #[test]

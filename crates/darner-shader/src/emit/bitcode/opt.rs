@@ -2458,10 +2458,12 @@ impl Module {
                     return true;
                 }
                 // `DARNER_LICM_CBUF` (1 by default): a constant buffer row at a constant index reads
-                // the same in every lane and cannot fault (the translation's rows lie inside the
-                // buffer it binds), so it may leave a loop from a block that runs conditionally.
-                // At 2, a descriptor handle too: making one reads nothing until it is used (the
-                // use stays where it was).
+                // the same in every lane, so it may leave a loop from a block that runs
+                // conditionally. Its handle stays where it was made: a table entry's inside the
+                // block that checks the slot's word (`DARNER_CBV_SLOT_GUARD`), since a constant
+                // read through a slot that holds no constant buffer view stops NVIDIA cards.
+                // At 2, a descriptor handle too: making one reads nothing until it is used, but
+                // a row read may then leave that block with it (not for NVIDIA cards).
                 (licm_cbuf() >= 1
                     && name.starts_with("cbufferLoadLegacy")
                     && matches!(&self.insts[i as usize].op, Op::Call(_, args)
