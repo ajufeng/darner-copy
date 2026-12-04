@@ -414,6 +414,7 @@ mod tests {
             unsafe {
                 self.list.Close().unwrap();
                 let run: ID3D12CommandList = windows::core::Interface::cast(&self.list).unwrap();
+                crate::host::before_send(&self.queue);
                 self.queue.ExecuteCommandLists(&[Some(run)]);
                 self.queue.Signal(&self.fence, self.submitted).unwrap();
                 self.fence.SetEventOnCompletion(self.submitted, self.event).unwrap();

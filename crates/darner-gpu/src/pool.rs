@@ -3153,6 +3153,7 @@ mod tests {
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).expect("a list");
             list.CopyBufferRegion(&to, 0, &from, 0, LEN as u64);
             list.Close().expect("the list closed");
+            crate::host::before_send(&queue);
             queue.ExecuteCommandLists(&[Some(list.cast().expect("a command list"))]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
             queue.Signal(&fence, 1).expect("a signal");
