@@ -53,8 +53,8 @@ const SCC: u8 = 253;
 const TEMP_VGPRS: u16 = 2;
 const HOST_MAX_REGS: u16 = 255;
 
-/// Whether `v_movrels/d/sd_b32` are folded like any VALU instruction (`DARNER_FOLD_MOVREL=1`;
-/// off by default, part of the shader cache's key). M0 indexes from the encoded register, and
+/// Whether `v_movrels/d/sd_b32` are folded like any VALU instruction (`DARNER_FOLD_MOVREL`;
+/// on by default, `=0` off; part of the shader cache's key). M0 indexes from the encoded register, and
 /// the upper copy's encoded register is its twin (the VGPR base), so each copy reads and
 /// writes within its own half as long as the console's index stays within the console's
 /// VGPRs (the lowering's selects over the registers past it only ever pick the one M0 names).
@@ -62,7 +62,7 @@ const HOST_MAX_REGS: u16 = 255;
 /// halves-meeting form) fold.
 pub(crate) fn movrel_folded() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_FOLD_MOVREL").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_FOLD_MOVREL").is_none_or(|v| v != "0"))
 }
 
 pub(crate) fn fits_host_regs(console_vgprs: u16) -> bool {

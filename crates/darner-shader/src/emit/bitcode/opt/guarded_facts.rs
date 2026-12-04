@@ -1,4 +1,4 @@
-//! [`FOLD`](super::FOLD) with `DARNER_GUARD_FACTS=1` (off by default): the guarded-demand
+//! [`FOLD`](super::FOLD) with `DARNER_GUARD_FACTS` (on by default, `=0` off): the guarded-demand
 //! simplification of [`Module::simplify_guarded_uses`] with a demand that is monotone, so
 //! that the order the work list visits values in cannot lose what a use knows.
 //!
@@ -24,7 +24,7 @@
 use super::super::{Bin, Func, Module, Op, Term, TypeDef, V, for_each_operand};
 use super::{Effect, dominates, map_operands};
 
-/// Whether `DARNER_GUARD_FACTS=1`: the monotone guarded demand. Part of the translation: the
+/// Whether `DARNER_GUARD_FACTS` (on unless `=0`): the monotone guarded demand. Part of the translation: the
 /// shader cache keys on it.
 pub(super) fn on() -> bool {
     #[cfg(test)]
@@ -32,7 +32,7 @@ pub(super) fn on() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_GUARD_FACTS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_GUARD_FACTS").is_none_or(|v| v != "0"))
 }
 
 #[cfg(test)]

@@ -76,11 +76,11 @@ impl Recipe {
     }
 }
 
-/// Whether [`Recipe`]s are kept and used: only with `DARNER_MASK_RECIPES=1` (off by default;
+/// Whether [`Recipe`]s are kept and used: unless `DARNER_MASK_RECIPES=0` (on by default;
 /// part of the shader cache's key). Exact: a recipe is the same boolean function as the nodes.
 pub fn mask_recipes() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_MASK_RECIPES").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_MASK_RECIPES").is_none_or(|v| v != "0"))
 }
 
 /// How deep [`Bools::given`] and lowering follow recipes before they take the nodes.

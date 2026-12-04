@@ -2741,7 +2741,7 @@ impl Module {
     /// `and(g, inner)`—so `simplify` cancels paired bitcasts and `DEAD` drops
     /// intermediate guarded selects.
     ///
-    /// `DARNER_GUARD_FACTS=1` (off by default) runs the monotone form instead
+    /// `DARNER_GUARD_FACTS` (on by default, `=0` off) runs the monotone form instead
     /// (`opt/guarded_facts.rs`): this one's demand loses what a value's uses know
     /// when the work list reaches a select as a false arm before it reaches it
     /// unguarded (about 11k instructions of IrradianceCache_Shade folded).
