@@ -2443,7 +2443,15 @@ pub(crate) fn preload_needed(ready: &Ready) -> Option<PathBuf> {
         return None;
     }
     let cfg = darner_core::Config::load().ok()?;
-    let empty = needs_pipelines(&cfg.cache_dir.join("pipelines"));
+    // `DARNER_LIBRARY_KEEP_OLD=1`: the game loads a library whoever made it.
+    let ours = if std::env::var_os("DARNER_LIBRARY_KEEP_OLD").is_some_and(|v| v == "1") {
+        None
+    } else {
+        darner_hle::modules::d3d12x::shader_translator_id()
+    };
+    let pipelines = cfg.cache_dir.join("pipelines");
+    let library = crate::warm::library_folder(&pipelines, std::env::var_os("DARNER_LIBRARY_DIR"));
+    let empty = needs_pipelines(&pipelines, &library, ours.as_deref());
     if empty && ready.preload_mark.is_some() {
         println!("{}", tr("play.preload.cache_empty"));
         println!("{}", tr("play.preload.duration"));
@@ -2489,18 +2497,25 @@ fn resumed_from_record(mark: &Path) -> Option<crate::preload_resume::Resume> {
 
 /// The title's pipeline book is there (what a preload makes from) but no host
 /// pipelines were made from it. Without a book a preload has nothing to make,
-/// and the game records one as it plays.
-fn needs_pipelines(pipelines: &Path) -> bool {
-    fn made_in(dir: &Path) -> bool {
-        std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
-                made_in(&e.path())
-            } else {
-                e.file_name().to_string_lossy().starts_with("host-pipelines.bin") && e.metadata().is_ok_and(|m| m.len() > 0)
-            }
+/// and the game records one as it plays. With `ours` (this build's translator id), host
+/// pipelines count only beside a `host-pipelines.translator` that names it: the game starts
+/// an empty library in place of another build's (#192), which `clear_stale_shaders` leaves in
+/// a cache folder the caller named. Only the library follows the shared-library override.
+/// A library is looked for where the game keeps one (`library.rs`): in a card's folder under
+/// `adapters`, and in the folder itself (older builds). Nothing else below a folder the
+/// player named (`DARNER_LIBRARY_DIR`) is read.
+fn needs_pipelines(pipelines: &Path, library: &Path, ours: Option<&str>) -> bool {
+    fn made_in(dir: &Path, ours: Option<&str>) -> bool {
+        let loaded = ours.is_none_or(|ours| {
+            std::fs::read_to_string(dir.join("host-pipelines.translator")).is_ok_and(|theirs| theirs.trim() == ours.trim())
+        });
+        loaded && ["host-pipelines.bin", "host-pipelines.next"].into_iter().any(|name| {
+            std::fs::metadata(dir.join(name)).is_ok_and(|m| m.is_file() && m.len() > 0)
         })
     }
-    pipelines.join("known-pipelines.bin").is_file() && !made_in(pipelines)
+    let mut cards = std::fs::read_dir(library.join("adapters")).into_iter().flatten().flatten();
+    let made = made_in(library, ours) || cards.any(|card| made_in(&card.path(), ours));
+    pipelines.join("known-pipelines.bin").is_file() && !made
 }
 
 /// Finds the title, puts the settings into the environment and names the
@@ -3477,12 +3492,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("adapters/gpu0")).unwrap();
         // No book: nothing to make.
-        assert!(!needs_pipelines(&dir));
+        assert!(!needs_pipelines(&dir, &dir, None));
         std::fs::write(dir.join("known-pipelines.bin"), [1u8; 8]).unwrap();
-        assert!(needs_pipelines(&dir));
+        assert!(needs_pipelines(&dir, &dir, None));
         std::fs::write(dir.join("adapters/gpu0/host-pipelines.bin"), [1u8; 8]).unwrap();
-        assert!(!needs_pipelines(&dir));
+        assert!(!needs_pipelines(&dir, &dir, None));
+        // A library the game will not load (no mark, or another build's) is none made.
+        assert!(needs_pipelines(&dir, &dir, Some("ours 1")));
+        std::fs::write(dir.join("adapters/gpu0/host-pipelines.translator"), "theirs 1").unwrap();
+        assert!(needs_pipelines(&dir, &dir, Some("ours 1")));
+        std::fs::write(dir.join("adapters/gpu0/host-pipelines.translator"), "ours 1").unwrap();
+        assert!(!needs_pipelines(&dir, &dir, Some("ours 1")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preload_checks_the_shared_library_and_uses_the_local_book() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipelines = temp.path().join("pipelines");
+        let shared = temp.path().join("shared");
+        let scoped = shared.join("adapters/gpu0");
+        std::fs::create_dir(&pipelines).unwrap();
+        std::fs::create_dir_all(&scoped).unwrap();
+        std::fs::write(pipelines.join("host-pipelines.bin"), [1u8; 8]).unwrap();
+        std::fs::write(pipelines.join("host-pipelines.translator"), "theirs 1").unwrap();
+        std::fs::write(scoped.join("host-pipelines.bin"), [1u8; 8]).unwrap();
+        std::fs::write(scoped.join("host-pipelines.translator"), "ours 1").unwrap();
+
+        assert!(!needs_pipelines(&pipelines, &shared, Some("ours 1")));
+        std::fs::write(pipelines.join("known-pipelines.bin"), [1u8; 8]).unwrap();
+        assert!(!needs_pipelines(&pipelines, &shared, Some("ours 1")));
+
+        std::fs::write(pipelines.join("host-pipelines.translator"), "ours 1").unwrap();
+        std::fs::write(scoped.join("host-pipelines.translator"), "theirs 1").unwrap();
+        assert!(needs_pipelines(&pipelines, &shared, Some("ours 1")));
+
+        // A library deeper in the shared folder is not one the game loads, and is not looked for.
+        let deeper = shared.join("backup/adapters/gpu0");
+        std::fs::create_dir_all(&deeper).unwrap();
+        std::fs::write(deeper.join("host-pipelines.bin"), [1u8; 8]).unwrap();
+        std::fs::write(deeper.join("host-pipelines.translator"), "ours 1").unwrap();
+        assert!(needs_pipelines(&pipelines, &shared, Some("ours 1")));
+
+        // The runtime recognizes an exact primary or pending name, not a backup.
+        std::fs::write(scoped.join("host-pipelines.translator"), "ours 1").unwrap();
+        std::fs::rename(scoped.join("host-pipelines.bin"), scoped.join("host-pipelines.bin.bak")).unwrap();
+        assert!(needs_pipelines(&pipelines, &shared, Some("ours 1")));
+        std::fs::write(scoped.join("host-pipelines.next"), [1u8; 8]).unwrap();
+        assert!(!needs_pipelines(&pipelines, &shared, Some("ours 1")));
     }
 
     #[test]
