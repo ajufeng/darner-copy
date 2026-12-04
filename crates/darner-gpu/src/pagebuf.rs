@@ -112,7 +112,7 @@
 //! ([`Paged::take_hot`], `crate::host` `card_record`). A move either way is a mapping on the
 //! queue ahead of the send's list; a tile that goes to the card is filled whole by that list.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -444,6 +444,9 @@ struct Heap {
     free: Vec<(u32, u32)>,
     /// In the card's memory; else in the PC's.
     card: bool,
+    /// [`drain`]: looks since it was chosen to be emptied (0: not chosen). Its free tiles are
+    /// given to nobody meanwhile.
+    draining: u32,
     /// Mode 3, a heap in the PC's memory: where the CPU sees its first tile
     /// (0: it does not), through `_placed`, a buffer placed over the whole
     /// heap and mapped once. Tile `k` of the heap is at `cpu + k * TILE`.
@@ -632,7 +635,7 @@ fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: b
             Some((placed, cpu)) => (Some(placed), cpu as usize),
             None => (None, 0),
         };
-        let heap = Heap { heap, free: vec![(0, HEAP_TILES)], card, cpu, _placed: placed };
+        let heap = Heap { heap, free: vec![(0, HEAP_TILES)], card, draining: 0, cpu, _placed: placed };
         Some(match pool.iter().position(Option::is_none) {
             Some(place) => {
                 pool[place] = Some(heap);
@@ -668,7 +671,7 @@ fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: b
                 let card = stage == 0;
                 let fits: Vec<(usize, u32)> = (0..pool.len())
                     .filter_map(|at| {
-                        let h = pool[at].as_ref().filter(|h| h.card == card && (place != Where::Direct || h.cpu != 0))?;
+                        let h = pool[at].as_ref().filter(|h| h.card == card && h.draining == 0 && (place != Where::Direct || h.cpu != 0))?;
                         Some((at, h.free_tiles()))
                     })
                     .collect();
@@ -768,12 +771,110 @@ fn give_back_locked(pool: &mut [Option<Heap>], runs: &[(usize, u32, u32)]) {
             }
         }
         h.free = joined;
-        let card = h.card;
+        let (card, emptied) = (h.card, h.draining != 0);
         if h.free_tiles() == HEAP_TILES && pool.iter().flatten().filter(|o| o.card == card).count() > 1 {
             pool[place] = None;
             STATS[if card { 4 } else { 5 }].fetch_sub(HEAP_BYTES, Ordering::Relaxed);
+            if emptied {
+                // [`drain`]: the heap being emptied went back; the next is chosen after a rest.
+                DRAINING.store(usize::MAX, Ordering::Relaxed);
+                DRAIN_REST.store(tenths().wrapping_add(DRAIN_REST_TENTHS), Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                DRAINED[1].fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
+}
+
+/// `DARNER_PAGE_DRAIN=1` (off; under test), mode 3: the heap of the pool in the PC's memory with
+/// the fewest tiles in use is emptied when the other heaps have room for its tiles and
+/// [`DRAIN_SPARE`] more: its free tiles are given to nobody, the windows written straight in
+/// move their tiles of it to other heaps at their next take ([`Paged::take_drain`]), and the
+/// heap goes back once every tile of it is free ([`give_back`]). One heap at a time.
+pub(crate) fn drain() -> bool {
+    crate::asked_for!("DARNER_PAGE_DRAIN")
+}
+
+/// The place of the heap being emptied ([`drain_pick`]); `usize::MAX`: none.
+static DRAINING: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// No heap is chosen to be emptied before this time ([`tenths`]).
+static DRAIN_REST: AtomicU32 = AtomicU32::new(0);
+
+/// Since the start: 0 tiles moved out of heaps being emptied; 1 heaps that went back emptied so;
+/// 2 heaps given up (not empty after [`DRAIN_LOOKS`] looks).
+#[cfg(feature = "diagnostics")]
+static DRAINED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The free tiles the other heaps keep beyond those of the heap being emptied (16 MB).
+const DRAIN_SPARE: u32 = HEAP_TILES / 4;
+
+/// The looks ([`drain_pick`]) a heap is given to get empty before it is left as it is.
+const DRAIN_LOOKS: u32 = 60;
+
+/// The rest after a heap went back or was given up, in tenths of a second.
+const DRAIN_REST_TENTHS: u32 = 100;
+
+/// [`drain`]: the place of the heap being emptied now.
+pub(crate) fn draining() -> Option<usize> {
+    match DRAINING.load(Ordering::Relaxed) {
+        usize::MAX => None,
+        place => Some(place),
+    }
+}
+
+/// [`drain`], at a look (`crate::shadow` `paged_dead_sweep`): the heap being emptied, chosen
+/// here when there is none ([`drain_choice`]) and the rest is over. A heap not empty after
+/// [`DRAIN_LOOKS`] looks is left as it is.
+pub(crate) fn drain_pick() -> Option<usize> {
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let now = tenths();
+    if let Some(place) = draining() {
+        match pool.get_mut(place).and_then(Option::as_mut).filter(|h| h.draining != 0) {
+            Some(h) if h.draining < DRAIN_LOOKS => {
+                h.draining += 1;
+                return Some(place);
+            }
+            Some(h) => {
+                h.draining = 0;
+                #[cfg(feature = "diagnostics")]
+                DRAINED[2].fetch_add(1, Ordering::Relaxed);
+            }
+            None => {}
+        }
+        DRAINING.store(usize::MAX, Ordering::Relaxed);
+        DRAIN_REST.store(now.wrapping_add(DRAIN_REST_TENTHS), Ordering::Relaxed);
+        return None;
+    }
+    // (The rest is not over while the time is before it.)
+    if now.wrapping_sub(DRAIN_REST.load(Ordering::Relaxed)) > u32::MAX / 2 {
+        return None;
+    }
+    // A heap with every tile free that stayed (the only one of its kind when it got so) goes
+    // back now that there are others.
+    for at in 0..pool.len() {
+        let whole = pool[at].as_ref().is_some_and(|h| !h.card && h.free_tiles() == HEAP_TILES);
+        if whole && pool.iter().flatten().filter(|o| !o.card).count() > 1 {
+            pool[at] = None;
+            STATS[5].fetch_sub(HEAP_BYTES, Ordering::Relaxed);
+        }
+    }
+    let heaps: Vec<(usize, u32)> =
+        pool.iter().enumerate().filter_map(|(at, h)| h.as_ref().filter(|h| !h.card && h.cpu != 0).map(|h| (at, h.free_tiles()))).collect();
+    let place = drain_choice(&heaps)?;
+    pool[place].as_mut()?.draining = 1;
+    DRAINING.store(place, Ordering::Relaxed);
+    Some(place)
+}
+
+/// Of heaps (place, free tiles), the one to empty: the one with the most free tiles (the lowest
+/// place of them), if it has tiles in use and the others' free tiles hold them and
+/// [`DRAIN_SPARE`] more.
+fn drain_choice(heaps: &[(usize, u32)]) -> Option<usize> {
+    let &(place, free) = heaps.iter().max_by_key(|&&(at, free)| (free, std::cmp::Reverse(at)))?;
+    let used = HEAP_TILES - free;
+    let others: u32 = heaps.iter().filter(|h| h.0 != place).map(|h| h.1).sum();
+    (used > 0 && others >= used + DRAIN_SPARE).then_some(place)
 }
 
 /// No memory: a tile's place in [`State::at`].
@@ -934,6 +1035,9 @@ pub(crate) struct Plan {
     pub(crate) hot_out: Vec<(u32, u32, u32)>,
     /// Mode 4: the copies the send's list makes for hot tiles (`crate::host` `card_record`).
     pub(crate) hot_copies: Vec<HotCopy>,
+    /// [`drain`]: the pool's tiles (place, tile in the heap, on the card) that tiles of `direct`
+    /// were moved from; they go back to the pool once the submissions in the air have finished.
+    pub(crate) left: Vec<(usize, u32, bool)>,
 }
 
 impl Plan {
@@ -945,6 +1049,7 @@ impl Plan {
             && self.hot_in.is_empty()
             && self.hot_out.is_empty()
             && self.hot_copies.is_empty()
+            && self.left.is_empty()
     }
 }
 
@@ -1279,6 +1384,10 @@ impl Paged {
     pub(crate) fn map(&self, queue: &ID3D12CommandQueue, device: &ID3D12Device, buffer: &ID3D12Resource, plan: &Plan) -> bool {
         if !plan.direct.is_empty() {
             self.map_direct(queue, buffer, &plan.direct);
+        }
+        // [`drain`]: what the tiles mapped above were moved from, behind their new mapping.
+        if !plan.left.is_empty() {
+            retire(Leaving { tiles: plan.left.clone(), class: self.class });
         }
         // Mode 4: after the tiles above (a tile given memory and made hot in one take ends on
         // the card), and ahead of the send's list, which fills the tiles moved to the card.
@@ -1734,6 +1843,76 @@ impl Paged {
                 DEAD_BACK.fetch_add(u64::from(n), Ordering::Relaxed);
             }
         }
+        out
+    }
+
+    /// [`drain`]: whether a tile of this buffer, written straight in, has its memory in the heap
+    /// at `place`.
+    pub(crate) fn drain_due(&self, place: usize) -> bool {
+        if !self.direct.load(Ordering::Acquire) {
+            return false;
+        }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.at.iter().any(|&at| at != NOWHERE && unpack(at).0 == place)
+    }
+
+    /// [`drain`], at a take (in the order of the queue): the tiles whose memory is in the heap at
+    /// `place` get tiles of other heaps, their bytes copied over by the CPU, and are added to
+    /// `mapping` (the plan's [`Plan::direct`], kept sorted), which maps them there ahead of the
+    /// take's send. Returns the tiles they left, for [`Plan::left`]. No write straight in may be
+    /// under way (it writes tiles outside the state's lock): if one is, or the pool has no tile
+    /// for them, nothing moves this time.
+    pub(crate) fn take_drain(&self, device: &ID3D12Device, place: usize, mapping: &mut Vec<u32>) -> Vec<(usize, u32, bool)> {
+        if !self.direct.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let Ok(_gate) = self.gate.try_write() else {
+            return Vec::new();
+        };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let tiles: Vec<u32> = (0..self.tiles)
+            .filter(|&tile| {
+                let i = tile as usize;
+                let at = state.at[i];
+                at != NOWHERE
+                    && unpack(at).0 == place
+                    && state.cpu.get(i).copied().unwrap_or(0) != 0
+                    && !bit(&state.card, tile)
+                    && !state.hot.get(i).is_some_and(|&hot| hot != NOWHERE)
+            })
+            .collect();
+        if tiles.is_empty() {
+            return Vec::new();
+        }
+        // (The heap being emptied gives no tile: [`take_from`].)
+        let Some(runs) = take_from(device, tiles.len() as u32, &|| false, false, Where::Direct) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(usize, u32, bool)> = Vec::with_capacity(tiles.len());
+        let mut next = tiles.iter();
+        for run in &runs {
+            for k in 0..run.tiles {
+                let Some(&tile) = next.next() else {
+                    break;
+                };
+                let i = tile as usize;
+                let cpu = run.cpu + (run.first + k) as usize * TILE as usize;
+                // SAFETY: two tiles of pool heaps the CPU sees, mapped for as long as their heaps
+                // live; the gate keeps writers out, and the new tile is nobody's yet.
+                unsafe { std::ptr::copy_nonoverlapping(state.cpu[i] as *const u8, cpu as *mut u8, TILE as usize) };
+                let (was_place, was_tile) = unpack(state.at[i]);
+                state.at[i] = pack(run.place, run.first + k);
+                state.cpu[i] = cpu;
+                // (Both count until the old one has gone back: `Leaving`.)
+                count_tile(self.class, false, true);
+                out.push((was_place, was_tile, false));
+                mapping.push(tile);
+            }
+        }
+        mapping.sort_unstable();
+        mapping.dedup();
+        #[cfg(feature = "diagnostics")]
+        DRAINED[0].fetch_add(out.len() as u64, Ordering::Relaxed);
         out
     }
 
@@ -2327,7 +2506,7 @@ pub(crate) fn dead_line(now: [u64; 4]) -> String {
     let again: Vec<u64> = DEAD_AGES.iter().map(|a| a.load(Ordering::Relaxed)).collect();
     format!(
         "page buffers, tiles under freed title memory by how long: dead now under 1 s {} MB, 1-10 s {} MB, 10-60 s {} MB,          60 s and more {} MB; written again since the start after under 1 s {} tiles, 1-10 s {}, 10-60 s {}, 60 s and more {}; \
-         given back since the start (DARNER_PAGE_DEAD_S) {} tiles, {} MB",
+         given back since the start (DARNER_PAGE_DEAD_S) {} tiles, {} MB; moved out of heaps being emptied (DARNER_PAGE_DRAIN) {} tiles, {} heaps gone back so, {} given up",
         mb(now[0]),
         mb(now[1]),
         mb(now[2]),
@@ -2337,7 +2516,10 @@ pub(crate) fn dead_line(now: [u64; 4]) -> String {
         again[2],
         again[3],
         DEAD_BACK.load(Ordering::Relaxed),
-        mb(DEAD_BACK.load(Ordering::Relaxed))
+        mb(DEAD_BACK.load(Ordering::Relaxed)),
+        DRAINED[0].load(Ordering::Relaxed),
+        DRAINED[1].load(Ordering::Relaxed),
+        DRAINED[2].load(Ordering::Relaxed)
     )
 }
 
@@ -3139,6 +3321,23 @@ uint4 main(float4 position : SV_Position, nointerpolation uint4 word : WORD) : S
         drop(kept);
         eprintln!("{}", line());
     }
+    /// [`drain`]'s choice: the heap with the most free tiles, when the others can hold its tiles
+    /// and the spare; none for a lone heap, a heap with nothing in use, or too little room.
+    #[test]
+    fn the_emptiest_heap_is_emptied_when_the_others_have_room() {
+        let full = HEAP_TILES;
+        assert_eq!(drain_choice(&[]), None);
+        assert_eq!(drain_choice(&[(0, 1000)]), None, "a lone heap stays");
+        assert_eq!(drain_choice(&[(0, 1000), (1, 948)]), Some(0), "24 tiles in use, 948 free elsewhere");
+        assert_eq!(drain_choice(&[(0, 948), (1, 1000)]), Some(1));
+        assert_eq!(drain_choice(&[(3, 700), (5, 700)]), Some(3), "the lowest place of equals");
+        assert_eq!(drain_choice(&[(0, 500), (1, 400)]), None, "524 tiles in use, 400 free elsewhere");
+        assert_eq!(drain_choice(&[(0, 1000), (1, 24 + DRAIN_SPARE - 1)]), None, "one tile short of the spare");
+        assert_eq!(drain_choice(&[(0, 1000), (1, 24 + DRAIN_SPARE)]), Some(0));
+        assert_eq!(drain_choice(&[(0, full), (1, 900)]), None, "nothing in use: nothing to move");
+        assert_eq!(drain_choice(&[(0, 100), (1, 400), (2, 900), (3, 0)]), Some(2));
+    }
+
     /// Mode 3's bookkeeping, on the CPU: bytes freed under tiles with memory are counted (they keep
     /// it), the tiles waiting for their mapping come out sorted, once, and a buffer leaves the
     /// direct way once.
