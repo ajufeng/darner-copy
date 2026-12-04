@@ -663,11 +663,174 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
     }
 }
 
+/// Whether a slot of the title's CPU occlusion image that cannot be made
+/// gets a far-plane stand-in instead of the gray one
+/// (`DARNER_OCCLUSION_FAR`, on unless `=0`).
+fn far_occlusion() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_OCCLUSION_FAR").is_none_or(|v| v != "0"))
+}
+
+/// The title's CPU occlusion image: 128x72 of R32_FLOAT linear depth
+/// (measured there: about 1 to 2,300), which
+/// `CS_InitDepthPyramidWithCpuOcclusion3x3` reads as the pyramid's seed and
+/// the batch cull passes then read. A slot of it shown while its texture
+/// waits gets the gray stand-in, and 0.5 is nearer than anything in the
+/// image: every batch is culled for that frame and the scene empties for a
+/// blink (trees, props and buildings; issue 263, jaxe too). A far plane
+/// reads as no occluders, so nothing is culled. From ReVIctory (its
+/// `VICTORY_OCCLUSION_FAR`, in turn from VIda 471c423).
+const OCCLUSION_WIDTH: u64 = 128;
+const OCCLUSION_HEIGHT: u32 = 72;
+const OCCLUSION_FORMAT: u32 = 41;
+const OCCLUSION_FAR_DEPTH: f32 = 1.0e6;
+
+/// Since the start: slots shown the far-plane occlusion stand-in.
+pub(crate) static OCCLUSION_FAR_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The far-plane stand-in ([`far_occlusion`]), made once.
+fn far_occlusion_of() -> Option<&'static ID3D12Resource> {
+    static FAR: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+    FAR.get_or_init(make_far_occlusion).as_ref()
+}
+
+/// Makes the far-plane stand-in: [`OCCLUSION_SIZE`] of R32_FLOAT, every
+/// texel [`OCCLUSION_FAR_DEPTH`] (so that a read by texel index finds the
+/// far depth too, not only a sampled one).
+fn make_far_occlusion() -> Option<ID3D12Resource> {
+    let host = host()?;
+    let device = &host.device;
+    let (width, height) = (OCCLUSION_WIDTH as u32, OCCLUSION_HEIGHT);
+    // (A row of 128 texels is 512 bytes, a multiple of the 256 a row's
+    // pitch has to be.)
+    let pitch = 4 * width;
+    let (from, data) = host.upload_buffer(u64::from(pitch) * u64::from(height))?;
+    // SAFETY: the buffer's mapping, of `pitch * height` bytes; plain
+    // creation and recording, waited for before what it names goes (as
+    // `make_neutral`).
+    unsafe {
+        for texel in 0..(width * height) as usize {
+            std::ptr::copy_nonoverlapping(OCCLUSION_FAR_DEPTH.to_le_bytes().as_ptr(), data.add(4 * texel), 4);
+        }
+        let mut made: Option<ID3D12Resource> = None;
+        device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(width),
+                    Height: height,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut made,
+            )
+            .ok()?;
+        let made = made?;
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })
+            .ok()?;
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
+        let list: ID3D12GraphicsCommandList =
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: DXGI_FORMAT_R32_FLOAT,
+                Width: width,
+                Height: height,
+                Depth: 1,
+                RowPitch: pitch,
+            },
+        };
+        let source = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&from),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+        };
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&made),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        { let _m = crate::marks::copy(&*list, "ours: occlusion far"); list.CopyTextureRegion(&to, 0, 0, 0, &source, None); }
+        list.Close().ok()?;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        crate::host::before_send(&queue);
+        queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
+        queue.Signal(&fence, 1).ok()?;
+        // (Without an event: this waits.)
+        fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).ok()?;
+        tracing::info!(
+            "occlusion: the CPU occlusion image (128x72 R32_FLOAT) gets a far-plane stand-in instead of the gray one (DARNER_OCCLUSION_FAR=0: off)"
+        );
+        Some(made)
+    }
+}
+
+/// Whether `view` is of the title's CPU occlusion image: 2D, R32_FLOAT,
+/// 128x72. Where the view has no resource object (a placed texture, which is
+/// the case that matters: its host copy is not made yet) the shape is the
+/// view's own words, `[width lo, width hi, height]` of the resource's.
+fn is_occlusion_image(view: &View) -> bool {
+    const TEXTURE2D: u32 = 3;
+    const TEXTURE2D_SRV: u32 = 4;
+    match view {
+        View::Shader(resource, Some(desc)) if *resource != 0 => {
+            desc[1] == TEXTURE2D_SRV
+                && crate::resource::texture_shape(*resource as crate::object::This)
+                    == Some((OCCLUSION_WIDTH, OCCLUSION_HEIGHT, OCCLUSION_FORMAT))
+        }
+        View::Placed(false, resource, desc) if resource[0] == TEXTURE2D => {
+            desc[1] == TEXTURE2D_SRV
+                && crate::resource::pc_format(desc[0]) == OCCLUSION_FORMAT
+                && (u64::from(resource[4]) | u64::from(resource[5]) << 32) == OCCLUSION_WIDTH
+                && resource[6] == OCCLUSION_HEIGHT
+        }
+        _ => false,
+    }
+}
+
+/// Writes the far-plane stand-in's descriptor at `at`, for a slot of the
+/// title's CPU occlusion image ([`is_occlusion_image`]).
+fn far_occlusion_at(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    let texture = far_occlusion_of()?;
+    let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_FLOAT,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+        },
+    };
+    // SAFETY: a slot of our heap, our stand-in texture.
+    unsafe { host()?.device.CreateShaderResourceView(texture, Some(&srv), at) };
+    let shown = OCCLUSION_FAR_SLOTS.fetch_add(1, Ordering::Relaxed) + 1;
+    if shown == 1 || shown.is_multiple_of(600) {
+        tracing::info!(
+            "occlusion: the far-plane stand-in took the CPU occlusion image's slot ({shown} so far; DARNER_OCCLUSION_FAR=0: off)"
+        );
+    }
+    Some(texture.clone())
+}
+
 /// Makes the descriptor of a neutral stand-in ([`neutral_of`]) for a slot
 /// of `view` at `at`, if the view is a 2D texture's or an array's (with
 /// [`neutral_all_kinds`] also a 1D, 3D or cube texture's, of a stand-in of
 /// that kind); else a null one of its kind.
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    if far_occlusion()
+        && is_occlusion_image(view)
+        && let Some(far) = far_occlusion_at(at)
+    {
+        return Some(far);
+    }
     const TEXTURE1D: u32 = 2;
     const TEXTURE1D_ARRAY: u32 = 3;
     const TEXTURE2D: u32 = 4;
@@ -9743,6 +9906,25 @@ mod tests {
             assert!(neutral_for(&view(6), at).is_none());
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    /// The CPU occlusion image is 2D, R32_FLOAT, 128x72; nothing else is
+    /// taken for it (a placed texture's shape is its own words).
+    #[test]
+    fn only_the_cpu_occlusion_image_takes_the_far_stand_in() {
+        let placed = |dimension: u32, width: u64, height: u32, format: u32| {
+            let mut resource = [0u32; 14];
+            (resource[0], resource[4], resource[5], resource[6], resource[8]) =
+                (dimension, width as u32, (width >> 32) as u32, height, format);
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1]) = (format, 4);
+            View::Placed(false, resource, desc)
+        };
+        assert!(is_occlusion_image(&placed(3, 128, 72, 41)));
+        assert!(!is_occlusion_image(&placed(3, 128, 72, 42)), "another format");
+        assert!(!is_occlusion_image(&placed(3, 64, 36, 41)), "another size");
+        assert!(!is_occlusion_image(&placed(3, 1920, 1080, 41)), "the depth itself");
+        assert!(!is_occlusion_image(&placed(4, 128, 72, 41)), "a 3D texture");
     }
 
     /// Memory past the levels a slot's view shows is not its texture's.
