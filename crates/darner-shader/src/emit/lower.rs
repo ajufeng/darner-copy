@@ -19,7 +19,7 @@ use crate::io::{Attribute, Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
-use crate::structure::{Atom, Bool, LaneExit, Structured};
+use crate::structure::{Atom, Bool, LaneExit, Recipe, Structured};
 
 #[path = "descriptor_data.rs"]
 mod descriptor_data;
@@ -441,6 +441,13 @@ struct Lower<'a> {
     block: Vec<Option<usize>>,
     cur: usize,
     bools: HashMap<(usize, Bool), V>,
+    /// `DARNER_MASK_RECIPES`: per lane boolean, the i1 operations it takes and whether its
+    /// recipe ([`Recipe`]) takes fewer than its decision nodes.
+    recipe_cost: HashMap<Bool, (usize, bool)>,
+    /// Per lane boolean: its node count and the variables it tests.
+    bool_shape: HashMap<Bool, (usize, std::rc::Rc<Vec<u32>>)>,
+    /// Recipes [`Self::boolean`] is inside of (bounded: native stack).
+    recipe_nest: usize,
     lane_bits: HashMap<Value, V>,
     /// IR phi location by value.
     phi_at: HashMap<Value, (usize, usize)>,
@@ -1824,6 +1831,9 @@ impl<'a> Lower<'a> {
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
+            recipe_cost: HashMap::new(),
+            bool_shape: HashMap::new(),
+            recipe_nest: 0,
             lane_bits: HashMap::new(),
             phi_at,
             mask_phis: HashMap::new(),
@@ -4722,6 +4732,47 @@ impl<'a> Lower<'a> {
         if let Some(&v) = self.bools.get(&(at, b)) {
             return Ok(v);
         }
+        if crate::structure::mask_recipes()
+            && self.recipe_nest < 4 * crate::structure::RECIPE_DEPTH
+            && let (_, true) = self.recipe_cost(b, 0)
+            && let Some(rc) = self.x.st.bools.recipe(b)
+        {
+            self.recipe_nest += 1;
+            let v = self.boolean_recipe(rc, at);
+            self.recipe_nest -= 1;
+            let v = v?;
+            self.bools.insert((at, b), v);
+            return Ok(v);
+        }
+        self.boolean_nodes(b, at)
+    }
+
+    /// [`Self::boolean`] by `b`'s recipe: one i1 operation over its operands.
+    fn boolean_recipe(&mut self, rc: Recipe, at: usize) -> Result<V, Why> {
+        Ok(match rc {
+            Recipe::And(x, y) | Recipe::Or(x, y) | Recipe::Xor(x, y) => {
+                let (x, y) = (self.boolean(x, at)?, self.boolean(y, at)?);
+                let op = match rc {
+                    Recipe::And(..) => Bin::And,
+                    Recipe::Or(..) => Bin::Or,
+                    _ => Bin::Xor,
+                };
+                self.s.m.bin(at, op, x, y)
+            }
+            Recipe::Not(x) => {
+                let x = self.boolean(x, at)?;
+                let t = self.s.m.bool(true);
+                self.s.m.bin(at, Bin::Xor, x, t)
+            }
+            Recipe::Ite(f, x, y) => {
+                let (f, x, y) = (self.boolean(f, at)?, self.boolean(x, at)?, self.boolean(y, at)?);
+                self.s.m.select(at, f, x, y)
+            }
+        })
+    }
+
+    /// [`Self::boolean`] by `b`'s decision nodes, one i1 operation each.
+    fn boolean_nodes(&mut self, b: Bool, at: usize) -> Result<V, Why> {
         let (atom, lo, hi) = self.x.st.bools.node(b).expect("not a constant");
         let a = self.atom(atom, at)?;
         let m = &mut self.s.m;
@@ -4747,6 +4798,50 @@ impl<'a> Lower<'a> {
         };
         self.bools.insert((at, b), v);
         Ok(v)
+    }
+
+    fn bool_shape(&mut self, b: Bool) -> (usize, std::rc::Rc<Vec<u32>>) {
+        if let Some(s) = self.bool_shape.get(&b) {
+            return s.clone();
+        }
+        let (n, vars) = self.x.st.bools.shape(b);
+        let s = (n, std::rc::Rc::new(vars));
+        self.bool_shape.insert(b, s.clone());
+        s
+    }
+
+    /// The i1 operations `b` takes ([`Self::boolean`]), and whether by its recipe: where
+    /// the recipe's operands test no variable `b` does not (so each is made of values the
+    /// nodes would read) and take fewer operations than `b`'s nodes, one each.
+    fn recipe_cost(&mut self, b: Bool, depth: usize) -> (usize, bool) {
+        if b == Bool::TRUE || b == Bool::FALSE {
+            return (0, false);
+        }
+        if let Some(&c) = self.recipe_cost.get(&b) {
+            return c;
+        }
+        let (nodes, vars) = self.bool_shape(b);
+        let mut best = (nodes, false);
+        if depth < crate::structure::RECIPE_DEPTH
+            && let Some(rc) = self.x.st.bools.recipe(b)
+        {
+            let mut cost = 1usize;
+            let mut fits = true;
+            for x in rc.operands() {
+                let (_, xv) = self.bool_shape(x);
+                if !xv.iter().all(|v| vars.binary_search(v).is_ok()) {
+                    fits = false;
+                    break;
+                }
+                cost += self.recipe_cost(x, depth + 1).0;
+            }
+            if fits && cost < nodes {
+                best = (cost, true);
+            }
+        }
+        // (A cost found at the depth limit is the nodes' own: kept, it stays exact.)
+        self.recipe_cost.insert(b, best);
+        best
     }
 
     /// Intersects a tracked lane-mask boolean `on` with [`Self::partial_active`]
