@@ -150,6 +150,64 @@ const HEAP_BYTES: u64 = HEAP_TILES as u64 * TILE;
 /// 25 bytes sent up by sends for buffers of the class windows (any mode).
 pub(crate) static STATS: [AtomicU64; 26] = [const { AtomicU64::new(0) }; 26];
 
+/// Mode 3, now: bytes of tiles with memory that lie wholly under title memory the title freed
+/// (or mapped other pages at) since the tile was last written anything but zeros.
+#[cfg(feature = "diagnostics")]
+static DEAD: AtomicU64 = AtomicU64::new(0);
+/// Since the start: tiles counted in [`DEAD`], and of those the tiles written again since.
+#[cfg(feature = "diagnostics")]
+static DEAD_SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Since the start: tiles counted in [`DEAD`] that were written again, by how long they had
+/// been counted (under 1 s, 1-10 s, 10-60 s, longer).
+#[cfg(feature = "diagnostics")]
+static DEAD_AGES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Since the start: tiles counted in [`DEAD`] that gave their memory back (`DARNER_PAGE_DEAD_S`).
+#[cfg(feature = "diagnostics")]
+static DEAD_BACK: AtomicU64 = AtomicU64::new(0);
+
+/// The time in tenths of a second, for `State::dead_at`.
+fn tenths() -> u32 {
+    (crate::host::now_ms() / 100) as u32
+}
+
+/// `DARNER_PAGE_DEAD_S=<seconds>` (off; under test), mode 3: a tile of a window written straight
+/// in that lies wholly under title memory the title freed (or mapped other pages at) that long
+/// ago, and that was not written anything but zeros since, gives its memory back
+/// ([`Paged::take_dead`]). It reads zeros, as a tile that never held anything, until a refresh
+/// finds bytes there again. In tenths of a second.
+pub(crate) fn dead_after() -> Option<u32> {
+    static AFTER: OnceLock<Option<u32>> = OnceLock::new();
+    *AFTER.get_or_init(|| {
+        let after = std::env::var("DARNER_PAGE_DEAD_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|&s| s > 0.0)
+            .map(|s| ((s * 10.0) as u32).max(1));
+        if let Some(after) = after {
+            tracing::info!(tenths = after, "page buffers: tiles under title memory freed this long ago give their memory back (DARNER_PAGE_DEAD_S)");
+        }
+        after
+    })
+}
+
+/// Whether tiles under freed title memory are noted (mode 3): for [`dead_after`], and for the
+/// line of diagnostics builds.
+fn dead_noted() -> bool {
+    cfg!(feature = "diagnostics") || dead_after().is_some()
+}
+
+/// Which of the four ages of [`DEAD_AGES`] a time in tenths of a second is.
+#[cfg(feature = "diagnostics")]
+fn age(tenths: u32) -> usize {
+    match tenths {
+        0..10 => 0,
+        10..100 => 1,
+        100..600 => 2,
+        _ => 3,
+    }
+}
+
 /// What a buffer held page by page was made for, for the report.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Class {
@@ -800,6 +858,11 @@ struct State {
     card: Vec<u64>,
     /// Each tile's memory ([`pack`]), [`NOWHERE`] for none.
     at: Vec<u32>,
+    /// Mode 3, with [`dead_noted`] (else empty): a bit a tile with memory that lies wholly under
+    /// title memory freed since it was last written anything but zeros.
+    dead: Vec<u64>,
+    /// Mode 3: when each tile got its bit in `dead` ([`tenths`]); read only with its bit.
+    dead_at: Vec<u32>,
     /// Mode 3, a buffer written straight into ([`Paged::write_direct`]): where the CPU sees each
     /// tile's memory (0: none); empty for other buffers.
     cpu: Vec<usize>,
@@ -893,6 +956,8 @@ pub(crate) struct Paged {
     state: Mutex<State>,
     /// Tiles with memory (as `State::mapped` says).
     given: AtomicU32,
+    /// Mode 3: tiles with their bit in `State::dead` now.
+    dead_tiles: AtomicU32,
     /// Whether any write of the card's was ever declared for it.
     written: std::sync::atomic::AtomicBool,
     /// [`Class`] as a number.
@@ -953,6 +1018,8 @@ impl Paged {
                 freed: bits(),
                 card: bits(),
                 at: vec![NOWHERE; tiles as usize],
+                dead: if dead_noted() { bits() } else { Vec::new() },
+                dead_at: if dead_noted() { vec![0; tiles as usize] } else { Vec::new() },
                 cpu: Vec::new(),
                 pending: Vec::new(),
                 hot: Vec::new(),
@@ -961,6 +1028,7 @@ impl Paged {
                 hot_dirty: Vec::new(),
             }),
             given: AtomicU32::new(0),
+            dead_tiles: AtomicU32::new(0),
             written: std::sync::atomic::AtomicBool::new(false),
             class: class as usize,
             direct: std::sync::atomic::AtomicBool::new(false),
@@ -1409,6 +1477,9 @@ impl Paged {
         // (where the CPU writes, title memory, bytes)
         let mut copies: Vec<(usize, usize, usize)> = Vec::new();
         let mut holes: Vec<u32> = Vec::new();
+        // Tiles noted under freed title memory that this write reaches: (tile, where it is
+        // written, bytes).
+        let mut dead: Vec<(u32, usize, usize)> = Vec::new();
         {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             for tile in first..=last {
@@ -1416,7 +1487,12 @@ impl Paged {
                 let (pa, pb) = (from.max(a), to.min(b));
                 match state.cpu.get(tile as usize).copied().unwrap_or(0) {
                     0 => holes.push(tile),
-                    cpu => copies.push((cpu + (pa - a), title + pa, pb - pa)),
+                    cpu => {
+                        copies.push((cpu + (pa - a), title + pa, pb - pa));
+                        if !state.dead.is_empty() && bit(&state.dead, tile) {
+                            dead.push((tile, cpu + (pa - a), pb - pa));
+                        }
+                    }
                 }
             }
         }
@@ -1489,6 +1565,25 @@ impl Paged {
             crate::host::copy_mapped(dst as *mut u8, src as *const u8, n, false);
             bytes += n as u64;
         }
+        if !dead.is_empty() {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            for (tile, at, n) in dead {
+                // SAFETY: bytes of a tile of the pool, mapped for as long as its heap lives (the
+                // gate held here keeps the tile from leaving: [`Paged::take_dead`]).
+                let written = unsafe { std::slice::from_raw_parts(at as *const u8, n) };
+                if !zeros(written) && bit(&state.dead, tile) {
+                    clear_bit(&mut state.dead, tile);
+                    self.dead_tiles.fetch_sub(1, Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        DEAD.fetch_sub(TILE, Ordering::Relaxed);
+                        DEAD_SEEN[1].fetch_add(1, Ordering::Relaxed);
+                        let stayed = tenths().wrapping_sub(state.dead_at[tile as usize]);
+                        DEAD_AGES[age(stayed)].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
         if !self.wrote.is_empty() {
             // Mode 4: what the CPU wrote, for the choice of hot tiles; and of hot tiles, the
             // offsets to send (noted after the bytes are in: a take that runs before this sends
@@ -1555,15 +1650,104 @@ impl Paged {
         if from >= to {
             return 0;
         }
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let noted = !state.dead.is_empty() && self.direct.load(Ordering::Acquire);
         let mut kept = 0u64;
         for tile in (from as u64 / TILE) as u32..=((to as u64 - 1) / TILE) as u32 {
             if state.at[tile as usize] != NOWHERE {
                 let (a, b) = self.span(tile);
                 kept += (to.min(b) - from.max(a)) as u64;
+                // Wholly freed: noted until it is written again.
+                if noted && from <= a && b <= to && !bit(&state.dead, tile) {
+                    set_bit(&mut state.dead, tile);
+                    state.dead_at[tile as usize] = tenths();
+                    self.dead_tiles.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        DEAD.fetch_add(TILE, Ordering::Relaxed);
+                        DEAD_SEEN[0].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
         }
         kept
+    }
+
+    /// Mode 3, [`dead_after`]: whether a tile noted under freed title memory has been so for
+    /// `after` tenths of a second or more (then the copy is to be looked at by the next take:
+    /// [`Paged::take_dead`]).
+    pub(crate) fn dead_due(&self, after: u32) -> bool {
+        if self.dead_tiles.load(Ordering::Relaxed) == 0 || !self.direct.load(Ordering::Acquire) {
+            return false;
+        }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = tenths();
+        (0..self.tiles).any(|tile| bit(&state.dead, tile) && now.wrapping_sub(state.dead_at[tile as usize]) >= after)
+    }
+
+    /// Mode 3, [`dead_after`]: the tiles with memory noted under freed title memory for `after`
+    /// tenths of a second or more lose their memory here, and are returned for the take's plan
+    /// ([`Plan::unmap`]): they map nothing from the take's send on, and their memory goes back
+    /// to the pool once the submissions in the air have finished. `mapping` (sorted) are the
+    /// tiles whose mapping the same plan puts on the queue: they stay. No write straight in may
+    /// be under way (it writes tiles outside the state's lock): if one is, nothing leaves this
+    /// time. A tile that left gets memory again like any tile without ([`Paged::write_direct`]).
+    pub(crate) fn take_dead(&self, after: u32, mapping: &[u32]) -> Vec<(u32, u32, bool)> {
+        if self.dead_tiles.load(Ordering::Relaxed) == 0 || !self.direct.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let Ok(_gate) = self.gate.try_write() else {
+            return Vec::new();
+        };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = tenths();
+        let mut out: Vec<(u32, u32, bool)> = Vec::new();
+        for tile in 0..self.tiles {
+            let i = tile as usize;
+            if !bit(&state.dead, tile) || now.wrapping_sub(state.dead_at[i]) < after {
+                continue;
+            }
+            // (Not a tile whose mapping is still to come, nor a hot one of mode 4.)
+            if state.at[i] == NOWHERE
+                || state.cpu.get(i).copied().unwrap_or(0) == 0
+                || mapping.binary_search(&tile).is_ok()
+                || state.pending.contains(&tile)
+                || state.hot.get(i).is_some_and(|&hot| hot != NOWHERE)
+            {
+                continue;
+            }
+            clear_bit(&mut state.dead, tile);
+            clear_bit(&mut state.mapped, tile);
+            let was = std::mem::replace(&mut state.at[i], NOWHERE);
+            state.cpu[i] = 0;
+            let card = bit(&state.card, tile);
+            clear_bit(&mut state.card, tile);
+            out.push((tile, was, card));
+        }
+        let n = out.len() as u32;
+        if n != 0 {
+            self.dead_tiles.fetch_sub(n, Ordering::Relaxed);
+            self.given.fetch_sub(n, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            {
+                DEAD.fetch_sub(u64::from(n) * TILE, Ordering::Relaxed);
+                DEAD_BACK.fetch_add(u64::from(n), Ordering::Relaxed);
+            }
+        }
+        out
+    }
+
+    /// Diagnostics: the tiles counted in [`DEAD`] now, added to `ages` by how long they have
+    /// been counted.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn dead_now(&self, ages: &mut [u64; 4]) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = tenths();
+        for tile in 0..self.tiles {
+            if bit(&state.dead, tile) {
+                ages[age(now.wrapping_sub(state.dead_at[tile as usize]))] += 1;
+            }
+        }
     }
 
     /// Bytes `ranges` went up by a send: counted for the windows' line.
@@ -1880,6 +2064,8 @@ impl Drop for Paged {
             back.push((place, first, 1));
         }
         give_back(&back);
+        #[cfg(feature = "diagnostics")]
+        DEAD.fetch_sub(state.dead.iter().map(|w| u64::from(w.count_ones())).sum::<u64>() * TILE, Ordering::Relaxed);
         STATS[0].fetch_sub(1, Ordering::Relaxed);
         STATS[1].fetch_sub(self.size, Ordering::Relaxed);
         BY_CLASS[self.class][0].fetch_sub(1, Ordering::Relaxed);
@@ -2122,8 +2308,37 @@ pub(crate) fn line() -> String {
             s[23],
             s[24] >> 20
         ));
+        #[cfg(feature = "diagnostics")]
+        out.push_str(&format!(
+            "; tiles with memory wholly under title memory freed since they were last written {} MB ({} tiles so counted since the start, {} of them written again)",
+            DEAD.load(Ordering::Relaxed) >> 20,
+            DEAD_SEEN[0].load(Ordering::Relaxed),
+            DEAD_SEEN[1].load(Ordering::Relaxed)
+        ));
     }
     out
+}
+
+/// Diagnostics, mode 3: the tiles counted dead now by age (`now`, from [`Paged::dead_now`]) and
+/// those written again since the start by how long they had been dead.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn dead_line(now: [u64; 4]) -> String {
+    let mb = |tiles: u64| (tiles * TILE) >> 20;
+    let again: Vec<u64> = DEAD_AGES.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+    format!(
+        "page buffers, tiles under freed title memory by how long: dead now under 1 s {} MB, 1-10 s {} MB, 10-60 s {} MB,          60 s and more {} MB; written again since the start after under 1 s {} tiles, 1-10 s {}, 10-60 s {}, 60 s and more {}; \
+         given back since the start (DARNER_PAGE_DEAD_S) {} tiles, {} MB",
+        mb(now[0]),
+        mb(now[1]),
+        mb(now[2]),
+        mb(now[3]),
+        again[0],
+        again[1],
+        again[2],
+        again[3],
+        DEAD_BACK.load(Ordering::Relaxed),
+        mb(DEAD_BACK.load(Ordering::Relaxed))
+    )
 }
 
 /// The values of [`STATS`] and the frame at the last [`frame_line`].
