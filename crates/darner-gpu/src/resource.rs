@@ -1332,6 +1332,20 @@ pub(crate) fn desc_text(this: This) -> String {
     format!("{:?}", resource(this).desc)
 }
 
+/// The first level's size and the title's format of texture `this`:
+/// width, height and format. `None` for nothing, or not a texture.
+#[cfg(windows)]
+pub(crate) fn texture_shape(this: This) -> Option<(u64, u32, u32)> {
+    if this.is_null() {
+        return None;
+    }
+    let desc = resource(this).desc;
+    if desc.dimension == BUFFER {
+        return None;
+    }
+    Some((desc.width, desc.height, desc.format))
+}
+
 /// The format a view of a title texture must name when its host copy is
 /// typeless (see [`DEPTH_FORMATS`], [`SRGB`]): the title's own; `None` if
 /// the host copy is typed.
