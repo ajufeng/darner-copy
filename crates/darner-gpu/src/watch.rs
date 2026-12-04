@@ -5898,14 +5898,51 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     }
 }
 
+/// The bytes a free of `[at, at + len)` takes: `len`, or with no length the
+/// whole allocation at `at`.
+fn freed_len(at: usize, len: usize) -> usize {
+    if len != 0 {
+        len
+    } else {
+        allocation_end(at, at).saturating_sub(at)
+    }
+}
+
+/// What other tables hold of memory the title frees is told: the host
+/// textures made over it, what is in place there, and the copies held page by
+/// page (`DARNER_PAGE_BUFFERS=2` or 3). `inplace::title_memory_freeing` tells
+/// the copies when something is in place, and this does when nothing is, so
+/// that they hear of the free once. With no length the allocation is only
+/// asked for when a mode that listens is on, as asking costs a query.
+fn tell_holders_of_freed_memory(at: usize, len: usize) {
+    let (need_inplace, need_texture) = (
+        crate::inplace::holds_any(),
+        crate::texture::has_host_written_ranges(),
+    );
+    if !(need_inplace || need_texture || len != 0 || crate::pagebuf::mode() >= 2) {
+        return;
+    }
+    let bytes = freed_len(at, len);
+    if bytes == 0 {
+        return;
+    }
+    if need_texture {
+        crate::texture::remapped(at, bytes);
+    }
+    if need_inplace {
+        crate::inplace::title_memory_freeing(at, bytes);
+    } else {
+        crate::shadow::paged_freed(at as u64, bytes as u64);
+    }
+}
+
 /// The title is about to free or decommit memory of its own,
 /// `[at, at + len)`, or with no length the whole allocation at `at`: what
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     if crate::gpu_owned::has_any() {
-        let freed = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
-        crate::gpu_owned::drop_range(at, freed);
+        crate::gpu_owned::drop_range(at, freed_len(at, len));
     }
     res_invalidate(at, len);
     if epochs_on() {
@@ -5932,18 +5969,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     // free a heap opened on the old memory still answered for the address.
     // (Its heap goes when the last list and slot that hold it do; until
     // then the title's call fails, as it did.)
-    let (need_inplace, need_texture) = (crate::inplace::holds_any(), crate::texture::has_host_written_ranges());
-    if need_inplace || need_texture {
-        let bytes = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
-        if bytes != 0 {
-            if need_texture {
-                crate::texture::remapped(at, bytes);
-            }
-            if need_inplace {
-                crate::inplace::title_memory_freeing(at, bytes);
-            }
-        }
-    }
+    tell_holders_of_freed_memory(at, len);
     placeholders_freed(at, len);
     let mut g = guards();
     let first = at / BLOCK;
@@ -6891,6 +6917,39 @@ mod tests {
                 VirtualFree((p + block * BLOCK) as *mut _, 0, MEM_RELEASE);
             }
         }
+    }
+
+    /// A title free tells the copies held page by page once, with nothing in
+    /// place (what play has): the free used to reach them only through
+    /// `inplace::title_memory_freeing`, which it called only when something
+    /// was in place.
+    #[test]
+    fn a_title_free_reaches_the_paged_copies_with_nothing_in_place() {
+        let _one = crate::watch::one_view_test();
+        // SAFETY: a fresh private allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(p, 0);
+        let freed = (p + PAGE) as u64;
+        let _ = crate::shadow::paged_freed_asked();
+        title_memory_freed(p + PAGE, PAGE);
+        let asked: Vec<_> = crate::shadow::paged_freed_asked()
+            .into_iter()
+            .filter(|&(at, _)| at == freed)
+            .collect();
+        assert_eq!(
+            asked,
+            [(freed, PAGE as u64)],
+            "told once, with the range freed"
+        );
+        // SAFETY: the allocation made above.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
 
     /// Memory the title frees leaves no note of its blocks, whether it names
