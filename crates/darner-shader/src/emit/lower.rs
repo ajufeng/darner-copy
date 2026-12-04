@@ -4517,9 +4517,15 @@ impl<'a> Lower<'a> {
         let h = self
             .s
             .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+        // The NVIDIA Vulkan driver folds a half conversion straight back into
+        // `f` (measured under vkd3d-proton on an RTX 4080), so the comparison
+        // below never sees the rounding. Masking the half, which changes
+        // nothing, keeps it from seeing through the round trip.
+        let low = self.s.m.i32(0xFFFF);
+        let opaque = self.s.m.bin(c, Bin::And, h, low);
         let back = self
             .s
-            .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h]);
+            .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[opaque]);
         let (fa, ba) = (self.unary(6, f), self.unary(6, back));
         // Ordered: never for NaN.
         let away = self.s.m.cmp(c, pred::OGT, ba, fa);
