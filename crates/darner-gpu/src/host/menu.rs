@@ -3063,6 +3063,7 @@ impl Menu {
             SHARPEN => crate::sharpen::set(value),
             SHARPENER => crate::sharpen::set_sharpener(value),
             MIP_BIAS => crate::mip_bias::set(value),
+            "DARNER_EXPOSURE" => crate::compose::set_exposure(value),
             _ => {}
         }
     }

@@ -23,8 +23,32 @@ pub(crate) fn shadow_lift() -> f32 {
 }
 
 /// The picture's exposure offset in EV (`DARNER_EXPOSURE`): -2 to +2, 0 or unset is off.
+///
+/// Read from the environment once, on first use; the F1 row changes it through [`set_exposure`].
+/// Every present reads it twice (the routing and the constants), so it is an atomic, not an env read.
 pub(crate) fn exposure_ev() -> f32 {
-    parse_exposure(std::env::var("DARNER_EXPOSURE").ok().as_deref())
+    let bits = EXPOSURE_BITS.load(std::sync::atomic::Ordering::Relaxed);
+    if bits != EXPOSURE_UNSET {
+        return f32::from_bits(bits);
+    }
+    let ev = parse_exposure(std::env::var("DARNER_EXPOSURE").ok().as_deref());
+    // A racing `set_exposure` wins: only an unread cache is filled here.
+    let _ = EXPOSURE_BITS.compare_exchange(
+        EXPOSURE_UNSET,
+        ev.to_bits(),
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    f32::from_bits(EXPOSURE_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The cached offset's bits; a NaN pattern `parse_exposure` never produces means "not read yet".
+static EXPOSURE_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(EXPOSURE_UNSET);
+const EXPOSURE_UNSET: u32 = u32::MAX;
+
+/// The F1 row's new value (`DARNER_EXPOSURE`'s text; empty is off): takes effect at the next present.
+pub(crate) fn set_exposure(value: &str) {
+    EXPOSURE_BITS.store(parse_exposure(Some(value)).to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// An EV offset from the switch's text: a finite number, clamped to -2..=2; anything else is 0.
@@ -443,6 +467,15 @@ mod exposure_tests {
         assert_eq!(parse_exposure(Some("1.25")), 1.25);
         assert_eq!(parse_exposure(Some("9")), 2.0);
         assert_eq!(parse_exposure(Some("-9")), -2.0);
+    }
+
+    #[test]
+    fn the_unset_marker_is_not_a_parsable_offset() {
+        // parse_exposure clamps to -2..=2 and maps NaN to 0, so it never yields the marker.
+        assert!(f32::from_bits(EXPOSURE_UNSET).is_nan());
+        for text in ["nan", "inf", "-inf", "1e40", "0", "-2", "2"] {
+            assert_ne!(parse_exposure(Some(text)).to_bits(), EXPOSURE_UNSET);
+        }
     }
 
     #[test]
