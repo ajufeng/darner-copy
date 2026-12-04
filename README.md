@@ -150,7 +150,8 @@ bindings file keeps the gamepad pictures.
   start and normally from then on. So the first start translates and builds
   every shader before the game's first frame, says so on the console, and then
   plays at the usual frame rate. It takes a while, and it doesn't happen again
-  for that version (a mark is kept in `%LOCALAPPDATA%\darner\warmed`). The
+  for that version (a mark is kept in `%LOCALAPPDATA%\darner\warmed`; a
+  `darner preload --all` of the game folder run beforehand leaves it too). The
   older behaviour, play ten seconds and start the game again, is still there:
   `--set DARNER_WARMUP_RESTART=10`.
 - <a id="mfg-unlocker"></a>**RTX 20 and 30 cards: DLSS multi frame generation

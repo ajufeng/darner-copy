@@ -812,18 +812,47 @@ fn finish_preload(done: std::io::Result<std::process::ExitStatus>, warmup_mark: 
                 if crate::preload_resume::on() {
                     crate::preload_resume::clear(mark);
                 }
-                // The marker records a completed preload. Its presence alone matters.
-                let written = mark.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
-                    std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(mark)
-                });
-                if let Err(e) = written {
-                    println!("{}", tr_format("play.preload.marker_failed", &[&mark.display(), &e]));
-                }
+                write_mark(mark);
             }
             println!("{}", tr_format("play.preload.finished", &[&minutes]));
         }
         Ok(s) => println!("{}", tr_format("play.preload.stopped", &[&s, &minutes])),
         Err(e) => println!("{}", tr_format("play.preload.spawn_failed", &[&e])),
+    }
+}
+
+/// The marker records a completed preload. Its presence alone matters.
+fn write_mark(mark: &Path) {
+    let written = mark.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+        std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(mark)
+    });
+    if let Err(e) = written {
+        println!("{}", tr_format("play.preload.marker_failed", &[&mark.display(), &e]));
+    }
+}
+
+/// `darner preload` from a shell or a script, over every known pipeline of the whole title:
+/// recorded for this darner.exe's bytes as the first start's preload window records its own, so
+/// the next `darner play` does not run the whole preload a second time (it did, 30.6 min, after
+/// a script's `darner preload <game folder> --all` that had just finished).
+/// Not with a named cache (benches, tests): the mark is for the default cache.
+pub(crate) fn record_preload() {
+    if darner_core::folders::cache_named() {
+        return;
+    }
+    let (Ok(home), Ok(program)) = (home(), std::env::current_exe()) else { return };
+    // The mark the window waits for, chosen as `prepare` chooses it: by content under
+    // DARNER_WARM_SHARED=1, else by
+    // this exe's bytes. `prepare` puts the start's settings in the environment, so the
+    // window's `darner preload` reads the same switches.
+    let on = |name: &str| std::env::var(name).is_ok_and(|v| v == "1");
+    let mark = if on("DARNER_WARM_SHARED") {
+        shared_mark(&home)
+    } else {
+        mark_path(&home, &program)
+    };
+    if let Some(mark) = mark {
+        write_mark(&mark);
     }
 }
 
@@ -3281,6 +3310,23 @@ mod tests {
         assert!(!says_not_preloaded(&mark, true), "finished record");
         assert!(says_not_preloaded(&mark, false), "switch off: as on main");
         assert!(crate::preload_resume::path_for(&mark).exists(), "nothing was written or cleared");
+    }
+
+    #[test]
+    fn a_preload_mark_can_be_written_twice() {
+        // The preload window's `darner preload --all` records it, then the start that opened the
+        // window records it again: the second write keeps it.
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("launcher");
+        std::fs::write(&program, b"test launcher").unwrap();
+        let mark = mark_path(dir.path(), &program).unwrap();
+        assert!(!mark.parent().unwrap().exists());
+
+        write_mark(&mark);
+        assert!(warmup_mark(dir.path(), &program).is_none());
+        write_mark(&mark);
+        assert!(mark.is_file());
+        assert!(warmup_mark(dir.path(), &program).is_none());
     }
 
     /// The default bindings are written where there is no file, and a file that is there is
