@@ -692,6 +692,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 let began = Instant::now();
                 if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
                     boost(p, true);
+                    // A worker's compile of it waiting at the memory gate goes first.
+                    crate::compilemem::nudge();
                 }
                 p.make();
                 if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
@@ -1513,6 +1515,8 @@ fn wait_capped(p: &Pending, frame: u64, once: Option<Duration>) {
     // requests ([`Queue::expedite`]).
     if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
         boost(p, true);
+        // A worker's compile of it waiting at the memory gate goes first.
+        crate::compilemem::nudge();
     }
     if waited_first() && p.queue_state.load(Ordering::Relaxed) == REQUESTED && !p.expedited.load(Ordering::Relaxed) {
         QUEUE.lock().unwrap_or_else(|e| e.into_inner()).expedite(p);
@@ -2247,7 +2251,14 @@ fn workers() -> bool {
                         if !screens_only && !asked_only {
                             GENERAL_BUSY.fetch_add(1, Ordering::Relaxed);
                         }
-                        p.make();
+                        // The memory gate lets a compile a draw waits on go first.
+                        let watched = Arc::clone(&p);
+                        crate::compilemem::asked(
+                            Arc::new(move || {
+                                watched.waiters.load(Ordering::SeqCst) > 0 || watched.kept_up.load(Ordering::SeqCst)
+                            }),
+                            || p.make(),
+                        );
                         p.maker.store(0, Ordering::SeqCst);
                         let_down(&p);
                         if !screens_only && !asked_only {
