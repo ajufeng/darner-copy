@@ -1916,6 +1916,11 @@ impl<'a> Lower<'a> {
                 Some((_, false, all)) if !LOCAL_WAVES.get() => {
                     lane_uniform(p, x.st, all, split_lds && super::group_sync() != 0, &lds_order.unstable)
                 }
+                // `DARNER_FIRSTLANE_UNIFORM`: without an exchange too (no loads, no LDS reads)
+                None if analysis::firstlane_uniform_on() => match all_lane_blocks(x.st) {
+                    Some(all) => lane_uniform(p, x.st, &all, false, &HashSet::new()),
+                    None => HashSet::new(),
+                },
                 _ => HashSet::new(),
             },
             own_bits: match &exchange {
@@ -10859,6 +10864,14 @@ impl<'a> Lower<'a> {
                     _ => true,
                 };
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
+                // `DARNER_FIRSTLANE_UNIFORM=1`: every lane holds the first lane's value
+                if alike
+                    && matches!(v.src.first(), Some(Operand::Vector { .. }))
+                    && self.partial_active.is_none()
+                    && analysis::firstlane_uniform_on()
+                {
+                    return int(self, a);
+                }
                 // Alike in every lane the console runs: threads past a DispatchX count
                 // (`partial_active`) skipped the LDS and memory reads it is made of and hold
                 // another value, so the first lane is the first within the count.
