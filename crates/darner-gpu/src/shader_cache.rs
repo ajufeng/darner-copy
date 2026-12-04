@@ -110,10 +110,11 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `DARNER_HDR_CLAMP=0`, `DARNER_SAMPLED_MARKS=1` or `DARNER_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 64] = [
+const KEYED: [&str; 65] = [
     "DARNER_EXACT64",
     "DARNER_HWRT_MIN_T",
     "DARNER_VIEW_START_REMAINDER",
+    "DARNER_VIEW_START_FAST",
     "DARNER_WAVE_WIDE",
     "DARNER_WATER_VOLUME_PORTALS",
     "DARNER_WAVE_DEEP_SKIPS",
@@ -1238,6 +1239,19 @@ cache-key-of-child={}", blake3::Hash::from_bytes(build()));
         if cfg!(feature = "diagnostics") {
             assert_ne!(plain, key_with(ME, &clear, &[("DARNER_SHADER_LOOP_LIMIT", "77")]));
         }
+    }
+
+    #[test]
+    fn view_start_fast_changes_the_shader_cache_key() {
+        const ME: &str = "view_start_fast_changes_the_shader_cache_key";
+        const SWITCH: &str = "DARNER_VIEW_START_FAST";
+        if std::env::var_os(KEY_CHILD).is_some() {
+            println!("\ncache-key-of-child={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let default = key_with(ME, &[SWITCH], &[]);
+        let checked = key_with(ME, &[SWITCH], &[(SWITCH, "0")]);
+        assert_ne!(default, checked);
     }
 
     /// `darner play` sets `DARNER_BVH_MISS=1` in every run, and the menu's
