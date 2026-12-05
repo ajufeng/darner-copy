@@ -9,8 +9,16 @@
 //! sets the scale) and copied into the middle of the picture as the layer's
 //! other panels are ([`super`]).
 //!
+//! The mouse works it as Darner's (`larp_hle::settings`): where each part
+//! was drawn is kept ([`hit`]), so a place in the window is mapped to the
+//! row, button or tab drawn there, at every scale and picture size; the tab
+//! under the mouse is lit ([`View::hover_tab`]) and the part a left button
+//! holds is shaded ([`View::pressed`]).
+//!
 //! Ported from Darner's darner-gpu/src/host/menu.rs (`Layout`, `View`,
-//! `render_hits`, the text casing); the mouse's hit areas are not ported.
+//! `render_hits`, `Hits`, `hit_test_menu_box`, the text casing).
+
+use std::sync::Mutex;
 
 pub use super::canvas::{Rgb, theme};
 use super::canvas::{Canvas, Face, border, layout_scale, ui_scale};
@@ -71,6 +79,80 @@ pub struct View {
     /// The foot's right side: the build, then where it comes from.
     pub build: String,
     pub link: String,
+    /// The tab (or the Q or E box) under the mouse, by its place in
+    /// [`Hit::Tab`]: drawn lit, as a desktop tab is on hover.
+    pub hover_tab: Option<usize>,
+    /// What the left mouse button holds down: shaded until it is let go.
+    pub pressed: Option<Hit>,
+}
+
+/// A part of the box the mouse can be on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    /// A row of [`View::rows`] (in the list, or a button under it), by its
+    /// place there; `back`: on a setting's left arrow, which steps it back.
+    Row { row: usize, back: bool },
+    /// The Q box, the E box or a tab, by its place among them (Q 0, E 1,
+    /// then the tabs from 2), and the tab it turns to.
+    Tab { place: usize, to: usize },
+}
+
+/// Where the parts of a drawn box are, in pixels from its upper left corner.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Hits {
+    /// A row of the view (its place in [`View::rows`]), its rectangle, and
+    /// the stretch of it (left and right) that steps a setting back.
+    rows: Vec<(usize, [u32; 4], Option<(u32, u32)>)>,
+    /// The Q and E boxes, then the tabs: the tab each turns to, and its
+    /// rectangle.
+    tabs: Vec<(usize, [u32; 4])>,
+}
+
+impl Hits {
+    fn at(&self, (x, y): (u32, u32)) -> Option<Hit> {
+        let inside = |r: &[u32; 4]| x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
+        if let Some(place) = self.tabs.iter().position(|(_, r)| inside(r)) {
+            return Some(Hit::Tab { place, to: self.tabs[place].0 });
+        }
+        let (row, _, back) = self.rows.iter().find(|(_, r, _)| inside(r))?;
+        Some(Hit::Row { row: *row, back: back.is_some_and(|(l, r)| x >= l && x < r) })
+    }
+
+    fn rect(&self, hit: Hit) -> Option<[u32; 4]> {
+        match hit {
+            Hit::Row { row, .. } => self.rows.iter().find(|(i, ..)| *i == row).map(|(_, r, _)| *r),
+            Hit::Tab { place, .. } => self.tabs.get(place).map(|(_, r)| *r),
+        }
+    }
+}
+
+/// The box last drawn: the picture's size it was drawn for, the box's size,
+/// and where its parts are. None while it is hidden.
+struct Placed {
+    output: (u32, u32),
+    size: (u32, u32),
+    hits: Hits,
+}
+
+static PLACED: Mutex<Option<Placed>> = Mutex::new(None);
+
+/// The part of the box at `client`, a place in the window's client area and
+/// that area's size (`super::cursor_client`): mapped onto the picture the
+/// box was last drawn on, then into the box in its middle (where
+/// `super::record` copies it), as that drawing laid out its parts.
+pub fn hit(client: (i32, i32, i32, i32)) -> Option<Hit> {
+    let placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
+    let p = placed.as_ref()?;
+    let (x, y) = super::client_to_output(client, p.output)?;
+    let (w, h) = p.size;
+    if w > p.output.0 || h > p.output.1 {
+        return None;
+    }
+    let (left, top) = ((p.output.0 - w) / 2, (p.output.1 - h) / 2);
+    if x < left || y < top || x >= left + w || y >= top + h {
+        return None;
+    }
+    p.hits.at((x - left, y - top))
 }
 
 /// Shows `view` in the middle of the picture from the next present on.
@@ -81,6 +163,7 @@ pub fn show(view: View) {
 /// Hides the box from the next present on.
 pub fn hide() {
     super::take_away(Place::Middle);
+    *PLACED.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// The box in units (a pixel at 1080 lines): its size, the list (its left
@@ -116,7 +199,15 @@ pub(super) fn picture(view: &View, width: u32, height: u32) -> Option<Picture> {
         }
         pct -= 5;
     }
-    render(view, pct).map(|c| c.picture())
+    let (mut c, hits) = render(view, pct)?;
+    if let Some([x0, y0, x1, y1]) = view.pressed.and_then(|held| hits.rect(held)) {
+        // The control held, tinted with the box's ground, its colour still seen.
+        c.shade((x0 as f32, y0 as f32, x1 as f32, y1 as f32), theme::BG, theme::BG, 0.25, 0.25);
+    }
+    let picture = c.picture();
+    *PLACED.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(Placed { output: (width, height), size: (picture.width, picture.height), hits });
+    Some(picture)
 }
 
 /// Words kept in capitals when a text is shown in ordinary letters.
@@ -207,12 +298,16 @@ fn wrapped(c: &mut Canvas, text: &str, face: Face, room: i32) -> Vec<String> {
     lines
 }
 
-/// The box's picture, `view` drawn at `pct` percent.
-fn render(view: &View, pct: u32) -> Option<Canvas> {
+/// The box's picture, `view` drawn at `pct` percent, and where its parts are.
+fn render(view: &View, pct: u32) -> Option<(Canvas, Hits)> {
     let k = unit(pct);
     let (width, height) = ((BOX_W * k).round() as u32, (BOX_H * k).round() as u32);
     let mut c = Canvas::new(width, height)?;
+    let mut hits = Hits::default();
     let p = |v: f32| v * k;
+    let rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        [p(x0).round().max(0.0) as u32, p(y0).round().max(0.0) as u32, p(x1).round() as u32, p(y1).round() as u32]
+    };
     let px = |v: f32| (v * k).round() as i32;
     let font = |size: f32, bold: bool| Face::ui(((size * k).round() as u32).max(8), bold);
     let (w, h) = (BOX_W, BOX_H);
@@ -235,10 +330,12 @@ fn render(view: &View, pct: u32) -> Option<Canvas> {
         Some((names, tab, focused)) if !names.is_empty() => {
             let (tab, n) = (*tab, names.len());
             let small = font(13.0, true);
-            for (x0, key) in [(30.0, "Q"), (w - 60.0, "E")] {
-                c.round_rect((p(x0), p(tab_top + 6.0), p(x0 + 30.0), p(tab_bottom - 6.0)), p(5.0), theme::LABEL, theme::LABEL, 0.9, None);
+            for (box_at, (x0, key, to)) in [(30.0, "Q", (tab + n - 1) % n), (w - 60.0, "E", (tab + 1) % n)].into_iter().enumerate() {
+                let fill = if view.hover_tab == Some(box_at) { theme::TEXT } else { theme::LABEL };
+                c.round_rect((p(x0), p(tab_top + 6.0), p(x0 + 30.0), p(tab_bottom - 6.0)), p(5.0), fill, fill, 0.9, None);
                 let kw = c.text_size(key, small).0;
                 c.text_mid(px(x0 + 15.0) - kw / 2, tab_mid, key, small, theme::BG, false);
+                hits.tabs.push((to, rect(x0, tab_top, x0 + 30.0, tab_bottom)));
             }
             let (first, last) = (70.0, w - 70.0);
             let each = (last - first) / n as f32;
@@ -263,7 +360,12 @@ fn render(view: &View, pct: u32) -> Option<Canvas> {
                     }
                     c.text_mid(centre, tab_mid, &name, face, theme::BG, false);
                 } else {
-                    c.text_mid(centre, tab_mid, &name, face, theme::LABEL, false);
+                    // Under the mouse: a soft pill inside the dividers, and the name lit.
+                    let lit = view.hover_tab == Some(2 + i);
+                    if lit {
+                        c.round_rect((p(x0 + 8.0), p(tab_top + 5.0), p(x1 - 8.0), p(tab_bottom - 5.0)), p(6.0), theme::MUTED, theme::MUTED, 0.3, None);
+                    }
+                    c.text_mid(centre, tab_mid, &name, face, if lit { theme::TEXT } else { theme::LABEL }, false);
                     if i + 1 < n && i + 1 != tab {
                         c.shade(
                             (p(x1) - hair / 2.0, p(tab_top + 9.0), p(x1) + hair / 2.0, p(tab_bottom - 9.0)),
@@ -274,6 +376,7 @@ fn render(view: &View, pct: u32) -> Option<Canvas> {
                         );
                     }
                 }
+                hits.tabs.push((i, rect(x0, tab_top, x1, tab_bottom)));
             }
         }
         _ => {
@@ -311,6 +414,7 @@ fn render(view: &View, pct: u32) -> Option<Canvas> {
         let face = row_face(picked);
         let label_x = px(LIST_LEFT + 16.0);
         let right = LIST_RIGHT - 16.0;
+        let mut back = None;
         // What lies right of the name: where the name must end.
         let value_left = match row {
             Row::Setting { value, colour, toggle: Some(on), .. } => {
@@ -330,6 +434,7 @@ fn render(view: &View, pct: u32) -> Option<Canvas> {
             Row::Setting { value, colour, place, .. } => {
                 c.text_mid(px(right), mid, ">", face, *colour, true);
                 c.text_mid(px(right - 26.0), mid, "<", face, *colour, true);
+                back = Some((p(right - 40.0) as u32, p(right - 14.0) as u32));
                 let mut end = px(right - 48.0);
                 if let Some((at, of)) = place {
                     let count = format!("{at}/{of}");
@@ -355,6 +460,7 @@ fn render(view: &View, pct: u32) -> Option<Canvas> {
                 c.text_mid(label_x, mid, &shown, face, *colour, false);
             }
         }
+        hits.rows.push((i, rect(LIST_LEFT, top, LIST_RIGHT, top + ROW_H), back));
     }
     // A scroll bar when not every row fits.
     let (first, total) = view.scroll;
@@ -385,6 +491,7 @@ fn render(view: &View, pct: u32) -> Option<Canvas> {
             c.round_rect((p(x0), p(y0), p(x1), p(y1)), p(BUTTON_H / 2.0), *colour, *colour, 0.9, Some(p(1.5)));
             c.text_mid(px(x0 + 16.0), mid, &shown, face, *colour, false);
         }
+        hits.rows.push((i, rect(x0, y0, x1, y1), None));
         x = x1 + 10.0;
     }
 
@@ -452,7 +559,7 @@ fn render(view: &View, pct: u32) -> Option<Canvas> {
     let note = sentence(&view.note);
     let note = c.fitted(&note, foot, px(w - 72.0) - used - px(24.0)).to_owned();
     c.text_mid(px(36.0), px(674.0), &note, foot, theme::AMBER, false);
-    Some(c)
+    Some((c, hits))
 }
 
 #[cfg(test)]

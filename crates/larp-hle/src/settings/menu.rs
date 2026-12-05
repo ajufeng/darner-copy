@@ -11,6 +11,17 @@
 //! title is given no pad or keyboard input, and the mouse is let go
 //! (`crate::modules::gameinput::mnk::menu_takes`).
 //!
+//! The mouse works it too, as Darner's (with a pad or with mouse and
+//! keyboard; the pointer shows while it is open, [`window_message`]): the
+//! row, button or tab under it is picked (a tab, Q or E lit), and a left
+//! click changes or runs a target only when released over the same target
+//! where it began (a setting's left arrow steps it back, anywhere else on
+//! the row steps it on; a button that asks for a second Enter asks for a
+//! second click). A right click goes back from the list of saves, else
+//! closes. The wheel scrolls the list as a desktop list scrolls (by the
+//! system's lines a notch; the list stays put under the mouse otherwise).
+//! The title sees none of the clicks or the wheel while it is open.
+//!
 //! What each row changes:
 //! - the settings file's options (`larp_game::settings`, `super`): the
 //!   layer's rendering does the work, at once or at the next start as each
@@ -26,8 +37,10 @@
 //! presets, auto-detect, shader preload and language rows are not ported,
 //! the layer has none of them.
 
+use std::cell::Cell;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, SETTINGS, When};
@@ -312,6 +325,22 @@ pub(super) struct Menu {
     switches: Vec<String>,
     /// A pad drove the menu last.
     pad: bool,
+    /// Where the mouse was at the last poll (the window's client area): a
+    /// row is picked under it only when it moves.
+    last_cursor: Option<(i32, i32)>,
+    /// The tab (or the Q or E box) under the mouse ([`f1::View::hover_tab`]).
+    hover_tab: Option<usize>,
+    /// What the left button went down on, until it is let go.
+    press: Option<Press>,
+}
+
+/// A target of the mouse in the list it was in: a click is made only when
+/// the button goes up on the same one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Press {
+    picking: bool,
+    tab: usize,
+    hit: f1::Hit,
 }
 
 /// Draws the menu again if it is open (an action that finished on a thread
@@ -365,12 +394,17 @@ pub fn input(held: u32, anything: bool) -> bool {
         }
         _ => {}
     }
+    let mut redraw = false;
     if act != 0 {
         s.menu.pad = pad;
         act_on(s, act);
-        if s.menu.open {
-            show(s);
-        }
+        redraw = true;
+    }
+    if s.menu.open {
+        redraw |= mouse(s);
+    }
+    if redraw && s.menu.open {
+        show(s);
     }
     true
 }
@@ -381,6 +415,14 @@ fn open(s: &mut State) {
     s.menu.note.clear();
     s.menu.armed = None;
     s.menu.picking = None;
+    s.menu.press = None;
+    s.menu.hover_tab = None;
+    // The row under a mouse that has not moved since is not picked.
+    s.menu.last_cursor = larp_gpu::overlay::cursor_client().map(|(x, y, ..)| (x, y));
+    CLICKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    WHEEL.store(0, Ordering::Relaxed);
+    OPEN.store(true, Ordering::Release);
+    refresh_cursor();
     let file = switches_read();
     s.menu.switches = SWITCHES
         .iter()
@@ -398,7 +440,14 @@ fn close(s: &mut State) {
     s.menu.armed = None;
     s.menu.picking = None;
     s.menu.swallow = true;
+    s.menu.press = None;
+    s.menu.hover_tab = None;
+    s.menu.last_cursor = None;
+    OPEN.store(false, Ordering::Release);
+    CLICKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    WHEEL.store(0, Ordering::Relaxed);
     f1::hide();
+    refresh_cursor();
 }
 
 /// The rows of the page shown, by their place in [`items`].
@@ -1018,17 +1067,15 @@ fn show(s: &State) {
             scroll: (p.top, lines),
             build,
             link: LINK.to_owned(),
+            hover_tab: None,
+            pressed: s.menu.press.filter(|held| held.picking).map(|held| held.hit),
         });
         return;
     }
     let tab = s.menu.tab;
     let list = page_items(tab);
     let top = s.menu.top.min(list.len().saturating_sub(f1::ROWS));
-    let shown: Vec<Line> = list[top..(top + f1::ROWS).min(list.len())]
-        .iter()
-        .map(|&i| Line::Item(i))
-        .chain(page_actions(tab).into_iter().map(Line::Action))
-        .collect();
+    let shown = shown_lines(s);
     let rows: Vec<Row> = shown
         .iter()
         .map(|line| match *line {
@@ -1064,5 +1111,346 @@ fn show(s: &State) {
         scroll: (top, list.len()),
         build,
         link: LINK.to_owned(),
+        hover_tab: s.menu.hover_tab,
+        pressed: s.menu.press.filter(|held| !held.picking && held.tab == tab).map(|held| held.hit),
     });
+}
+
+/// The settings' lines shown, in the order of the view's rows ([`show`]):
+/// the page's rows in the list's window, then its buttons.
+fn shown_lines(s: &State) -> Vec<Line> {
+    let tab = s.menu.tab;
+    let list = page_items(tab);
+    let top = s.menu.top.min(list.len().saturating_sub(f1::ROWS));
+    list[top..(top + f1::ROWS).min(list.len())]
+        .iter()
+        .map(|&i| Line::Item(i))
+        .chain(page_actions(tab).into_iter().map(Line::Action))
+        .collect()
+}
+
+// --- The mouse (ported from Darner's darner-gpu/src/host/menu.rs: `handle_hover`,
+// `handle_left_click`, `handle_right_click`, `scroll`, `wheel_lines`) ---
+
+/// Whether the menu is open, for the window's procedure, which does not
+/// take the settings' lock (the poll's thread holds it while it may wait
+/// on the window).
+static OPEN: AtomicBool = AtomicBool::new(false);
+
+/// A mouse button the window's procedure saw go down or up while the menu
+/// is open, and where the mouse was then (`larp_gpu::overlay::cursor_client`).
+#[derive(Clone, Copy, Debug)]
+struct Click {
+    right: bool,
+    down: bool,
+    at: Option<(i32, i32, i32, i32)>,
+}
+
+static CLICKS: Mutex<Vec<Click>> = Mutex::new(Vec::new());
+/// The wheel's turn while the menu is open (120 a notch), not yet scrolled.
+static WHEEL: AtomicI32 = AtomicI32::new(0);
+
+/// A message of the title's window, before the mouse and keyboard's and the
+/// title's own handling (`crate::modules::lifecycle`). While the menu is
+/// open: the pointer is the system's arrow, shown whatever hid it, and the
+/// mouse's buttons and wheel are the menu's; `Some` is the answer then,
+/// and the title does not see the message.
+pub fn window_message(message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    let open = OPEN.load(Ordering::Acquire);
+    show_pointer(open);
+    if !open {
+        return None;
+    }
+    let button = |right: bool, down: bool| {
+        let at = larp_gpu::overlay::cursor_client();
+        CLICKS.lock().unwrap_or_else(|e| e.into_inner()).push(Click { right, down, at });
+    };
+    match message {
+        wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT => {
+            // SAFETY: plain calls on the window's own thread; the system's arrow.
+            unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+            Some(1)
+        }
+        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK => {
+            button(false, true);
+            Some(0)
+        }
+        wm::WM_LBUTTONUP => {
+            button(false, false);
+            Some(0)
+        }
+        wm::WM_RBUTTONDOWN | wm::WM_RBUTTONDBLCLK => {
+            button(true, true);
+            Some(0)
+        }
+        wm::WM_RBUTTONUP => {
+            button(true, false);
+            Some(0)
+        }
+        wm::WM_MBUTTONDOWN | wm::WM_MBUTTONUP | wm::WM_MBUTTONDBLCLK | wm::WM_MOUSEHWHEEL => Some(0),
+        wm::WM_XBUTTONDOWN | wm::WM_XBUTTONUP | wm::WM_XBUTTONDBLCLK => Some(1),
+        wm::WM_MOUSEWHEEL => {
+            WHEEL.fetch_add(i32::from((wparam >> 16) as u16 as i16), Ordering::Relaxed);
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
+thread_local! {
+    /// How many times this thread raised the pointer's display count to show
+    /// it while the menu is open; `None` while it is not raised.
+    static RAISED: Cell<Option<i32>> = const { Cell::new(None) };
+}
+
+/// On the window's thread: the pointer's display count raised until it
+/// shows while the menu is open (a pad's play may have it hidden), put back
+/// as it was once it closes.
+fn show_pointer(open: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::ShowCursor;
+    RAISED.with(|raised| match (open, raised.get()) {
+        (true, None) => {
+            let mut times = 0;
+            // SAFETY: plain calls; each is counted and taken back at the close.
+            unsafe {
+                loop {
+                    let count = ShowCursor(1);
+                    times += 1;
+                    if count >= 0 || times >= 64 {
+                        // Shown already before: nothing to raise.
+                        if times == 1 && count > 0 {
+                            ShowCursor(0);
+                            times = 0;
+                        }
+                        break;
+                    }
+                }
+            }
+            raised.set(Some(times));
+        }
+        (false, Some(times)) => {
+            for _ in 0..times {
+                // SAFETY: a plain call, taking back one of ours.
+                unsafe { ShowCursor(0) };
+            }
+            raised.set(None);
+        }
+        _ => {}
+    });
+}
+
+/// Has the window set its pointer again (the arrow while the menu is open;
+/// what it was, or hidden while the mouse is held, after).
+fn refresh_cursor() {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    let hwnd = larp_gpu::overlay::window();
+    if hwnd != 0 {
+        // SAFETY: a posted message to a window of this process.
+        unsafe {
+            wm::PostMessageW(hwnd as _, wm::WM_SETCURSOR, hwnd, (wm::HTCLIENT as isize) | ((wm::WM_MOUSEMOVE as isize) << 16));
+        }
+    }
+}
+
+/// The wheel's whole notches since the last call, the rest kept (positive:
+/// away from the player, up the list).
+fn wheel_notches() -> i32 {
+    const NOTCH: i32 = 120;
+    let mut now = WHEEL.load(Ordering::Relaxed);
+    loop {
+        let notches = now / NOTCH;
+        if notches == 0 {
+            return 0;
+        }
+        match WHEEL.compare_exchange_weak(now, now % NOTCH, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return notches,
+            Err(actual) => now = actual,
+        }
+    }
+}
+
+/// The lines one wheel notch scrolls, as the system's mouse setting has it
+/// (3 by default; a page where it says a page at a time, `shown`).
+fn wheel_lines(shown: usize) -> usize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETWHEELSCROLLLINES, SystemParametersInfoW};
+    const WHEEL_PAGESCROLL: u32 = u32::MAX;
+    let mut lines: u32 = 3;
+    // SAFETY: SPI_GETWHEELSCROLLLINES writes one UINT to the pointer given.
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut lines).cast(), 0) };
+    if ok != 0 {
+        return if lines == WHEEL_PAGESCROLL { shown.max(1) } else { (lines as usize).max(1) };
+    }
+    3
+}
+
+/// The mouse's share of a poll while the menu is open: the row under it
+/// picked as it moves, the clicks since the last poll, the wheel. True if
+/// the box is to be drawn again.
+fn mouse(s: &mut State) -> bool {
+    let cursor = larp_gpu::overlay::cursor_client();
+    let mut redraw = hover(s, cursor);
+    let clicks = std::mem::take(&mut *CLICKS.lock().unwrap_or_else(|e| e.into_inner()));
+    for click in clicks {
+        if !s.menu.open {
+            break;
+        }
+        if click.right {
+            // A right click in the window: back from the list of saves, else closed.
+            if !click.down && click.at.is_some() {
+                s.menu.armed = None;
+                if s.menu.picking.take().is_some() {
+                    s.menu.note.clear();
+                } else {
+                    close(s);
+                }
+                redraw = true;
+            }
+        } else if click.down {
+            // Kept until the button goes up: dragging off cancels the click.
+            s.menu.press = target(s, click.at);
+            redraw |= s.menu.press.is_some();
+        } else if let Some(held) = s.menu.press.take() {
+            redraw = true;
+            if target(s, click.at) == Some(held) {
+                left_click(s, held.hit);
+            }
+        }
+    }
+    let notches = wheel_notches();
+    if notches != 0 && s.menu.open {
+        redraw |= scroll(s, notches, cursor);
+    }
+    redraw
+}
+
+/// What the mouse at `at` is on, in the list shown.
+fn target(s: &State, at: Option<(i32, i32, i32, i32)>) -> Option<Press> {
+    let hit = f1::hit(at?)?;
+    Some(Press { picking: s.menu.picking.is_some(), tab: s.menu.tab, hit })
+}
+
+/// The tab under the mouse lit; the row under it picked when it has moved.
+fn hover(s: &mut State, cursor: Option<(i32, i32, i32, i32)>) -> bool {
+    let hit = cursor.and_then(f1::hit);
+    let lit = match hit {
+        Some(f1::Hit::Tab { place, .. }) if s.menu.picking.is_none() => Some(place),
+        _ => None,
+    };
+    let mut redraw = std::mem::replace(&mut s.menu.hover_tab, lit) != lit;
+    let Some((x, y, ..)) = cursor else {
+        s.menu.last_cursor = None;
+        return redraw;
+    };
+    if s.menu.last_cursor == Some((x, y)) {
+        return redraw;
+    }
+    s.menu.last_cursor = Some((x, y));
+    // The row is on screen already: picking it leaves the list where it is.
+    if let Some(hit) = hit
+        && pick(s, hit)
+    {
+        // A second Enter or click is asked of the line it was asked for.
+        if s.menu.armed.take().is_some() {
+            s.menu.note.clear();
+        }
+        redraw = true;
+    }
+    redraw
+}
+
+/// Picks the line of `hit` in the list shown; true if another was picked.
+fn pick(s: &mut State, hit: f1::Hit) -> bool {
+    if let Some(p) = s.menu.picking.as_mut() {
+        let f1::Hit::Row { row, .. } = hit else { return false };
+        let at = p.top + row;
+        if at > p.names.len() {
+            return false;
+        }
+        return std::mem::replace(&mut p.at, at) != at;
+    }
+    let line = match hit {
+        f1::Hit::Tab { .. } => Line::Tabs,
+        f1::Hit::Row { row, .. } => match shown_lines(s).get(row) {
+            Some(&line) => line,
+            None => return false,
+        },
+    };
+    std::mem::replace(&mut s.menu.at, line) != line
+}
+
+/// A left click on `hit`: a tab turned to; a setting stepped on (back on
+/// its left arrow); a button run, as Enter runs it.
+fn left_click(s: &mut State, hit: f1::Hit) {
+    let armed = s.menu.armed.take();
+    if s.menu.picking.is_some() {
+        if matches!(hit, f1::Hit::Row { .. }) {
+            pick(s, hit);
+            pick_act(s, CONFIRM, armed);
+        }
+        return;
+    }
+    match hit {
+        f1::Hit::Tab { to, .. } => {
+            s.menu.tab = to % TABS.len();
+            s.menu.at = Line::Tabs;
+            s.menu.top = 0;
+            s.menu.note.clear();
+        }
+        f1::Hit::Row { row, back } => {
+            let Some(&line) = shown_lines(s).get(row) else { return };
+            s.menu.at = line;
+            match line {
+                Line::Item(i) => change(s, i, if back { -1 } else { 1 }),
+                Line::Action(a) => run(s, ACTIONS[a].0, armed),
+                Line::Tabs => {}
+            }
+        }
+    }
+}
+
+/// Scrolls the list shown by `notches` of the wheel (positive: up) as lists
+/// scroll on the desktop: by the system's lines a notch, stopping at the
+/// ends without going round. The line picked is the one now under the
+/// mouse (`cursor`), else the one picked if it is still shown (the tabs and
+/// the buttons stay picked), else the nearest one shown. A list that fits
+/// does not move.
+fn scroll(s: &mut State, notches: i32, cursor: Option<(i32, i32, i32, i32)>) -> bool {
+    let shift = |top: usize, shown: usize, total: usize| {
+        let step = wheel_lines(shown).saturating_mul(notches.unsigned_abs() as usize);
+        let last = total.saturating_sub(shown);
+        let top = top.min(last);
+        let moved = if notches > 0 { top.saturating_sub(step) } else { top.saturating_add(step).min(last) };
+        (top, moved)
+    };
+    if let Some(p) = s.menu.picking.as_mut() {
+        let lines = p.names.len() + 1;
+        let shown = f1::ROWS - usize::from(p.names.is_empty());
+        let (top, moved) = shift(p.top, shown, lines);
+        if moved == top {
+            return false;
+        }
+        p.top = moved;
+        p.at = p.at.clamp(moved, (moved + shown).min(lines).saturating_sub(1).max(moved));
+    } else {
+        let list = page_items(s.menu.tab);
+        let (top, moved) = shift(s.menu.top, f1::ROWS, list.len());
+        if moved == top {
+            return false;
+        }
+        s.menu.top = moved;
+        if let Line::Item(i) = s.menu.at
+            && let Some(at) = list.iter().position(|&r| r == i)
+        {
+            let kept = at.clamp(moved, (moved + f1::ROWS).min(list.len()).saturating_sub(1).max(moved));
+            s.menu.at = Line::Item(list[kept]);
+        }
+    }
+    if let Some(hit) = cursor.and_then(f1::hit) {
+        pick(s, hit);
+    }
+    if s.menu.armed.take().is_some() {
+        s.menu.note.clear();
+    }
+    true
 }
