@@ -18,6 +18,11 @@
 //! the edge lines ([`super::Packets`]): it rises by more than one between
 //! two polls when the pad changed more than once between them.
 //!
+//! A DualSense also gets the title's trigger effects and light bar here
+//! when they are on (`super::pads`: `LARP_DS_TRIGGERS`), through
+//! `SDL_SendGamepadEffect` and `SDL_SetGamepadLED`; when the process ends
+//! the motors stop and the triggers are let go.
+//!
 //! SDL's video subsystem is not started, so SDL makes no window to show;
 //! its joystick code makes message-only windows, which no enumeration of
 //! windows lists.
@@ -34,6 +39,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
 };
 
+use super::playstation::{self, Sony, Triggers};
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
     RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
@@ -135,6 +141,10 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    get_gamepad_vendor: c"SDL_GetGamepadVendor" => unsafe extern "C" fn(Gamepad) -> u16,
+    get_gamepad_product: c"SDL_GetGamepadProduct" => unsafe extern "C" fn(Gamepad) -> u16,
+    send_gamepad_effect: c"SDL_SendGamepadEffect" => unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool,
+    set_gamepad_led: c"SDL_SetGamepadLED" => unsafe extern "C" fn(Gamepad, u8, u8, u8) -> bool,
 }
 
 impl Api {
@@ -321,6 +331,13 @@ struct Pad {
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
+    /// Which PlayStation pad it is, by its ids.
+    sony: Option<Sony>,
+    /// The trigger effects and light bar sent last. A pad keeps the last
+    /// effect it was sent (a run that ended with one leaves it stiff): as
+    /// if one were set, so the first effect sent lets both triggers go.
+    sent_triggers: Triggers,
+    sent_lightbar: Option<[u8; 3]>,
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -389,6 +406,8 @@ struct Thread<'a> {
     refused: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    /// SDL refused a trigger effect (said once).
+    effect_refused: bool,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -408,6 +427,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         changes: [0; PADS],
         refused: Vec::new(),
         rumble_refused: false,
+        effect_refused: false,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -429,6 +449,7 @@ impl Thread<'_> {
         self.plug();
         self.read();
         self.rumble();
+        self.effects();
     }
 
     /// Closes the pads that went, opens those that came.
@@ -471,6 +492,10 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
+            // SAFETY: an open gamepad.
+            let sony = unsafe {
+                Sony::of((self.api.get_gamepad_vendor)(gamepad), (self.api.get_gamepad_product)(gamepad))
+            };
             tracing::info!(slot, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
@@ -479,6 +504,12 @@ impl Thread<'_> {
                 name,
                 raw,
                 rumble: None,
+                sony,
+                sent_triggers: Triggers {
+                    left: [0xFF; 11],
+                    right: [0xFF; 11],
+                },
+                sent_lightbar: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -520,7 +551,13 @@ impl Thread<'_> {
     /// Sends the speeds the title asked for, and again those held (a request
     /// for an empty slot is dropped, as XInput's fails); 0, 0 stops.
     fn rumble(&mut self) {
-        let asked = std::mem::take(&mut *lock(&self.shared.rumble));
+        let mut asked = std::mem::take(&mut *lock(&self.shared.rumble));
+        // The process is ending: every motor held stops, nothing else starts.
+        if super::pads::stopping() {
+            for (slot, pad) in self.pads.iter().enumerate() {
+                asked[slot] = pad.as_ref().and_then(|pad| pad.rumble).map(|_| (0, 0));
+            }
+        }
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
                 continue;
@@ -551,6 +588,53 @@ impl Thread<'_> {
                 );
             }
             pad.rumble = (!stop).then(|| (speeds, Instant::now()));
+        }
+    }
+
+    /// Sends each DualSense the trigger effects the title wants when they
+    /// changed, and the light bar to every PlayStation pad; when the
+    /// process ends, lets go the triggers that hold an effect.
+    fn effects(&mut self) {
+        let (wanted, lightbar) = if super::pads::stopping() {
+            (Triggers::default(), None)
+        } else if playstation::enabled() {
+            (playstation::triggers(), playstation::lightbar())
+        } else {
+            return;
+        };
+        for pad in self.pads.iter_mut().flatten() {
+            let Some(sony) = pad.sony else {
+                continue;
+            };
+            if sony == Sony::DualSense && wanted != pad.sent_triggers {
+                let outgoing = playstation::resolve_trigger_transition(pad.sent_triggers, wanted);
+                pad.sent_triggers = wanted;
+                let state = playstation::effect_state(outgoing);
+                if state[0] != 0 {
+                    // SAFETY: an open gamepad and the effect state's bytes.
+                    let sent = unsafe {
+                        (self.api.send_gamepad_effect)(
+                            pad.gamepad,
+                            state.as_ptr().cast(),
+                            state.len() as c_int,
+                        )
+                    };
+                    if !sent && !self.effect_refused {
+                        self.effect_refused = true;
+                        tracing::warn!(
+                            "host pads: SDL refused a DualSense trigger effect: {}",
+                            self.api.error()
+                        );
+                    }
+                }
+            }
+            if let Some([red, green, blue]) = lightbar
+                && pad.sent_lightbar != lightbar
+            {
+                pad.sent_lightbar = lightbar;
+                // SAFETY: an open gamepad.
+                unsafe { (self.api.set_gamepad_led)(pad.gamepad, red, green, blue) };
+            }
         }
     }
 
