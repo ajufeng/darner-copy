@@ -41,7 +41,9 @@
 //! shortcut from darner-hle's menu_pad.rs); Darner's rendering and lighting
 //! switches, presets, auto-detect, shader preload, adapter, sharpener, FPS
 //! line, see-through and language rows are not ported, the layer has none
-//! of them.
+//! of them. The row names, values, descriptions and buttons are Darner's
+//! English texts (its locales/en.json) where Darner had the row; the
+//! layer's own rows say theirs in the same style.
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -128,7 +130,7 @@ const ASPECT: Switch = Switch {
     var: "DARNER_ASPECT",
     values: &[
         ("", "AS THE RESOLUTION"),
-        ("16:9", "16:9 (2560X1440)"),
+        ("16:9", "16:9"),
         ("16:10", "16:10 (2304X1440)"),
         ("21:9", "21:9 (3440X1440)"),
         ("32:9", "32:9 (5120X1440)"),
@@ -141,7 +143,7 @@ const ASPECT: Switch = Switch {
 /// The console the title runs as (`apps/darner` play.rs; `--series-s` wins).
 const CONSOLE: Switch = Switch {
     var: "DARNER_CONSOLE",
-    values: &[("", "SERIES X"), ("series-s", "SERIES S")],
+    values: &[("", "SERIES X"), ("series-s", "SERIES S (FASTER)")],
     live: None,
     now: Some(console_now),
 };
@@ -279,29 +281,29 @@ struct Item {
 #[rustfmt::skip]
 const ROWS: &[(Tab, What, &str, &str, bool)] = &[
     (Tab::Picture, What::Opt("resolution"), "RESOLUTION",
-     "THE SIZE THE GAME DRAWS ITS PICTURE AT: ITS WINDOW AND BACK BUFFERS (DLSS OR FSR RENDER A PART OF IT). THE CONSOLE'S SIZES: SERIES X 3840X2160, 2560X1440, 1920X1080; SERIES S 1920X1080, 1664X936, 1280X720. AT THE NEXT START.", false),
+     "THE SIZE THE GAME DRAWS AT (SERIES X SIZES, SERIES S HAS ITS OWN). SMALLER IS FASTER.", false),
     (Tab::Picture, What::Switch(SW_CONSOLE), "CONSOLE",
-     "WHICH CONSOLE THE GAME RUNS AS. SERIES X: MORE DETAIL AT A BIGGER SIZE. SERIES S: LESS DETAIL, SMALLER, FASTER ON SMALLER CARDS. AT THE NEXT START OF DARNER PLAY (--SERIES-S WINS).", false),
+     "WHICH CONSOLE THE GAME RUNS AS. SERIES X: MORE DETAIL AT A BIGGER SIZE. SERIES S: LESS DETAIL, SMALLER, FASTER ON SMALLER CARDS.", false),
     (Tab::Picture, What::Switch(SW_ASPECT), "ASPECT RATIO",
-     "THE SHAPE OF THE PICTURE, AT 1440 LINES (SERIES X). PICK YOUR MONITOR'S SHAPE TO FILL IT; ANOTHER SHAPE IS SHOWN WITH BLACK BARS. THE GAME'S MENUS ARE LAID OUT FOR IT.", false),
-    (Tab::Picture, What::Opt("upscaler"), "DLSS/FSR",
+     "THE SHAPE OF THE PICTURE (SERIES X AT 1440 LINES; NOT AT 3840X2160). PICK YOUR MONITOR'S SHAPE TO FILL IT; ANOTHER SHAPE IS SHOWN WITH BLACK BARS. 16:9 IS 2560X1440.", false),
+    (Tab::Picture, What::Opt("upscaler"), "UPSCALER",
      "WHAT UPSCALES THE PICTURE: NVIDIA DLSS (RTX), OR AMD FSR (FSR 4 ON THE CARDS THAT HAVE IT). THE GAME DRAWS A SMALLER PICTURE THAT IS UPSCALED. OFF: THE GAME'S OWN.", false),
-    (Tab::Picture, What::Opt("upscaler_mode"), "DLSS/FSR MODE",
-     "HOW SMALL A PICTURE THE GAME DRAWS FOR DLSS OR FSR. DLAA DRAWS THE WHOLE SIZE AND ONLY SMOOTHS EDGES; QUALITY LOOKS BEST OF THE REST, PERFORMANCE AND ULTRA PERFORMANCE ARE FASTER. OFF: DLSS/FSR ABOVE.", false),
+    (Tab::Picture, What::Opt("upscaler_mode"), "DLSS/FSR4",
+     "DLSS (RTX) OR FSR 4 (AMD): THE GAME DRAWS A SMALLER PICTURE THAT IS UPSCALED. QUALITY LOOKS BEST, PERFORMANCE: FASTER.", false),
     (Tab::Picture, What::Opt("dlss_preset"), "DLSS MODEL",
-     "THE DLSS MODEL THAT UPSCALES: THE TRANSFORMER MODELS J, K, L AND M, THE OLDER E AND F, OR AUTO: WHAT NVIDIA ADVISES FOR THE MODE.", false),
+     "THE DLSS MODEL THAT UPSCALES. AUTO: WHAT NVIDIA ADVISES FOR THE DLSS MODE. OR PICK ONE YOURSELF.", false),
     (Tab::Picture, What::Opt("upscaler_sharpening"), "SHARPEN AMOUNT",
      "SHARPENS THE UPSCALED PICTURE: FSR'S OWN UNDER FSR, NIS UNDER DLSS. HIGHER IS SHARPER. ONLY WITH DLSS OR FSR ON.", false),
     (Tab::Picture, What::Opt("reflex"), "NVIDIA REFLEX",
-     "CUTS INPUT LAG: EACH FRAME STARTS AS LATE AS THE CARD CAN TAKE IT, SO WHAT YOU PRESS SHOWS SOONER. BOOST KEEPS THE CARD'S CLOCKS UP. NVIDIA CARDS.", false),
+     "CUTS INPUT LAG BY PACING CPU SUBMISSION TO THE GPU AND BYPASSING EXTRA FRAME QUEUEING. HELPS GPU-BOUND PLAY, RAY TRACING AND FRAME GEN. BOOST KEEPS GPU CLOCKS UP.", false),
     (Tab::Picture, What::Opt("frame_rate"), "FRAME RATE CAP",
-     "THE MOST FRAMES A SECOND. 30 IS WHAT THE GAME RUNS AT ON THE CONSOLE. A CAP KEEPS FRAMES EVEN AND THE CARD COOLER. UNLOCKED: AS MANY AS THE PC MAKES.", false),
+     "THE MOST FRAMES A SECOND SHOWN. 30 IS WHAT THE GAME RUNS AT ON THE CONSOLE. A CAP KEEPS FRAMES EVEN AND THE CARD COOLER. NONE: AS MANY AS THE PC MAKES.", false),
     (Tab::Memory, What::Opt("texture_detail"), "TEXTURE QUALITY",
      "LESS VIDEO MEMORY, BLURRIER UP CLOSE: STREAMED TEXTURES ONE OR TWO LEVELS COARSER. FOR A CARD WHOSE MEMORY FILLS (THE VRAM ROW OF F3).", false),
     (Tab::Memory, What::Switch(SW_VRAM), "VIDEO MEMORY LIMIT",
-     "THE MOST VIDEO MEMORY THE GAME AIMS TO USE, WHERE IT IS BELOW WHAT WINDOWS GIVES IT. LOWER LEAVES ROOM FOR OTHER APPS, BUT TEXTURES MAY LOAD LATER. AUTO: WHAT WINDOWS SAYS. AT THE NEXT START.", false),
+     "THE MOST VIDEO MEMORY THE GAME AIMS TO USE. LOWER LEAVES ROOM FOR OTHER APPS, BUT TEXTURES MAY LOAD LATER. AUTO: WHAT WINDOWS SAYS THE CARD HAS.", false),
     (Tab::Effects, What::Opt("no_aim_vignette"), "AIM AND SPEED VIGNETTE",
-     "OFF: NO BLACK VIGNETTE WHEN AIMING OR MOVING FAST; THE EXPOSURE STAYS TOO.", true),
+     "OFF: NONE WHEN AIMING OR MOVING FAST; EXPOSURE STAYS TOO.", true),
     (Tab::Effects, What::Opt("no_lens_flare"), "LENS FLARE",
      "OFF: NO LENS FLARE.", true),
     (Tab::Effects, What::Opt("motion_blur"), "MOTION BLUR",
@@ -315,33 +317,33 @@ const ROWS: &[(Tab, What, &str, &str, bool)] = &[
     (Tab::Effects, What::Opt("gamma"), "GAMMA",
      "THE PICTURE'S GAMMA: 15 IS THE GAME'S OWN, LOWER IS DARKER.", false),
     (Tab::FrameGen, What::Opt("frame_generation"), "FRAME GENERATION",
-     "ADDS FRAMES MADE BETWEEN THE GAME FRAMES: SMOOTHER MOTION, A LITTLE MORE DELAY ON YOUR INPUT. 2X SHOWS TWICE THE FRAMES; 3X AND 4X NEED AN RTX 50 CARD (OR A MOD). NEEDS DLSS OR FSR.", false),
+     "ADDS FRAMES MADE BETWEEN THE GAME FRAMES: SMOOTHER MOTION, A LITTLE MORE DELAY ON YOUR INPUT. 2X SHOWS TWICE THE FRAMES. 3X AND MORE NEED AN RTX 50 CARD (OR A MOD).", false),
     (Tab::FrameGen, What::Opt("frame_generator"), "FRAME GEN TYPE",
      "WHICH FRAME GENERATION: NVIDIA DLSS (RTX 40 AND LATER) OR AMD FSR. EITHER WORKS WITH EITHER UPSCALER.", false),
     (Tab::FrameGen, What::Opt("movie_frame_generation"), "FRAME GEN PAUSED IN MOVIES",
      "ON: NO FRAMES ARE MADE WHILE A MOVIE PLAYS FULL SCREEN (THEY MAKE ITS BORDERS AND CUTS FLICKER). A VIDEO ON A SCREEN IN THE WORLD DOES NOT PAUSE IT.", false),
     (Tab::FrameGen, What::Opt("mfg_unlocker"), "MFG UNLOCKER (MOD, RTX 20/30)",
      "A MOD, NOT OURS: DLSS FRAME GEN ON RTX 20 AND 30 CARDS, LOADED AT THE START WITH FRAME GEN ON. NVIDIA DOES NOT SUPPORT IT. IF THE GAME FAILS, TURN IT OFF.", false),
-    (Tab::FrameGen, What::Switch(SW_FORCE_MFG), "FORCE MFG ON RTX 40 (MOD)",
-     "RTX 40: MFG UNLOCKER (A MOD, IN %LOCALAPPDATA%\\DARNER\\MFG-UNLOCKER) IS LOADED SO DLSS MAY OFFER 3X AND 4X; PICK THEM ABOVE. NO FLIP METERING ON RTX 40: PACING IS LESS EVEN THAN 2X. IF THE CARD GIVES FEWER, 2X STAYS. AT THE NEXT START.", false),
+    (Tab::FrameGen, What::Switch(SW_FORCE_MFG), "FORCE 3X ON RTX 40 (MOD)",
+     "RTX 40: 3X DLSS FRAME GEN THROUGH MFG UNLOCKER (A MOD). NO FLIP METERING ON RTX 40: PACING IS LESS EVEN THAN 2X. IF THE CARD GIVES FEWER, 2X STAYS. APPLIES AT NEXT START.", false),
     (Tab::Display, What::Switch(SW_FULLSCREEN), "FULLSCREEN (NO BORDER)",
      "ON: THE GAME FILLS THE SCREEN IN A WINDOW WITH NO BORDER, BLACK BARS WHERE THE SCREEN IS ANOTHER SHAPE; STRETCHED: NO BARS. OFF: A WINDOW (ALT+ENTER STILL FILLS THE SCREEN).", false),
     (Tab::Display, What::Switch(SW_HDR), "HDR (TURN ON WINDOWS HDR)",
-     "ON: THE GAME RENDERS HDR FOR YOUR SCREEN. TURN ON HDR IN WINDOWS FIRST. OFF: SDR, AS BEFORE.", false),
+     "ON: THE GAME RENDERS HDR FOR YOUR SCREEN'S BRIGHTNESS. TURN ON HDR IN WINDOWS FIRST. OFF: SDR, AS BEFORE.", false),
     (Tab::Display, What::Opt("skip_intro_movies"), "SKIP INTRO VIDEOS",
      "SKIPS THE LOGOS AND INTRO VIDEOS AT THE START. VIDEOS DURING PLAY STILL PLAY.", false),
     (Tab::Display, What::Switch(SW_ADVISOR), "WHAT LIMITS FPS (F2)",
-     "A LINE AT THE TOP SAYS WHAT HOLDS THE FRAME RATE BACK (THE CARD, THE CPU, SHADERS STILL BEING MADE) AND WHAT MAY HELP. F2 TURNS IT ON OR OFF WHILE YOU PLAY. ON NOW, AND AT EVERY START.", false),
+     "A LINE AT THE TOP SAYS WHAT HOLDS THE FRAME RATE BACK (THE CARD, THE CPU, SHADERS STILL BEING MADE) AND WHAT MAY HELP. F2 TURNS IT ON OR OFF WHILE YOU PLAY.", false),
     (Tab::Stats, What::Switch(SW_PANEL), "STATS PANEL (F3)",
-     "A PANEL OF NUMBERS: FRAME TIMES, CARD AND MEMORY USE, WHAT WAS SKIPPED OR IS WAITED FOR. F3 TURNS IT ON OR OFF WHILE YOU PLAY. ON NOW, AND AT EVERY START.", false),
+     "A PANEL OF NUMBERS: FRAME TIMES, CARD AND MEMORY USE, WHAT WAS SKIPPED OR IS WAITED FOR. F3 TURNS IT ON OR OFF WHILE YOU PLAY.", false),
     (Tab::Stats, What::Switch(SW_PARTS), "FPS AND FRAME TIME",
      "FRAMES A SECOND, HOW LONG A FRAME TAKES, AND THE LONGEST FRAME LATELY (A STUTTER SHOWS UP THERE).", false),
     (Tab::Stats, What::Switch(SW_PARTS + 1), "CONSOLE AND BUILD",
-     "WHICH CONSOLE THE GAME THINKS IT RUNS ON (SERIES X OR S) AND WHICH BUILD THIS IS.", false),
-    (Tab::Stats, What::Switch(SW_PARTS + 2), "RESOLUTION AND DLSS",
-     "THE SIZE THE GAME DRAWS AT AND THE SIZE SHOWN, THE UPSCALER AND ITS MODE, FRAME GENERATION.", false),
+     "WHICH CONSOLE THE GAME THINKS IT RUNS ON (SERIES X OR S) AND WHICH BUILD OF DARNER THIS IS.", false),
+    (Tab::Stats, What::Switch(SW_PARTS + 2), "RESOLUTION, DLSS, RAYS",
+     "THE SIZE THE GAME DRAWS AT AND THE SIZE SHOWN, DLSS AND ITS MODEL, FRAME GENERATION, AND WHICH RAY TRACING RUNS.", false),
     (Tab::Stats, What::Switch(SW_PARTS + 3), "GPU TIME AND DRAWS",
-     "HOW LONG THE GPU WORKS ON A FRAME AND HOW LONG THE GAME WAITS FOR IT. A BUSY GPU MEANS THE GPU LIMITS YOUR FPS.", false),
+     "HOW LONG THE GPU WORKS ON A FRAME AND HOW LONG THE GAME WAITS FOR IT. DRAWS A FRAME, AND DRAWS SKIPPED. A BUSY GPU MEANS THE GPU LIMITS YOUR FPS.", false),
     (Tab::Stats, What::Switch(SW_PARTS + 4), "GAME RAM AND VRAM",
      "THE RAM THE GAME USES, AND THE VIDEO MEMORY IT USES OUT OF WHAT WINDOWS GIVES IT, PLUS SHARED MEMORY.", false),
     (Tab::Stats, What::Switch(SW_PARTS + 5), "CPU USE AND FREE RAM",
@@ -349,9 +351,9 @@ const ROWS: &[(Tab, What, &str, &str, bool)] = &[
     (Tab::Stats, What::Switch(SW_PARTS + 6), "PC SPECS (CPU, RAM, GPU)",
      "THE CPU AND ITS CLOCK NOW, THE RAM AND ITS SPEED, THE GPU AND ITS VIDEO MEMORY.", false),
     (Tab::Stats, What::Switch(SW_PARTS + 7), "GRAPHS",
-     "THE LAST MINUTES AS GRAPHS: FPS, THE GAME'S CPU USE, ITS RAM AND ITS VIDEO MEMORY, AND THE BARS UNDER THEM. POINT AT A PART OF A BAR.", false),
+     "THE LAST TWO MINUTES AS GRAPHS: FPS, THE GAME CPU USE, ITS RAM AND ITS VIDEO MEMORY. BARS: SUBMIT THREAD TIME (LINE AT 30 FPS) AND WHAT FILLS VRAM. POINT AT A PART.", false),
     (Tab::Stats, What::Switch(SW_PARTS + 8), "WHAT THE PANEL COSTS",
-     "HOW MANY MICROSECONDS THE PANEL ITSELF TAKES A FRAME. FOR TESTING. HIDDEN BY DEFAULT.", false),
+     "HOW MANY MICROSECONDS THE PANEL ITSELF TAKES A FRAME. FOR TESTING. OFF BY DEFAULT.", false),
     // MOUSE AND KEYBOARD (crate::modules::gameinput::mnk; keys in bindings.ini).
     (Tab::Controls, What::Opt("controls"), "MOUSE AND KEYBOARD",
      "MOUSE AND KEYBOARD: THE KEYS OF BINDINGS.INI (BESIDE THE SETTINGS FILE) PRESS THE PAD, THE MOUSE AIMS 1:1 AND IS HELD IN THE WINDOW. GAMEPAD: CONTROLLERS, AND THE KEYBOARD'S OWN STAND-IN PAD.", false),
@@ -364,16 +366,16 @@ const ROWS: &[(Tab, What, &str, &str, bool)] = &[
     (Tab::Controls, What::Opt("mouse_invert_y"), "INVERT MOUSE UP/DOWN",
      "ON: MOUSE FORWARD LOOKS DOWN.", false),
     (Tab::Controls, What::Player(player::IME), "ENGLISH KEYBOARD",
-     "ON: AN ENGLISH KEYBOARD LAYOUT IS USED IN THE GAME WINDOW, SO ANOTHER LANGUAGE'S INPUT METHOD DOES NOT TAKE THE KEYS.", false),
+     "ON: AN ENGLISH KEYBOARD LAYOUT IS USED IN THE GAME WINDOW, SO ANOTHER LANGUAGE INPUT DOES NOT TAKE THE KEYS.", false),
     (Tab::Controls, What::Player(player::KEY_SPEED), "MAP KEY SPEED",
-     "HOW FAR THE KEYS PUSH THE STICK IN THE MAP AND MENUS, SO WASD MOVES THE SELECTION SLOWER. 1 IS FULL SPEED. ON FOOT THE KEYS ARE NOT CHANGED.", false),
+     "HOW FAR THE KEYS PUSH THE STICK IN THE MAP AND MENUS, SO WASD MOVES THE SELECTION SLOWER. 1 IS FULL SPEED, AS THE GAME HAS IT. DEFAULT 0.5. ON FOOT KEYS ARE NOT CHANGED.", false),
     (Tab::Controls, What::Player(player::MOUSE_CAPTURE), "MOUSE CAPTURE",
      "ON: WHILE YOU PLAY WITH A CONTROLLER THE MOUSE STAYS IN THE GAME WINDOW AND ITS POINTER IS HIDDEN. OFF: THE POINTER STAYS FREE. MOUSE AND KEYBOARD ALWAYS HOLDS IT.", false),
     (Tab::Controls, What::Bindings, "KEY BINDINGS",
      "ENTER OPENS BINDINGS.INI IN NOTEPAD: THE KEYS AND MOUSE BUTTONS OF EACH ACTION FOR MOUSE AND KEYBOARD. SAVE IT AND THE GAME READS IT AGAIN AT ONCE.", false),
     (Tab::Tools, What::Switch(SW_WORKERS), "PRECOMPILE WORKERS",
      "THREADS THAT MAKE THE SHADER PIPELINES: THE PRELOAD BEFORE THE GAME AND THOSE IT MAKES WHILE IT RUNS. AUTO: THREE QUARTERS OF THE CPU'S THREADS. FEWER USE LESS MEMORY. AT THE NEXT START.", false),
-    (Tab::Tools, What::Folder(false), "DATA FOLDER",
+    (Tab::Tools, What::Folder(false), "DARNER FOLDER",
      "WHERE SAVES, THE SETTINGS FILE AND LOGS ARE KEPT. THE NEXT START COPIES THEM OVER (THE OLD FOLDER IS KEPT). A DARNER_DATA_DIR SET IN WINDOWS WINS OVER THIS.", false),
     (Tab::Tools, What::Folder(true), "SHADER CACHE FOLDER",
      "WHERE TRANSLATED SHADERS AND PIPELINES ARE KEPT (SEVERAL GB). THE NEXT START MOVES THE CACHE THERE. A DARNER_CACHE_DIR SET IN WINDOWS WINS OVER THIS.", false),
@@ -393,13 +395,19 @@ fn items() -> &'static [Item] {
                 continue;
             }
             let about = match s.page {
-                Page::Untested => format!("UNTESTED: {}", s.about.to_ascii_uppercase()),
-                _ => s.about.to_ascii_uppercase(),
+                Page::Untested => format!("UNTESTED: {}", darner_style(s.about)),
+                _ => darner_style(s.about),
             };
-            all.push(Item { what: What::Opt(s.key), tab: Tab::Advanced, label: s.label.to_ascii_uppercase(), about, invert: false });
+            all.push(Item { what: What::Opt(s.key), tab: Tab::Advanced, label: darner_style(s.label), about, invert: false });
         }
         all
     })
+}
+
+/// A text of the settings file's in Darner's style: in capitals, saying
+/// "the game" where the file says "the title".
+fn darner_style(text: &str) -> String {
+    text.to_ascii_uppercase().replace("(TITLE'S)", "(THE GAME'S)").replace("THE TITLE", "THE GAME")
 }
 
 /// The buttons: the TOOLS page's, then those on every page.
@@ -419,7 +427,7 @@ enum Action {
 const ACTIONS: [(Action, &str, &str, Rgb); 9] = [
     (Action::ClearShaders, "CLEAR SHADER CACHE (RESTARTS THE GAME)",
      "DELETES THE TRANSLATED SHADERS AND PIPELINES MADE SO FAR AND RESTARTS. THEY ARE MADE AGAIN AS THE GAME NEEDS THEM: EXPECT STUTTER FOR A WHILE. SAVES ARE KEPT.", theme::AMBER),
-    (Action::Reset, "RESET ALL TO DEFAULTS",
+    (Action::Reset, "RESET ALL TO PLAY DEFAULTS",
      "EVERY SETTING OF EVERY PAGE BACK TO ITS DEFAULT, WRITTEN AT ONCE. SOME APPLY AT THE NEXT START. YOUR GAME SAVES ARE KEPT.", theme::AMBER),
     (Action::Export, "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)",
      "MAKES A ZIP OF YOUR SAVE IN SAVES, IN THE FOLDER OF THE GAME'S EXECUTABLE. SEND THAT ZIP TO SHARE IT. YOUR SAVE STAYS AS IT IS; GAME SETTINGS ARE LEFT OUT.", theme::CYAN),
@@ -741,7 +749,68 @@ fn opt_picks(s: &State, o: usize) -> Vec<Pick> {
                 .chain(sizes.iter().filter_map(|size| def.choices.iter().position(|c| c.text == *size)).map(Some))
                 .collect()
         }
+        // The layer's default is one of the choices: shown as that choice
+        // (as Darner's rows show their values), so it is not a value of its own.
+        None if default_choice(def).is_some() => (0..def.choices.len()).map(Some).collect(),
         None => std::iter::once(None).chain((0..def.choices.len()).map(Some)).collect(),
+    }
+}
+
+/// The choice the layer's own default of `def` is, if it is one of them.
+fn default_choice(def: &darner_game::settings::Setting) -> Option<usize> {
+    let ours = def.target.layer_default()?;
+    def.choices.iter().position(|c| c.text.eq_ignore_ascii_case(ours))
+}
+
+/// Where option `o` stands among `picks` ([`opt_picks`]): its default as
+/// the choice it is; none for a number of the file's that is no choice.
+fn opt_at(s: &State, o: usize, picks: &[Pick]) -> Option<usize> {
+    let opt = &s.opts[o];
+    if opt.custom.is_some() {
+        return None;
+    }
+    let at = opt.wanted.or_else(|| default_choice(opt.def));
+    picks.iter().position(|&p| p == at)
+}
+
+/// A choice's text as Darner's F1 menu showed it (its locales' value
+/// texts), in capitals.
+fn choice_shown(key: &str, text: &str) -> String {
+    match (key, text) {
+        ("upscaler_mode", "dlaa") => "DLAA (NATIVE)".to_owned(),
+        ("upscaler_sharpening", "1") => "1.0".to_owned(),
+        ("reflex", "boost") => "ON + BOOST".to_owned(),
+        ("frame_rate", "unlocked") => "NONE".to_owned(),
+        ("dlss_preset", "auto") => "AUTO (BY MODE)".to_owned(),
+        _ => text.to_ascii_uppercase(),
+    }
+}
+
+/// Option `o`'s value `pick` as the row shows it: a choice as Darner's,
+/// the layer's default as what it is (no "default (...)" around it), the
+/// title's own value as Darner's "(THE GAME)" values were.
+fn opt_shown(s: &State, o: usize, pick: Pick) -> String {
+    let opt = &s.opts[o];
+    let key = opt.def.key;
+    match pick {
+        Some(i) => choice_shown(key, opt.def.choices[i].text),
+        None if let Some(v) = opt.custom => opt.number(v).to_ascii_uppercase(),
+        None if let Some(i) = default_choice(opt.def) => choice_shown(key, opt.def.choices[i].text),
+        None if let Some(ours) = opt.def.target.layer_default() => ours.to_ascii_uppercase(),
+        None => match opt.title {
+            Some(v) => format!("{} (THE GAME)", choice_shown(key, &opt.number(v))),
+            None => "THE GAME'S".to_owned(),
+        },
+    }
+}
+
+/// Player option `p`'s choice `c` as Darner's F1 menu showed it.
+fn player_shown(p: usize, c: usize) -> String {
+    let v = &player::VALUES[p];
+    match (v.key, v.choices[c]) {
+        ("map_key_speed", "0.5") => "0.5 (DEFAULT)".to_owned(),
+        ("map_key_speed", "1") => "1 (FULL)".to_owned(),
+        (_, text) => text.to_ascii_uppercase(),
     }
 }
 
@@ -790,8 +859,7 @@ fn change(s: &mut State, i: usize, step: isize) {
             let picks = opt_picks(s, o);
             let at = match on_off(s.opts[o].def.choices) {
                 Some((off, on)) => Some(picks.iter().position(|&p| p == Some(if opt_on(s, o) { on } else { off })).unwrap_or(0)),
-                None if s.opts[o].custom.is_some() => None,
-                None => picks.iter().position(|&p| p == s.opts[o].wanted),
+                None => opt_at(s, o, &picks),
             };
             let to = picks[next(at, picks.len())];
             let saved = set_opt(s, o, to);
@@ -804,13 +872,10 @@ fn change(s: &mut State, i: usize, step: isize) {
                 s.menu.note = format!("FIXED BY {} IN THE ENVIRONMENT: NOT CHANGED HERE", v.env);
                 return;
             }
-            let picks: Vec<Option<usize>> = if v.choices == ["off", "on"] {
-                vec![Some(0), Some(1)]
-            } else {
-                std::iter::once(None).chain((0..v.choices.len()).map(Some)).collect()
-            };
-            let now = s.player.picks[p];
-            let at = picks.iter().position(|&x| x == now).or_else(|| now.is_none().then_some(v.default));
+            // The default is one of the choices, shown as it (Darner's rows).
+            let picks: Vec<Option<usize>> = (0..v.choices.len()).map(Some).collect();
+            let now = s.player.picks[p].unwrap_or(v.default);
+            let at = picks.iter().position(|&x| x == Some(now));
             let to = picks[next(at, picks.len())];
             saved_note(player::set(s, p, to), true)
         }
@@ -832,12 +897,12 @@ fn change(s: &mut State, i: usize, step: isize) {
                     if crate::modules::lifecycle::can_restart() {
                         "SAVED. APPLIES AT THE NEXT START".to_owned()
                     } else {
-                        "SAVED. APPLIES WHEN DARNER PLAY STARTS THE GAME".to_owned()
+                        "SAVED. APPLIES WHEN DARNER.EXE STARTS THE GAME".to_owned()
                     }
                 }
                 Err(e) => {
                     tracing::warn!("settings: the switches file not written ({e})");
-                    "COULD NOT SAVE THE SWITCHES FILE".to_owned()
+                    "COULD NOT SAVE THE SETTINGS FILE".to_owned()
                 }
             }
         }
@@ -1207,11 +1272,11 @@ fn row_of(s: &State, i: usize) -> Row {
                     text.to_ascii_uppercase()
                 }
                 (None, Some(on)) => (if on { "ON" } else { "OFF" }).to_owned(),
-                (None, None) => opt.text(opt.wanted).to_ascii_uppercase(),
+                (None, None) => opt_shown(s, o, opt.wanted),
             };
             if detail.is_none() {
                 let status = if !live && opt.wanted != opt.running {
-                    format!("THIS RUN: {}", opt.text(opt.running).to_ascii_uppercase())
+                    format!("THIS RUN: {}", opt_shown(s, o, opt.running))
                 } else if s.manager.is_none() && opt.def.target.in_block() {
                     "NO HOOKS FOR THIS BUILD: THE GAME'S SETTINGS ARE NOT CHANGED".to_owned()
                 } else {
@@ -1224,7 +1289,7 @@ fn row_of(s: &State, i: usize) -> Row {
                 Some(_) => None,
                 None => {
                     let picks = opt_picks(s, o);
-                    picks.iter().position(|&p| p == opt.wanted && opt.custom.is_none()).map(|at| (at + 1, picks.len()))
+                    opt_at(s, o, &picks).map(|at| (at + 1, picks.len()))
                 }
             };
             Row::Setting { label, value, detail, colour, changed: !live && opt.wanted != opt.running, live, toggle, place }
@@ -1235,13 +1300,13 @@ fn row_of(s: &State, i: usize) -> Row {
             let value = match (&s.player.env[p], toggle) {
                 (Some((text, _)), _) => text.to_ascii_uppercase(),
                 (None, Some(on)) => (if on { "ON" } else { "OFF" }).to_owned(),
-                (None, None) => s.player.text(p, s.player.picks[p]).to_ascii_uppercase(),
+                (None, None) => player_shown(p, s.player.picks[p].unwrap_or(v.default)),
             };
             let detail = s.player.env[p].as_ref().map(|(text, _)| format!("FIXED BY {}={} IN THE ENVIRONMENT", v.env, text.to_ascii_uppercase()));
             let colour = if s.player.env[p].is_some() { theme::AMBER } else { value_colour(v.key, &value) };
             let place = match toggle {
                 Some(_) => None,
-                None => s.player.picks[p].map_or(Some((1, v.choices.len() + 1)), |c| Some((c + 2, v.choices.len() + 1))),
+                None => Some((s.player.picks[p].unwrap_or(v.default) + 1, v.choices.len())),
             };
             Row::Setting { label, value, detail, colour, changed: false, live: true, toggle, place }
         }
@@ -1274,7 +1339,7 @@ fn row_of(s: &State, i: usize) -> Row {
         }
         What::Bindings => Row::Setting {
             label,
-            value: "OPEN IN NOTEPAD".to_owned(),
+            value: "ENTER OPENS".to_owned(),
             detail: Some(crate::modules::gameinput::mnk::bindings_path().display().to_string().to_ascii_uppercase()),
             colour: theme::CYAN,
             changed: false,
@@ -1337,7 +1402,7 @@ fn show(s: &State) {
         .collect();
     let picked = shown.iter().position(|l| *l == s.menu.at);
     let about = match s.menu.at {
-        Line::Tabs => "WHICH ROWS ARE SHOWN: LEFT AND RIGHT, Q AND E OR THE SHOULDER BUTTONS TURN THE PAGE. PICTURE, EFFECTS, MEMORY, FRAME GEN, DISPLAY, STATS, CONTROLS, TOOLS (FOLDERS, SHADERS, SAVES, LOGS, RESET) AND ADVANCED.".to_owned(),
+        Line::Tabs => "WHICH ROWS ARE SHOWN: LEFT AND RIGHT TURN THE PAGE. PICTURE, SCREEN EFFECTS, MEMORY, FRAME GEN, DISPLAY, STATS PANEL, CONTROLS, TOOLS AND ADVANCED.".to_owned(),
         Line::Item(i) => items()[i].about.clone(),
         Line::Action(a) => ACTIONS[a].2.to_owned(),
     };
