@@ -569,6 +569,7 @@ fn feeder() {
                 std::thread::sleep(Duration::from_millis(500));
                 let at = HEARTBEAT.load(Ordering::Relaxed);
                 if at != 0
+                    && !BEFORE_TITLE.load(Ordering::Relaxed)
                     && (WAITING.load(Ordering::Relaxed) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
@@ -808,7 +809,6 @@ fn queue(p: &Arc<Pending>) {
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
-    static LISTED: std::sync::Once = std::sync::Once::new();
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
@@ -845,7 +845,12 @@ fn listed() {
         LISTED_QUEUED.store(true, Ordering::Relaxed);
         return;
     }
-    HOLD.store(true, Ordering::Relaxed);
+    // `larp play` shows its own window before the title ([`preload_listed`]):
+    // the title is not held at its menu and has no bar at the top.
+    let play = PLAY_PATH.load(Ordering::Relaxed);
+    if !play {
+        HOLD.store(true, Ordering::Relaxed);
+    }
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         let list = super::created::list();
@@ -892,11 +897,60 @@ fn listed() {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     }
-    progress();
+    if !play {
+        progress();
+    }
 }
 
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// The listed pipelines are queued once: by the title's first creation
+/// ([`created`]), or before the title by `larp play` ([`preload_listed`]).
+static LISTED: std::sync::Once = std::sync::Once::new();
+
+/// `larp play`'s start: the listed pipelines are made before the title in
+/// a window of the app's own (`apps/larp` `preload.rs`, ported from
+/// Darner's preload window), not while the title is held at its menu. The
+/// title is never held ([`holding_input`]), its render phases do not wait
+/// for the queue ([`wait_until_all_made`]) and no bar is shown at the top:
+/// what is not made yet when the title starts ("Play now", or created by
+/// the title only) is made beside it and on demand, as any pipeline the
+/// title has not had made yet ([`ready`]).
+static PLAY_PATH: AtomicBool = AtomicBool::new(false);
+
+/// The title has not started yet (`larp play`'s window): its watchdog is
+/// not fed ([`feeder`]), the title's data is not its own yet.
+static BEFORE_TITLE: AtomicBool = AtomicBool::new(false);
+
+/// Pipelines made when [`preload_listed`] began.
+static PRELOAD_FROM: AtomicU64 = AtomicU64::new(0);
+
+/// `larp play`, before the title starts: queues the listed pipelines for
+/// the workers now ([`listed`]) and leaves the title unheld ([`PLAY_PATH`]).
+/// Translations and pipelines are made by the same code and into the same
+/// cache as the title's first creation would have them made.
+pub(crate) fn preload_listed() {
+    PLAY_PATH.store(true, Ordering::Relaxed);
+    BEFORE_TITLE.store(true, Ordering::Relaxed);
+    PRELOAD_FROM.store(FINISHED.load(Ordering::Relaxed), Ordering::Relaxed);
+    LISTED.call_once(listed);
+}
+
+/// How far [`preload_listed`] is: whether the list is read and queued
+/// whole, the pipelines made since it began, and those made plus those
+/// still queued.
+pub(crate) fn preload_progress() -> (bool, u64, u64) {
+    let read = LISTED_QUEUED.load(Ordering::Relaxed);
+    let made = FINISHED.load(Ordering::Relaxed).saturating_sub(PRELOAD_FROM.load(Ordering::Relaxed));
+    (read, made, made + WAITING.load(Ordering::Relaxed))
+}
+
+/// The title starts now (`larp play`, after its window): its watchdog is
+/// fed again while pipelines are made ([`feeder`]).
+pub(crate) fn title_starts() {
+    BEFORE_TITLE.store(false, Ordering::Relaxed);
+}
 
 /// Whether the title is kept at its menu ([`holding_input`]).
 static HOLD: AtomicBool = AtomicBool::new(false);
@@ -933,7 +987,7 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// returns at once; in a first run the title stands on its loading screen
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
-    if no_warmup() {
+    if no_warmup() || PLAY_PATH.load(Ordering::Relaxed) {
         return;
     }
     let began = Instant::now();

@@ -196,6 +196,9 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // `larp play`: the pipelines of earlier runs made before the title, in
+    // the preload window (`preload.rs`); Quit there ends the process.
+    crate::preload::before_title(&hash);
     // The screen stays on while the title runs: a pad's input never reaches
     // the system's activity timer, so the power plan's display timeout would
     // turn the picture off with the pad in hand (`LARP_KEEP_AWAKE=0`: leave

@@ -19,6 +19,7 @@ mod mips;
 mod nvprofile;
 mod pieces;
 mod play;
+mod preload;
 mod run;
 mod shader;
 mod subrender;

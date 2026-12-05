@@ -41,7 +41,18 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     larp_gpu::shader_cache::use_shader_cache(dir);
 }
 
-pub use larp_gpu::pipeline::{running_calls_at_crash, save_pipeline_cache, stacks_at_stall, wait_until_all_made};
+pub use larp_gpu::pipeline::{
+    Preloaded, listed_bytes, pipeline_cache_dir, preload_progress, preload_title_starts, running_calls_at_crash,
+    save_pipeline_cache, stacks_at_stall, wait_until_all_made,
+};
+
+/// `larp play`, before the title starts: its listed pipelines are made now
+/// (`larp_gpu::pipeline::preload_listed`), on the host device made for them
+/// here; a host GPU failure meanwhile ends the run as it would in the title.
+pub fn preload_listed() {
+    larp_gpu::on_failure(host_gpu_failed);
+    larp_gpu::pipeline::preload_listed();
+}
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.
 pub use larp_gpu::shader_replace;
