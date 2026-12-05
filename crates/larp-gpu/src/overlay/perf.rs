@@ -8,7 +8,8 @@
 //! process's and the card's memory (the card's as use / the limit of the
 //! kept textures / budget), what of the card's memory each of the layer's
 //! pools holds (`crate::hostmem`), and the host pipelines made and being
-//! made. Toggled with F9 (`larp_hle`'s
+//! made, and what limits the frame rate with the processor's use and the
+//! PC's free memory ([`limits`]). Toggled with F9 or F3 (`larp_hle`'s
 //! gameinput), shown from the start with `LARP_PERF_OVERLAY=1`. The
 //! settings menu, in the middle, shows beside it.
 //!
@@ -19,6 +20,9 @@
 //! queries; no lock of the submission path is taken.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+// Ported from Darner's stats panel (F3) and its "what limits FPS" advisor.
+mod limits;
 
 /// Toggles of the panel so far, odd while it shows; [`UNREAD`] until the
 /// environment was read.
@@ -361,6 +365,16 @@ mod sampler {
             let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
             if !busy.is_nan() {
                 rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
+            }
+            // What limits the frame rate, the processor's use and the PC's
+            // free memory (`super::limits`, from Darner's stats panel).
+            {
+                let fps = (n > 0).then(|| n as f32 * 1000.0 / sum);
+                let vram = crate::host::host().and_then(|h| h.video_memory_groups()).map(|g| (g[0][1], g[0][0]));
+                let making = crate::pipeline::host_counts()[2];
+                for (label, value, tone) in super::limits::lines(fps, busy, vram, making) {
+                    rows.push(line(label, value, tone));
+                }
             }
             // Memory: the process's private memory in the PC's physical
             // memory (`crate::host::private_resident`); the card's own memory in

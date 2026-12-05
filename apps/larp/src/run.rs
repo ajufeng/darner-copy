@@ -30,6 +30,8 @@ pub fn run(
     }
 
     let images = cfg.cache_subdir("images")?;
+    // The settings menu's Clear shader cache, asked for in the run before (`larp_hle::settings::player`).
+    larp_hle::settings::player::at_start(&cfg.cache_dir);
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
@@ -123,6 +125,8 @@ pub fn run(
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    // The settings menu's Game page: a staged save import put in place, the title's pause flags for Map key speed.
+    larp_hle::settings::player::start(&hash, image.base());
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();

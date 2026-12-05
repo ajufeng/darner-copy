@@ -159,6 +159,10 @@ fn hook(hwnd: HWND) {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+        // English keyboard (the settings menu's Game page).
+        if wm::GetParent(hwnd).is_null() {
+            crate::settings::player::window_made(hwnd);
+        }
     }
 }
 
@@ -187,6 +191,11 @@ extern "system" fn window_proc(
     // window the picture is shown in becomes a borderless one over its
     // monitor, or goes back.
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
+        return 0;
+    }
+    // English keyboard (the settings menu's Game page): at the window's
+    // focus, and by our own message when it is changed.
+    if crate::settings::player::window_message(hwnd, message) {
         return 0;
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
