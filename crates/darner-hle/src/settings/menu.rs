@@ -186,8 +186,13 @@ const PANEL_SPECS: Switch = part("DARNER_PANEL_SPECS");
 const PANEL_GRAPHS: Switch = part("DARNER_PANEL_GRAPHS");
 const PANEL_COST: Switch =
     Switch { var: "DARNER_PANEL_COST", values: &[("", "HIDDEN"), ("1", "SHOWN")], live: Some(part_live), now: None };
+/// Ray tracing (`darner_gpu`'s rt.rs, `DARNER_RT`): OFF, every ray misses and nothing is
+/// built; HARDWARE (not set), the card's ray tracing. Ported from Darner's
+/// darner-gpu/src/host/menu.rs RT item (its SOFTWARE value has no builder here).
+const RAYS: Switch =
+    Switch { var: "DARNER_RT", values: &[("off", "OFF"), ("", "HARDWARE")], live: None, now: Some(rays_now) };
 
-const SWITCHES: [&Switch; 18] = [
+const SWITCHES: [&Switch; 19] = [
     &FULLSCREEN,
     &HDR,
     &ASPECT,
@@ -206,6 +211,7 @@ const SWITCHES: [&Switch; 18] = [
     &PANEL_SPECS,
     &PANEL_GRAPHS,
     &PANEL_COST,
+    &RAYS,
 ];
 /// [`SWITCHES`]' places, for the rows.
 const SW_FULLSCREEN: usize = 0;
@@ -219,9 +225,15 @@ const SW_ADVISOR: usize = 7;
 const SW_PANEL: usize = 8;
 /// The panel's parts, from here on in [`SWITCHES`].
 const SW_PARTS: usize = 9;
+/// After the panel's nine parts.
+const SW_RAYS: usize = 18;
 
 fn console_now() -> String {
     if crate::console::current() == crate::console::Console::SeriesS { "series-s" } else { "" }.to_owned()
+}
+
+fn rays_now() -> String {
+    if darner_gpu::rays_off() { "off" } else { "" }.to_owned()
 }
 
 fn advisor_live(_: &'static str, value: &str) {
@@ -294,6 +306,8 @@ const ROWS: &[(Tab, What, &str, &str, bool)] = &[
      "THE DLSS MODEL THAT UPSCALES. AUTO: WHAT NVIDIA ADVISES FOR THE DLSS MODE. OR PICK ONE YOURSELF.", false),
     (Tab::Picture, What::Opt("upscaler_sharpening"), "SHARPEN AMOUNT",
      "SHARPENS THE UPSCALED PICTURE: FSR'S OWN UNDER FSR, NIS UNDER DLSS. HIGHER IS SHARPER. ONLY WITH DLSS OR FSR ON.", false),
+    (Tab::Picture, What::Switch(SW_RAYS), "RAYS",
+     "THE GAME'S RAY TRACED LIGHT, SHADOWS AND REFLECTIONS. HARDWARE: ON THE CARD'S RAY TRACING CORES (DXR 1.1). OFF: NO RAY IS TRACED: FASTER, FLATTER LIGHT. APPLIES AT NEXT START.", false),
     (Tab::Picture, What::Opt("reflex"), "NVIDIA REFLEX",
      "CUTS INPUT LAG BY PACING CPU SUBMISSION TO THE GPU AND BYPASSING EXTRA FRAME QUEUEING. HELPS GPU-BOUND PLAY, RAY TRACING AND FRAME GEN. BOOST KEEPS GPU CLOCKS UP.", false),
     (Tab::Picture, What::Opt("frame_rate"), "FRAME RATE CAP",

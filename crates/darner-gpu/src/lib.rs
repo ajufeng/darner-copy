@@ -131,6 +131,12 @@ mod writers;
 pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
+/// `DARNER_RT=off` (read once): every ray the title traces misses and no structure is
+/// built (`rt`'s docs); otherwise hardware ray tracing where the card has tier 1.1. For F1's
+/// RAYS row.
+pub fn rays_off() -> bool {
+    rt::off()
+}
 /// For the runtime's changes of mapping (`darner-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.
