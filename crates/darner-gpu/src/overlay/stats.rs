@@ -1289,7 +1289,7 @@ fn advice(s: &Sample) -> Vec<String> {
     // Waits for the card count only while it is busy half the frame or more.
     let gpu = s.gpu_ms >= s.ms * 0.85 || (s.wait_ms >= s.ms * 0.25 && s.gpu_ms >= s.ms * 0.5);
     let gpu_help = if s.rays {
-        "SET RAYS TO OFF OR PICK A LOWER UPSCALER MODE IN F1 (RAY TRACING COSTS THE CARD)"
+        "SET RAY TRACING TO OFF OR PICK A LOWER UPSCALER MODE IN F1 (RAY TRACING COSTS THE CARD)"
     } else if s.upscaler.is_none() {
         "TURN ON THE UPSCALER (DLSS OR FSR) IN F1"
     } else if matches!(s.upscaler, Some("QUALITY" | "DLAA")) {

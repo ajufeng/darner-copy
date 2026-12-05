@@ -255,7 +255,7 @@ memory.
 | **DLSS/FSR4** | DLAA (NATIVE), QUALITY, BALANCED, PERFORMANCE, ULTRA PERFORMANCE | **PERFORMANCE** | How small the picture the game draws is before DLSS or FSR upscales it. DLAA draws at full size and only smooths edges. | Quality > Balanced > Performance > Ultra Performance, best looking to fastest. DLAA is the slowest. |
 | **DLSS MODEL** | AUTO (BY MODE), E, F, J, K, L, M | **M** | The DLSS model that upscales. AUTO: what NVIDIA advises for the mode. NVIDIA cards. | Small differences in sharpness and ghosting. |
 | **SHARPEN AMOUNT** | OFF, 0.1 to 1.0 | **OFF** | Sharpens the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling under DLSS. Only with DLSS or FSR on. | Very small. |
-| **RAYS** | OFF, HARDWARE | **HARDWARE** | The game's ray traced light, shadows and reflections. HARDWARE: on the card's ray tracing cores (needs DXR tier 1.1; without it there is none). OFF: no ray is traced and no ray tracing structure is built. Next start. | OFF is faster and uses less VRAM; the light is flatter. |
+| **RAY TRACING** | OFF, HARDWARE | **HARDWARE** | The game's ray traced light, shadows and reflections. HARDWARE: on the card's ray tracing cores (needs DXR tier 1.1; without it there is none). OFF: no ray is traced and no ray tracing structure is built. Next start. | OFF is faster and uses less VRAM; the light is flatter. |
 | **NVIDIA REFLEX** | OFF, ON, ON + BOOST | **ON** | Cuts input lag by starting each frame as late as the card can take it. BOOST also keeps the card's clocks up. NVIDIA cards. | Less input lag; BOOST uses more power. |
 | **FRAME RATE CAP** | 20 to 360, NONE | the game's own | The most frames a second. 30 is what the game runs at on the console. NONE: as many as the PC makes. | A cap your PC always reaches keeps pacing even and the card cooler. It never raises fps. |
 
@@ -401,7 +401,7 @@ of F1 wins over the menu.
 | `DARNER_DLSS_PRESET` | DLSS MODEL: `auto`, `e`, `f`, `j`, `k`, `l`, `m` |
 | `DARNER_SHARPENING` | SHARPEN AMOUNT: `off` or 0.1 to 1 |
 | `DARNER_REFLEX` | NVIDIA REFLEX: `off`, `on`, `boost` |
-| `DARNER_RT` | RAYS: `off` (no ray is traced, nothing is built), `hardware` (default; needs DXR tier 1.1) |
+| `DARNER_RT` | RAY TRACING: `off` (no ray is traced, nothing is built), `hardware` (default; needs DXR tier 1.1) |
 | `DARNER_FRAME_RATE` | FRAME RATE CAP: 1 to 1000 (1000: none) |
 | `DARNER_NO_AIM_VIGNETTE` | `1`: AIM AND SPEED VIGNETTE off |
 | `DARNER_NO_LENS_FLARE` | `1`: LENS FLARE off |
