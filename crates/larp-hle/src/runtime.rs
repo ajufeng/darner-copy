@@ -116,6 +116,12 @@ impl Title {
     pub fn settings_file(&self) -> PathBuf {
         self.storage.with_file_name("settings.ini")
     }
+
+    /// Where screenshots the title takes go (`XAppCaptureTakeScreenshot`,
+    /// `modules::display`): beside the saves.
+    pub fn screenshots(&self) -> PathBuf {
+        self.storage.with_file_name("screenshots")
+    }
 }
 
 /// Each element of an XML text as its path from the root (`Game/TitleId`)

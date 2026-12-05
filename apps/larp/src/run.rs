@@ -123,6 +123,9 @@ pub fn run(
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    // The output's shape and the interface laid out for it (`LARP_ASPECT`,
+    // or the resolution option), before any title code runs.
+    crate::aspect::install(&hash, image.base());
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();

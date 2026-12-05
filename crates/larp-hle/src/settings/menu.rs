@@ -192,11 +192,13 @@ fn act_on(s: &mut State, act: u32) {
 /// once, and given to the title at once or at the next start.
 fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
-    if opt.wanted == to {
+    if opt.wanted == to && opt.custom.is_none() {
         return;
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
     opt.wanted = to;
+    // A choice of the menu's in place of a number of the file's.
+    opt.custom = None;
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
     let saved = match save(&s.path, &s.file.text()) {

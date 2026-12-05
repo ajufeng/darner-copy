@@ -148,6 +148,15 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
+/// The main monitor's size in pixels (as this process is told it: scaled
+/// by the desktop's scale unless the process is DPI aware; its shape is
+/// what counts for `apps/larp`'s aspect choice).
+pub fn main_monitor() -> Option<(u32, u32)> {
+    // SAFETY: plain queries.
+    let (w, h) = unsafe { (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)) };
+    Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)).filter(|&(w, h)| w > 0 && h > 0)
+}
+
 /// Puts our procedure in front of the title's.
 fn hook(hwnd: HWND) {
     if hwnd.is_null() {
@@ -159,6 +168,11 @@ fn hook(hwnd: HWND) {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+        // Full screen from the start (`LARP_FULLSCREEN`), for the title's
+        // top-level window.
+        if wm::GetParent(hwnd).is_null() {
+            larp_gpu::fullscreen::at_start(hwnd);
+        }
     }
 }
 

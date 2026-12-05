@@ -51,6 +51,17 @@ struct Opt {
     /// The environment's value, when a variable fixes the option: its text
     /// and the number.
     env: Option<(String, f64)>,
+    /// A number the file gives that is none of the choices, for an option
+    /// that takes any ([`any_number`]: the frame-rate cap, 1 to 1000). A
+    /// choice made in the menu takes its place.
+    custom: Option<f64>,
+}
+
+/// Whether option `s` takes any whole number from 1 to 1000 in the file,
+/// besides its choices: the frame-rate cap (ported from Darner's
+/// frame_rate.rs, whose cap took any rate).
+fn any_number(s: &Setting) -> bool {
+    s.key == "frame_rate"
 }
 
 impl Opt {
@@ -60,6 +71,7 @@ impl Opt {
             .as_ref()
             .map(|e| e.1)
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
+            .or(self.custom)
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -79,6 +91,7 @@ impl Opt {
     fn text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
+            None if let Some(v) = self.custom => self.number(v),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
             None => match self.title {
                 Some(v) => format!("title ({})", self.number(v)),
@@ -284,6 +297,7 @@ pub fn load(path: PathBuf) {
             queued: None,
             title: None,
             env: env(def),
+            custom: None,
         })
         .collect();
     for line in file.strays() {
@@ -302,8 +316,16 @@ pub fn load(path: PathBuf) {
             );
             continue;
         };
+        let number = || e.value.parse::<u32>().ok().filter(|n| any_number(o.def) && (1..=1000).contains(n));
         match parse(o.def, e.value) {
-            Some(pick) => o.wanted = pick,
+            Some(pick) => {
+                o.wanted = pick;
+                o.custom = None;
+            }
+            None if number().is_some() => {
+                o.wanted = None;
+                o.custom = number().map(f64::from);
+            }
             None => tracing::warn!(
                 "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
                 path.display(),
@@ -320,7 +342,7 @@ pub fn load(path: PathBuf) {
     }
     let set: Vec<String> = opts
         .iter()
-        .filter(|o| o.wanted.is_some())
+        .filter(|o| o.wanted.is_some() || o.custom.is_some())
         .map(|o| format!("{}={}", o.def.key, o.text(o.wanted)))
         .collect();
     let fixed: Vec<String> = opts
@@ -367,6 +389,16 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
     });
+}
+
+/// The output size this run gives the title (the `resolution` option, from
+/// the environment or the file), if one of ours: `None` leaves the title's
+/// own. Read after [`load`].
+pub fn output_size() -> Option<(u32, u32)> {
+    let guard = state();
+    let s = guard.as_ref()?;
+    let o = s.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
+    o.written().map(size_of)
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
@@ -592,6 +624,13 @@ pub unsafe fn applying(block: *mut u8) {
                 }
             }
         }
+    }
+    // The layer's frame clock follows the cap the title makes current
+    // (`larp_gpu::frame::ask_rate`): ours, or the title's own.
+    if let Some(Target::Field { at, kind }) = SETTINGS.iter().find(|d| d.key == "frame_rate").map(|d| d.target) {
+        // SAFETY: the caller's block; the offset lies inside it (the table).
+        let rate = unsafe { read(block, at, kind) };
+        larp_gpu::frame::ask_rate(rate as u32);
     }
     if first {
         println!(

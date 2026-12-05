@@ -8,10 +8,16 @@
 //!
 //! shortcut: event offsets are ignored (every event is at the tick); tie
 //! the clock to presentation if a title paces by them.
+//!
+//! A frame-rate cap other than the title's own 30, 40 and 60 (the settings'
+//! `frame_rate`, any rate from 1 to 1000; [`ask_rate`]) sets the clock's
+//! interval itself: the title asks the display for no shorter interval than
+//! its refresh (a sixtieth here), whatever its cap. Ported from Darner's
+//! frame_rate.rs and frame clock (`DARNER_FRAME_INTERVAL_MS`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -53,8 +59,19 @@ pub(crate) extern "system" fn set_interval(
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval: asked by the title");
-    // A new interval starts from now, after the last tick handed out.
+    ASKED_US.store(interval.as_micros() as u64, Ordering::Relaxed);
+    let used = interval_for(interval, RATE.load(Ordering::Relaxed));
+    if used == interval {
+        tracing::info!(?interval, "frame interval: asked by the title");
+    } else {
+        tracing::info!(?interval, ?used, "frame interval: asked by the title; the frame-rate cap's is used");
+    }
+    restart(used);
+    S_OK
+}
+
+/// The clock ticks at `interval` from now, after the last tick handed out.
+fn restart(interval: Duration) {
     let first = LAST
         .iter()
         .map(|t| t.load(Ordering::Relaxed))
@@ -65,7 +82,48 @@ pub(crate) extern "system" fn set_interval(
         interval,
         first,
     });
-    S_OK
+}
+
+/// The frame-rate cap the title's settings hold now ([`ask_rate`]), 0
+/// before it is known.
+static RATE: AtomicU32 = AtomicU32::new(0);
+/// The interval the title last asked for, in microseconds (0: none yet).
+static ASKED_US: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the clock keeps the title's interval at cap `rate`: the title's
+/// own caps (30, 40, 60) and its "no cap" 0 pace as they always did.
+fn titles_own(rate: u32) -> bool {
+    matches!(rate, 0 | 30 | 40 | 60)
+}
+
+/// The clock's interval for the title's asked `interval` at cap `rate`:
+/// the title's, or a frame every `1 / rate` seconds (1000 and more: a
+/// millisecond, which is no cap).
+fn interval_for(interval: Duration, rate: u32) -> Duration {
+    if titles_own(rate) {
+        interval
+    } else {
+        Duration::from_nanos(1_000_000_000 / u64::from(rate.clamp(1, 1000)))
+    }
+}
+
+/// The frame-rate cap the title makes current (`larp_hle::settings`, at
+/// each of its settings applies): with a cap other than the title's own
+/// ([`titles_own`]) the clock ticks at it; back at one of those, at the
+/// interval the title asked for.
+pub fn ask_rate(rate: u32) {
+    let rate = rate.min(1000);
+    let was = RATE.swap(rate, Ordering::Relaxed);
+    if was == rate || (titles_own(was) && titles_own(rate)) {
+        return;
+    }
+    let asked = match ASKED_US.load(Ordering::Relaxed) {
+        0 => SIXTIETH,
+        us => Duration::from_micros(us),
+    };
+    let used = interval_for(asked, rate);
+    tracing::info!(rate, ?used, "frame interval: the frame-rate cap changed");
+    restart(used);
 }
 
 /// The clock's interval now (a sixtieth before the title set one).

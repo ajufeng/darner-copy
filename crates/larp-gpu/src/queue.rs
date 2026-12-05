@@ -694,10 +694,28 @@ pub(crate) struct Plane {
     resources: *const This,
     _source: *const u8,
     _placement: *const u8,
-    _colour_space: u32,
+    colour_space: u32,
     _rest: [u32; 7],
 }
 const _: () = assert!(std::mem::size_of::<Plane>() == 72);
+
+/// The order the planes of a present are shown in, the scene first. With
+/// HDR output (`crate::hdr`) the title gives its interface first (SDR,
+/// colour space 0) and its HDR10 scene second: the two change places. The
+/// scene's colour space goes to the swap chain's (`crate::hdr`).
+fn plane_order(planes: u32, parameters: *const Plane) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..planes as usize).collect();
+    if parameters.is_null() || planes == 0 {
+        return order;
+    }
+    // SAFETY: the title passes `planes` plane descriptions.
+    let space = |i: usize| unsafe { (*parameters.add(i)).colour_space };
+    if planes >= 2 && crate::hdr::display_info().is_some() && space(0) == 0 && space(1) == crate::hdr::HDR10 {
+        order.swap(0, 1);
+    }
+    crate::hdr::set_plane_color_space(Some(space(order[0])));
+    order
+}
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
@@ -978,9 +996,10 @@ extern "system" fn present(
     if crate::capture::listed(frame) {
         crate::capture::dump_targets(frame);
     }
+    let order = plane_order(planes, plane_parameters);
     if planes > 0
         // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
+        && let Some(plane) = unsafe { plane_parameters.wrapping_add(order[0]).as_ref() }
         && plane.count > 0
         && !plane.resources.is_null()
         // SAFETY: the plane lists `count` resources.
@@ -993,10 +1012,11 @@ extern "system" fn present(
             tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
         }
         // The planes after the first, each by its first resource.
-        let over: Vec<_> = (1..planes as usize)
+        let over: Vec<_> = order[1..]
+            .iter()
             // SAFETY: the title passes `planes` plane descriptions; each
             // lists `count` resources.
-            .filter_map(|i| unsafe {
+            .filter_map(|&i| unsafe {
                 let plane = &*plane_parameters.add(i);
                 (plane.count > 0 && !plane.resources.is_null())
                     .then(|| crate::resource::host_copy(*plane.resources))

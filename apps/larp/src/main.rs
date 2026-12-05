@@ -4,6 +4,7 @@
 //! the user's cache directory (outside the repository).
 
 mod agility;
+mod aspect;
 mod census;
 mod copyback;
 mod heap_events;
