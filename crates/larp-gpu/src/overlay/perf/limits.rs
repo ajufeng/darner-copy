@@ -63,7 +63,7 @@ static CPU: Mutex<Option<Cpu>> = Mutex::new(None);
 
 /// The game's and the PC's CPU use in percent, measured anew once a
 /// second; `None` until the first second.
-fn cpu_use() -> Option<(f64, f64)> {
+pub(in crate::overlay) fn cpu_use() -> Option<(f64, f64)> {
     let mut held = CPU.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     let times = cpu_times();
@@ -82,7 +82,7 @@ fn cpu_use() -> Option<(f64, f64)> {
 }
 
 /// The PC's memory in bytes: physical free and in all.
-fn pc_memory() -> (u64, u64) {
+pub(in crate::overlay) fn pc_memory() -> (u64, u64) {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
@@ -93,7 +93,7 @@ fn pc_memory() -> (u64, u64) {
 }
 
 /// What limits the frame rate: the verdict and its tone.
-fn limit(fps: Option<f32>, busy: f32, making: u64) -> (String, Tone) {
+pub(in crate::overlay) fn limit(fps: Option<f32>, busy: f32, making: u64) -> (String, Tone) {
     if making > 0 {
         return (format!("shaders ({making} compiling)"), Tone::Fixed);
     }

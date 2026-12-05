@@ -1,8 +1,9 @@
 //! Panels of text the layer draws over the frame it presents: the F1 menu
 //! (`larp_hle::settings`, drawn by [`f1`]) in the middle, the performance panel
 //! ([`perf`]) in the top left corner, and the pipelines' progress
-//! (`crate::pipeline`) in the middle of the top, each shown and hidden on
-//! its own.
+//! (`crate::pipeline`) in the middle of the top, Darner's stats panel (F3,
+//! [`stats`]) in a top corner and its "what limits FPS" advisor (F2) in the
+//! middle of the top, each shown and hidden on its own.
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
 //!
@@ -19,6 +20,7 @@ pub mod f1;
 mod font;
 pub mod notice;
 pub mod perf;
+pub mod stats;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -92,22 +94,29 @@ pub struct Panel {
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
+/// ([`show_in_corner`]), the middle of its top ([`show_at_top`]), the stats
+/// panel's top corner (the left one, the right while the corner's panel
+/// shows) and the advisor's place in the middle of the top (left out while
+/// a panel shows at the top).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Stats = 3,
+    Advisor = 4,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 5] = [Place::Middle, Place::Corner, Place::Top, Place::Stats, Place::Advisor];
 
-/// What a place shows: a panel of text on the grid, or the F1 menu's box
-/// ([`f1`]).
+/// What a place shows: a panel of text on the grid, the F1 menu's box
+/// ([`f1`]), or the stats panel's or the advisor's box ([`stats`]).
 #[derive(Debug, Clone, PartialEq)]
 enum Content {
     Grid(Panel),
     Menu(Box<f1::View>),
+    Stats(Box<stats::View>),
+    Advice(Vec<String>),
 }
 
 /// A place's panel: whether it shows, and the panel with its number (one
@@ -117,7 +126,7 @@ struct Slot {
     panel: Mutex<Option<(u64, Content)>>,
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -530,13 +539,14 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
 
 /// The panel to draw at `place`: its number, its picture and the look it
 /// was drawn with (`look_of` gives it, or none if the panel does not fit;
-/// none for the F1 menu's box, which `menu_of` draws), unless it is the one
-/// numbered `drawn`. Drawn outside the place's lock, which [`show`] takes.
+/// none for the F1 menu's box and the stats panel's, which `menu_of` draws),
+/// unless it is the one numbered `drawn`. Drawn outside the place's lock,
+/// which [`show`] takes.
 fn picture(
     place: Place,
     drawn: u64,
     look_of: impl FnOnce(&Panel) -> Option<Look>,
-    menu_of: impl FnOnce(&f1::View) -> Option<Picture>,
+    menu_of: impl FnOnce(&Content) -> Option<Picture>,
 ) -> Option<(u64, Picture, Option<Look>)> {
     let (number, content) = {
         let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
@@ -551,7 +561,7 @@ fn picture(
             let look = look_of(&panel)?;
             Some((number, raster(&panel, look), Some(look)))
         }
-        Content::Menu(view) => Some((number, menu_of(&view)?, None)),
+        other => Some((number, menu_of(&other)?, None)),
     }
 }
 
@@ -564,7 +574,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, f1, picture, scale, size};
+    use super::{Content, Look, PLACES, Panel, Place, SLOTS, Texel, encode, f1, picture, scale, size, stats};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -595,7 +605,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 5] = [const { Mutex::new(None) }; 5];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -621,9 +631,13 @@ mod copy {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
+        stats::output(width, height);
+        let shown = |place: Place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire);
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
-            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
+            // The advisor leaves the top to the panel shown there (as Darner's
+            // leaves it to the start's notice).
+            .filter(|&&place| shown(place) && !(place == Place::Advisor && shown(Place::Top)))
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
             .collect();
         (!buffers.is_empty()).then_some(buffers)
@@ -653,13 +667,18 @@ mod copy {
                 let s = scale(panel, width, height);
                 (s > 0).then(|| Look::menu(s))
             }
-            Place::Corner | Place::Top => {
+            Place::Corner | Place::Top | Place::Stats | Place::Advisor => {
                 let look = Look::corner(corner_scale(height));
                 let (w, h) = size(panel, &look);
                 (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
             }
         };
-        let menu_of = |view: &f1::View| f1::picture(view, width, height);
+        let menu_of = |content: &Content| match content {
+            Content::Menu(view) => f1::picture(view, width, height),
+            Content::Stats(view) => stats::picture(view, width, height),
+            Content::Advice(lines) => stats::advice_picture(lines, width, height),
+            Content::Grid(_) => None,
+        };
         if let Some((number, picture, look)) = picture(place, d.number, look_of, menu_of) {
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
@@ -680,7 +699,9 @@ mod copy {
             d.buffer = Some((resource, footprint));
             d.number = number;
             d.inset = match (place, look) {
-                (Place::Middle, _) | (_, None) => 0,
+                (Place::Middle, _) => 0,
+                (Place::Stats | Place::Advisor, None) => stats::margin(height),
+                (_, None) => 0,
                 (_, Some(look)) => look.px(CORNER_INSET),
             };
         }
@@ -693,7 +714,12 @@ mod copy {
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => (inset, inset),
-            Place::Top => ((width - f.Width) / 2, inset),
+            Place::Top | Place::Advisor => ((width - f.Width) / 2, inset),
+            // The left corner, unless the corner's panel (F9) is there.
+            Place::Stats if SLOTS[Place::Corner as usize].shown.load(std::sync::atomic::Ordering::Acquire) => {
+                (width - f.Width - inset, inset)
+            }
+            Place::Stats => (inset, inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.

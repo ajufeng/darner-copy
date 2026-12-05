@@ -11936,6 +11936,7 @@ impl Meter {
         }
         self.plots.frame();
         crate::overlay::perf::frame();
+        crate::overlay::stats::frame();
         crate::cardzones::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
@@ -12042,7 +12043,9 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+        let busy = card_clock_line(frames, ms);
+        crate::overlay::perf::second(busy, copy_mb);
+        crate::overlay::stats::second([busy, copy_mb, draws, dropped, cpu, copy_ms, back_ms, gpu]);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
@@ -12776,6 +12779,16 @@ impl Host {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };
         Some([all(&own), all(&shared)])
+    }
+
+    /// The card's name and its own memory in bytes, as DXGI describes the
+    /// adapter (the stats panel's PC lines, `crate::overlay::stats`).
+    pub(crate) fn adapter_description(&self) -> Option<(String, u64)> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: a plain query.
+        let desc = unsafe { adapter.GetDesc1() }.ok()?;
+        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        Some((String::from_utf16_lossy(&desc.Description[..len]), desc.DedicatedVideoMemory as u64))
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.

@@ -87,6 +87,12 @@ fn restart(interval: Duration) {
 /// The frame-rate cap the title's settings hold now ([`ask_rate`]), 0
 /// before it is known.
 static RATE: AtomicU32 = AtomicU32::new(0);
+
+/// The frame-rate cap the title's settings hold now: 0 before it is known,
+/// 1000 for none (the stats panel's advisor, `crate::overlay::stats`).
+pub(crate) fn rate_cap() -> u32 {
+    RATE.load(Ordering::Relaxed)
+}
 /// The interval the title last asked for, in microseconds (0: none yet).
 static ASKED_US: AtomicU64 = AtomicU64::new(0);
 

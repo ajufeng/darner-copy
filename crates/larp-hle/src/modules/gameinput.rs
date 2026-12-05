@@ -244,18 +244,27 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// The performance panel's keys, F9 and F3 (`larp_gpu::overlay::perf`;
-/// F3 as Darner's stats panel had it): each press shows or hides the
-/// panel. The title is not given the keys.
+/// The overlay's keys, each press showing or hiding its box: F9 the
+/// layer's performance panel (`larp_gpu::overlay::perf`), F3 Darner's stats
+/// panel and F2 its "what limits FPS" advisor (`larp_gpu::overlay::stats`).
+/// The title is not given the keys.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const F9: u8 = 0x78;
     const F3: u8 = 0x72;
-    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let held = keys.iter().any(|k| k.virtual_key == F9 || k.virtual_key == F3);
-    if HELD.swap(held, Ordering::Relaxed) != held && held {
-        larp_gpu::overlay::perf::toggle();
+    const F2: u8 = 0x71;
+    static HELD: [std::sync::atomic::AtomicBool; 3] = [const { std::sync::atomic::AtomicBool::new(false) }; 3];
+    let toggles: [(u8, fn()); 3] = [
+        (F9, larp_gpu::overlay::perf::toggle),
+        (F3, larp_gpu::overlay::stats::toggle),
+        (F2, larp_gpu::overlay::stats::toggle_advisor),
+    ];
+    for (was, (key, toggle)) in HELD.iter().zip(toggles) {
+        let held = keys.iter().any(|k| k.virtual_key == key);
+        if was.swap(held, Ordering::Relaxed) != held && held {
+            toggle();
+        }
     }
-    keys.retain(|k| k.virtual_key != F9 && k.virtual_key != F3);
+    keys.retain(|k| !matches!(k.virtual_key, F9 | F3 | F2));
     keys
 }
 
