@@ -11,12 +11,14 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+pub mod awake;
 mod host;
 pub mod modules;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod settings;
+pub mod startup;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

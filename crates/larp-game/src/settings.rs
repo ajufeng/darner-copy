@@ -51,6 +51,37 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// One of the layer's switches read once, before the title runs
+    /// (`larp_hle::startup`): 0 off, 1 on.
+    Startup(Startup),
+}
+
+/// The layer's switches that act before the title runs: a patch of its
+/// code or a wrapper bound with its imports. Ported from Darner's F1 rows
+/// (`DARNER_SKIP_BINK`, `DARNER_NO_AIM_VIGNETTE`, `DARNER_NO_LENS_FLARE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Startup {
+    /// The logos and intro movies before the world is first shown are
+    /// ended at once (`larp_hle::modules::bink`).
+    SkipIntroMovies,
+    /// No black vignette while aiming or moving fast (`apps/larp`
+    /// `effects.rs`).
+    NoAimVignette,
+    /// No lens flare (`apps/larp` `effects.rs`).
+    NoLensFlare,
+}
+
+impl Startup {
+    /// Every switch, in [`Startup::index`] order.
+    pub const ALL: [Startup; 3] = [Startup::SkipIntroMovies, Startup::NoAimVignette, Startup::NoLensFlare];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Startup::SkipIntroMovies => 0,
+            Startup::NoAimVignette => 1,
+            Startup::NoLensFlare => 2,
+        }
+    }
 }
 
 impl Target {
@@ -67,6 +98,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::Startup(_) => Some("off"),
         }
     }
 
@@ -81,7 +113,8 @@ impl Target {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => false,
+            | Target::TextureDetail
+            | Target::Startup(_) => false,
         }
     }
 }
@@ -312,6 +345,36 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
+    },
+    Setting {
+        key: "skip_intro_movies",
+        page: Page::Picture,
+        label: "Skip intro movies",
+        about: "The logos and intro movies before the world is first shown end at once (LARP_SKIP_BINK=all also skips the looping menu backgrounds). Movies in play always play.",
+        target: Target::Startup(Startup::SkipIntroMovies),
+        choices: SWITCH,
+        when: When::Start("the movie player's calls are wrapped as the title's imports are bound"),
+        env: Some("LARP_SKIP_BINK"),
+    },
+    Setting {
+        key: "no_aim_vignette",
+        page: Page::Picture,
+        label: "No aim vignette",
+        about: "No black vignette (and no moved exposure spot) while aiming or moving fast: the title's spot meter modifiers for those are skipped.",
+        target: Target::Startup(Startup::NoAimVignette),
+        choices: SWITCH,
+        when: When::Start("a patch of the title's code, placed before it runs"),
+        env: Some("LARP_NO_AIM_VIGNETTE"),
+    },
+    Setting {
+        key: "no_lens_flare",
+        page: Page::Picture,
+        label: "No lens flare",
+        about: "No lens flare: the photo mode's no-flare modifier is applied every frame.",
+        target: Target::Startup(Startup::NoLensFlare),
+        choices: SWITCH,
+        when: When::Start("a patch of the title's code, placed before it runs"),
+        env: Some("LARP_NO_LENS_FLARE"),
     },
     Setting {
         key: "scaling_mode",

@@ -10,12 +10,14 @@
 
 pub mod apu;
 pub mod audio;
+pub mod bink;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
 pub mod dstorage;
 pub mod files;
 pub mod gameinput;
+pub mod icon;
 pub mod kernel;
 pub mod lifecycle;
 pub mod media;
@@ -23,6 +25,7 @@ pub mod net;
 pub mod placement;
 pub mod speech;
 pub mod storage;
+pub mod theme;
 pub mod waits;
 pub mod xasync;
 pub mod xg;

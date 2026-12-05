@@ -193,6 +193,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // 0 or 1, off or on; `all` for the movies (the looping ones too,
+        // `crate::modules::bink`).
+        Target::Startup(_) => match text.trim() {
+            t if t == "0" || t.eq_ignore_ascii_case("off") => Some(0.0),
+            t if t == "1" || t.eq_ignore_ascii_case("on") || t.eq_ignore_ascii_case("all") => Some(1.0),
+            _ => None,
+        },
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -221,6 +228,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::Startup(which) => crate::startup::ask(which, value == Some(1.0)),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -235,6 +243,7 @@ fn ours_status(target: Target) -> String {
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
+        Target::Startup(which) => crate::startup::status(which),
         Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -520,7 +529,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => None,
+            | Target::TextureDetail
+            | Target::Startup(_) => None,
         }
     }
 }
@@ -546,7 +556,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => {}
+            | Target::TextureDetail
+            | Target::Startup(_) => {}
         }
     }
 }
