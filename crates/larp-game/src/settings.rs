@@ -265,12 +265,38 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_rate",
         page: Page::Picture,
         label: "Frame-rate cap",
-        about: "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.",
+        about: "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock. 30, 40 and 60 are the title's own; any other rate (the file and LARP_FRAME_RATE take any whole number from 1 to 1000, 1000 being no cap) also sets the layer's frame clock to it (`larp_gpu::frame::ask_rate`).",
         // video.frameRateLimit: frame_settings_apply_display_q makes the
         // target interval and the game timer's least step from it at
-        // every apply.
+        // every apply. Rates other than the title's three: ported from
+        // Darner's frame_rate.rs (the title's frame time, own limiter and
+        // least step all follow this field; the interval it asks of the
+        // display does not go past the display's 60, so the layer's clock
+        // takes the rate itself).
         target: field(0x660, Kind::U32),
-        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        choices: &[
+            c("20", 20.0),
+            c("24", 24.0),
+            c("25", 25.0),
+            c("30", 30.0),
+            c("40", 40.0),
+            c("45", 45.0),
+            c("48", 48.0),
+            c("50", 50.0),
+            c("60", 60.0),
+            c("72", 72.0),
+            c("75", 75.0),
+            c("90", 90.0),
+            c("100", 100.0),
+            c("120", 120.0),
+            c("144", 144.0),
+            c("165", 165.0),
+            c("180", 180.0),
+            c("200", 200.0),
+            c("240", 240.0),
+            c("360", 360.0),
+            c("unlocked", 1000.0),
+        ],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },

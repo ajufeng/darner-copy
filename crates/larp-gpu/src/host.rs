@@ -11752,6 +11752,9 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    /// The colour space the swap chain shows (`crate::hdr`): the SDR one
+    /// unless HDR output is on.
+    color_space: DXGI_COLOR_SPACE_TYPE,
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -12347,6 +12350,8 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+                    crate::fullscreen::picture(width, height);
+                    p.color_space = crate::hdr::new_swap_chain();
                     tracing::info!(
                         width,
                         height,
@@ -12364,7 +12369,13 @@ impl Host {
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
-        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+        // HDR output (`crate::hdr`): the colour space of the scene shown. Off,
+        // the swap chain stays in the SDR one it was made in, untouched.
+        crate::hdr::show_color_space(&p.swap_chain, &mut p.color_space, format);
+        // A screenshot the title asked for (`crate::screenshot`) is read back
+        // at once as well.
+        let shot = crate::screenshot::take();
+        let read_now = shot.is_some() || crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
             p.meter.frame(p.hwnd);
@@ -12440,6 +12451,14 @@ impl Host {
                     }
                 })
                 .flatten();
+            // The screenshot: the picture as the window shows it, before
+            // the layer's panel is drawn over it.
+            let shot = shot.and_then(|path| {
+                if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                }
+                crate::screenshot::read_back(&self.device, list, &back).map(|read| (path, read))
+            });
             if state != D3D12_RESOURCE_STATE_COPY_DEST {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
             }
@@ -12474,6 +12493,9 @@ impl Host {
             }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
+            }
+            if let Some((path, (buffer, footprint))) = shot {
+                crate::screenshot::save(path, &buffer, &footprint);
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
@@ -12546,6 +12568,7 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            crate::fullscreen::picture(width, height);
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(
@@ -12565,6 +12588,7 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                color_space: crate::hdr::new_swap_chain(),
             })
         }
     }
@@ -13209,14 +13233,21 @@ static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
 
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
-fn switch_borderless(hwnd: HWND) {
+/// How the picture fills the monitor, the area covered and the black bars:
+/// `crate::fullscreen`.
+pub(crate) fn switch_borderless(hwnd: HWND) {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     // Not held while the window is moved: that sends it messages.
     let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
     // SAFETY: our caller's window, on its own thread; plain calls on it.
     unsafe {
         if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
+            crate::fullscreen::remove_backdrop(hwnd);
+            // Its visibility as it is now: a window made full screen before
+            // it was shown (`crate::fullscreen::at_start`) was saved hidden.
+            let visible = WS_VISIBLE.0 as isize;
+            let now = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, (was.style & !visible) | (now & visible));
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
             let _ = SetWindowPlacement(hwnd, &was.placement);
             // The frame put back is drawn.
@@ -13246,7 +13277,7 @@ fn switch_borderless(hwnd: HWND) {
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
-        let m = monitor.rcMonitor;
+        let (m, bars) = crate::fullscreen::area(hwnd, monitor.rcMonitor);
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOP),
@@ -13256,6 +13287,9 @@ fn switch_borderless(hwnd: HWND) {
             m.bottom - m.top,
             SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
         );
+        if let Some(screen) = bars {
+            crate::fullscreen::backdrop(hwnd, screen);
+        }
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(Windowed { hwnd: hwnd.0 as usize, style, ex_style, placement });
         tracing::debug!(

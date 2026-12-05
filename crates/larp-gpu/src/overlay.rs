@@ -474,6 +474,7 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
             ((c + 0.055) / 1.055).powf(2.4)
         }
     };
+    let (hdr, white) = (crate::hdr::active(), crate::hdr::paper_white());
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
@@ -490,6 +491,11 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         .add(4 * x)
                         .cast::<[u8; 4]>()
                         .write_unaligned([b, g, r, 255]),
+                    // On an HDR10 swap chain (`crate::hdr`): PQ, white at
+                    // the paper white.
+                    Texel::Rgb10a2 if hdr => {
+                        out.add(4 * x).cast::<u32>().write_unaligned(crate::hdr::pq_word([r, g, b], white));
+                    }
                     Texel::Rgb10a2 => {
                         let ten = |v: u8| u32::from(v) * 1023 / 255;
                         let v = ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30;
@@ -609,7 +615,8 @@ mod copy {
         place: Place,
     ) -> Option<ID3D12Resource> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
-        let output = (width, height, format.0);
+        // Drawn again when the swap chain starts or stops showing HDR.
+        let output = (width, height, format.0 | i32::from(crate::hdr::active()) << 16);
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }

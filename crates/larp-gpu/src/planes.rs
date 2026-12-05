@@ -18,8 +18,10 @@
 //! interface elements into a cleared target leaves in it.
 //!
 //! Not read in the title: the blend its own one-plane path uses for the
-//! same picture, and the order under an HDR output mode, where `frame_end`
-//! gives the interface first (the layer reports no such mode).
+//! same picture. Under an HDR output mode (`crate::hdr`, `LARP_HDR=1`)
+//! `frame_end` gives the interface first; the present puts the scene
+//! first, and an 8-bit SDR plane drawn into a ten-bit back buffer while the
+//! swap chain shows HDR10 is brought into PQ first ([`PQ_SOURCE`]).
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -46,6 +48,45 @@ float4 texel(Corner c) : SV_Target {
 }
 "#;
 
+/// [`SOURCE`] for an SDR plane (gamma 2.2, BT.709, its colours weighted by
+/// its alpha) drawn into an HDR10 back buffer: BT.2020 in PQ, its white at
+/// the paper white (`PAPER_WHITE` is replaced by `crate::hdr::paper_white`'s
+/// nits), still weighted by its alpha. Ported from Darner's compose shader.
+pub(crate) const PQ_SOURCE: &str = r#"
+Texture2D<float4> plane : register(t0);
+SamplerState stretch : register(s0);
+struct Corner {
+    float4 at : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+Corner corner(uint i : SV_VertexID) {
+    Corner c;
+    c.uv = float2(float(i & 1), float(i >> 1)) * 2.0;
+    c.at = float4(c.uv.x * 2.0 - 1.0, 1.0 - c.uv.y * 2.0, 0.0, 1.0);
+    return c;
+}
+static const float3x3 P709_TO_P2020 = float3x3(
+    0.6274039, 0.3292830, 0.0433131,
+    0.0690973, 0.9195404, 0.0113623,
+    0.0163914, 0.0880133, 0.8955953);
+static const float PQ_M1 = 0.1593017578125;
+static const float PQ_M2 = 78.84375;
+static const float PQ_C1 = 0.8359375;
+static const float PQ_C2 = 18.8515625;
+static const float PQ_C3 = 18.6875;
+static const float WHITE = PAPER_WHITE;
+float3 pq(float3 nits) {
+    float3 p = pow(saturate(nits / 10000.0), PQ_M1);
+    return pow((PQ_C1 + PQ_C2 * p) / (1.0 + PQ_C3 * p), PQ_M2);
+}
+float4 texel(Corner c) : SV_Target {
+    float4 s = plane.Sample(stretch, c.uv);
+    float3 straight = s.a > 0.0 ? s.rgb / s.a : float3(0.0, 0.0, 0.0);
+    float3 wide = mul(P709_TO_P2020, pow(saturate(straight), 2.2));
+    return float4(pq(wide * WHITE) * s.a, s.a);
+}
+"#;
+
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
 /// its list has run, and a present records one for each plane it draws.
 const VIEWS: u32 = 64;
@@ -60,7 +101,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+    made: Mutex<Vec<(i32, bool, bool, Option<ID3D12PipelineState>)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -144,27 +185,32 @@ impl Pass {
     }
 
     /// The pipeline that draws into a target of `format`, blending over it
-    /// (`blend`) or not.
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> Option<ID3D12PipelineState> {
+    /// (`blend`) or not, an SDR plane into PQ (`pq`) or as it is.
+    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool, pq: bool) -> Option<ID3D12PipelineState> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, blend)) {
+        if let Some((_, _, _, pipeline)) = made.iter().find(|m| (m.0, m.1, m.2) == (format.0, blend, pq)) {
             return pipeline.clone();
         }
-        let pipeline = match self.make(device, format, blend) {
+        let pipeline = match self.make(device, format, blend, pq) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
-                tracing::warn!(error = %e, format = format.0, blend, "present planes: no pipeline to draw one, it is not shown");
+                tracing::warn!(error = %e, format = format.0, blend, pq, "present planes: no pipeline to draw one, it is not shown");
                 None
             }
         };
-        made.push((format.0, blend, pipeline.clone()));
+        made.push((format.0, blend, pq, pipeline.clone()));
         pipeline
     }
 
-    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool, pq: bool) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
-        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
+        let source = if pq {
+            PQ_SOURCE.replace("PAPER_WHITE", &format!("{:.1}", crate::hdr::paper_white()))
+        } else {
+            SOURCE.to_owned()
+        };
+        let vs = crate::host::compile(&source, s!("corner"), s!("vs_5_1"))?;
+        let ps = crate::host::compile(&source, s!("texel"), s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -223,7 +269,11 @@ pub(crate) fn record(
     blend: bool,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
-    let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
+    // An SDR plane over an HDR10 picture (`crate::hdr`): into PQ.
+    let pq = crate::hdr::active()
+        && format == DXGI_FORMAT_R10G10B10A2_UNORM
+        && matches!(viewed, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM);
+    let Some(pipeline) = pass.pipeline(&host.device, format, blend, pq) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,

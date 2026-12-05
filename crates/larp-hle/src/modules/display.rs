@@ -5,7 +5,7 @@
 use std::ffi::{c_char, c_void};
 
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, add_ref, missing, put, text,
+    Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, S_OK, add_ref, missing, put, text,
 };
 
 /// HDR mode; asked for with this interface id since 2020.
@@ -57,10 +57,36 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 2: disabled. We present in SDR, so the title must render SDR.
-// shortcut: HDR output is not done; report enabled, with the host
-// display's luminance, once the swap chain can present HDR.
-extern "system" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
+/// `XDisplayHdrModeInfo`, in nits.
+#[repr(C)]
+pub struct HdrModeInfo {
+    min_tone_map_luminance: f32,
+    max_tone_map_luminance: f32,
+    max_full_frame_tone_map_luminance: f32,
+}
+
+/// 1: enabled, with the host display's luminance, with `LARP_HDR=1` on a
+/// display Windows runs in HDR (`larp_gpu::hdr`); else 2: disabled, and the
+/// title renders SDR as before. Ported from Darner's
+/// darner-hle/src/modules/display.rs.
+extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut HdrModeInfo) -> u32 {
+    if let Some([min, max, max_full]) = larp_gpu::hdr::display_info() {
+        if !info.is_null() {
+            // SAFETY: the title passes room for the structure or null.
+            unsafe {
+                info.write(HdrModeInfo {
+                    min_tone_map_luminance: min,
+                    max_tone_map_luminance: max,
+                    max_full_frame_tone_map_luminance: max_full,
+                });
+            }
+        }
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(preference, min, max, max_full, "HDR mode: enabled (LARP_HDR)");
+        }
+        return 1;
+    }
     tracing::debug!(preference, "HDR mode: disabled (SDR presentation)");
     2
 }
@@ -123,13 +149,42 @@ fn last_error() -> HRESULT {
     (0x8007_0000 | (code & 0xffff)) as i32
 }
 
-// shortcut: screenshots fail as if capture were unavailable. Taking one needs
-// a hook in the GPU side: the last presented frame read back as BGRA8 (size,
-// row pitch, bytes) on request, e.g. `larp_gpu::last_frame() ->
-// Option<Frame>`, copied from the back buffer after `PresentX`.
-extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
-    tracing::debug!("screenshot: not taken");
-    NOT_SUPPORTED
+/// `XAppCaptureTakeScreenshotResult` (XAppCapture.h): the shot's local id,
+/// then the formats it is kept in.
+#[repr(C)]
+pub struct ScreenshotResult {
+    pub local_id: [u8; 250],
+    pub formats: u16,
+}
+
+/// `XAppCaptureScreenshotFormatFlag::SDR`.
+const SDR: u16 = 1;
+
+/// `XAppCaptureTakeScreenshot(user, result)`: the next frame shown, saved as
+/// `photo-<seconds>-<n>.png` in the title's screenshots folder (beside its
+/// saves; `larp_gpu::screenshot`). The local id is the file's name, the
+/// format SDR. Ported from Darner's darner-hle/src/modules/display.rs.
+///
+/// shortcut: the frame after the call, saved after this returns; not the
+/// console's capture gallery.
+extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut ScreenshotResult) -> HRESULT {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static TAKEN: AtomicU32 = AtomicU32::new(0);
+    if result.is_null() {
+        return super::xasync::E_INVALIDARG;
+    }
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let name = format!("photo-{seconds}-{}.png", TAKEN.fetch_add(1, Ordering::Relaxed));
+    let path = crate::runtime::title().screenshots().join(&name);
+    tracing::info!(path = %path.display(), "screenshot asked for: the next frame shown");
+    larp_gpu::screenshot::request(path);
+    let mut out = ScreenshotResult { local_id: [0; 250], formats: SDR };
+    out.local_id[..name.len()].copy_from_slice(name.as_bytes());
+    // SAFETY: checked non-null; the title passes room for the result.
+    unsafe { result.write(out) };
+    S_OK
 }
 
 static HDR_VTABLE: Methods<5> = Methods([

@@ -7,6 +7,7 @@
 //! Microsoft's Direct3D 12 runtime beside the program (`play.rs`).
 
 mod agility;
+mod aspect;
 mod census;
 mod copyback;
 mod effects;
