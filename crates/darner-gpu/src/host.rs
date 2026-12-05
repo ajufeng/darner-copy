@@ -12314,19 +12314,28 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        // The picture has the first plane's size, the title's output (its
+        // `resolution` setting): a later plane of another size is drawn
+        // scaled over it (`crate::planes`). Not the largest plane's: with
+        // the legacy interface the title's Series S preset asks for (and
+        // `apps/darner` aspect.rs's layout for a 2560x1440 output on Series
+        // X), the interface plane is 3840x2160 whatever the output, and the
+        // picture, the swap chain and the F3 panel's output stayed 4K with
+        // RESOLUTION at 2560x1440 (the owner's report, 2026-12-05). Darner
+        // presented at the base plane's size too.
+        let (width, height) = own;
         // The first plane is copied where it has the picture's size, and
         // drawn stretched where it has not.
         let whole = own == (width, height);
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
-                tracing::debug!(
+                tracing::info!(
                     first = ?own,
                     over = ?over.iter().map(|plane| (plane.2, plane.3)).collect::<Vec<_>>(),
                     picture = ?(width, height),
                     frame,
-                    "present: the title presents more than one plane; the later ones are blended over the first"
+                    "present: the title presents more than one plane; the later ones are blended over the first, scaled to its size"
                 );
             }
         }

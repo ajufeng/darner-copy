@@ -86,11 +86,16 @@ fn icon() {
     println!("cargo:rustc-link-arg-bins={}", out.display());
 }
 
+/// The name of a build of this repository with no release tag: Darner's
+/// releases went up to v2026.12.04.01, and this one continues from there as
+/// a test build (`darner_gpu::build`, shown as a TEST BUILD).
+const DEFAULT_BUILD_NAME: &str = "v2026.12.05.01-test";
+
 /// The build `play`'s update check compares with the newest release
 /// (`DARNER_BUILD`): `DARNER_BUILD_NAME` when set, else the release tag it was
 /// built at (v2026.12.05.01), with the commits since when it was built later
-/// (v2026.12.05.01-3), else the commit. Ported from Darner's darner-gpu
-/// `build.rs`.
+/// (v2026.12.05.01-3), else [`DEFAULT_BUILD_NAME`]. Ported from Darner's
+/// darner-gpu `build.rs`.
 fn build_name() {
     println!("cargo:rerun-if-env-changed=DARNER_BUILD_NAME");
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -117,7 +122,8 @@ fn build_name() {
                 let (_, since, tag) = (parts.next(), parts.next().unwrap_or("0"), parts.next().unwrap_or(&d));
                 if since == "0" { tag.to_owned() } else { format!("{tag}-{since}") }
             }
-            None => git(&["rev-parse", "--short=8", "HEAD"]).unwrap_or_else(|| "unknown".to_owned()),
+            // No release tag in this repository.
+            None => DEFAULT_BUILD_NAME.to_owned(),
         }
     });
     println!("cargo:rustc-env=DARNER_BUILD={build}");

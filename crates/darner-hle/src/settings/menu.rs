@@ -1352,7 +1352,8 @@ fn row_of(s: &State, i: usize) -> Row {
 
 /// The box for the menu as it stands, shown from the next present.
 fn show(s: &State) {
-    let build = format!("darner {}", env!("CARGO_PKG_VERSION"));
+    // The build's name (`darner_gpu::build`), a test build's marked as one.
+    let build = format!("darner {}", crate::build::label());
     let note_or = |default: &str| if s.menu.note.is_empty() { default.to_owned() } else { s.menu.note.clone() };
     if let Some(p) = &s.menu.picking {
         let lines = p.names.len() + 1;
@@ -1412,7 +1413,8 @@ fn show(s: &State) {
         "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT"
     };
     f1::show(View {
-        title: TITLE.to_owned(),
+        // A test build says so in the header too.
+        title: if crate::build::is_test() { format!("{TITLE}  TEST BUILD") } else { TITLE.to_owned() },
         hint: hint(s).to_owned(),
         help: help.to_owned(),
         lead: list.is_empty().then(|| match TABS[tab].0 {

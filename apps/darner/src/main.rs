@@ -34,7 +34,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[derive(Parser)]
 #[command(
     name = "darner",
-    version,
+    version = env!("DARNER_BUILD"),
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
@@ -211,6 +211,8 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // The build's name for every place that shows it (F1, F3, crash reports).
+    darner_hle::build::set(play::BUILD);
     // The folders picked with `darner folders`, before anything reads them; the
     // first start after a pick moves the old folders' files.
     // SAFETY: no other thread is started yet.
@@ -283,7 +285,7 @@ fn main() -> Result<()> {
             title_args,
         } => run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
             // Kept in a log file: the console that shows it closes with the start.
-            .inspect_err(|e| darner_hle::startup_error::record(&format!("{e:#}"), env!("CARGO_PKG_VERSION"))),
+            .inspect_err(|e| darner_hle::startup_error::record(&format!("{e:#}"), &darner_hle::build::label())),
         Command::Config => show_config(),
         Command::Folders { data, cache } => {
             let pick = |p: Option<String>| p.map(|p| (!p.trim().eq_ignore_ascii_case("default")).then(|| PathBuf::from(p.trim())));

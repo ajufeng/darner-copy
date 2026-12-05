@@ -58,6 +58,15 @@ pub fn crash_log() -> Option<&'static std::path::Path> {
     LOG.get().map(std::path::PathBuf::as_path)
 }
 
+/// The build's name every crash record carries (`v2026.12.05.01-test (TEST
+/// BUILD)`), given by the program.
+static BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Names the build in every crash record from now on.
+pub fn crash_build(name: &str) {
+    let _ = BUILD.set(name.to_owned());
+}
+
 /// Also appends every unhandled-exception report and panic to `file`, so a
 /// crash can be read after the console is gone.
 pub fn log_crashes_to(file: std::path::PathBuf) {
@@ -93,7 +102,8 @@ fn append_record(file: &std::path::Path, text: &str) -> std::io::Result<()> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let record = format!("unix time {now}, process {}\n{text}\n", std::process::id());
+    let build = BUILD.get().map_or(String::new(), |b| format!(", darner {b}"));
+    let record = format!("unix time {now}, process {}{build}\n{text}\n", std::process::id());
     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
     // Formatting directly into the file can append fragments separately.
     // Use one append, with no lock to acquire from an exception handler.

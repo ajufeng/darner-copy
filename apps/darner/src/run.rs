@@ -20,6 +20,11 @@ pub fn run(
 
     // A title that relaunched itself: the old process must be gone first.
     darner_hle::modules::lifecycle::wait_for_previous();
+    // This build's name, in the console, the log and every crash record.
+    let darner = darner_hle::build::label();
+    println!("darner         {darner}");
+    tracing::info!(build = %darner, "darner build");
+    darner_loader::crash_build(&darner);
     let cfg = darner_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = darner_loader::prepare(&original)?;

@@ -730,7 +730,11 @@ impl Panel {
             };
             groups_out.push(vec![
                 metric("CONSOLE", console.to_owned(), theme::TEXT),
-                metric("BUILD", format!("DARNER {}", env!("CARGO_PKG_VERSION")), theme::MUTED),
+                metric(
+                    "BUILD",
+                    format!("DARNER {}", crate::build::label()),
+                    if crate::build::is_test() { theme::AMBER } else { theme::MUTED },
+                ),
             ]);
         }
         if parts.picture {

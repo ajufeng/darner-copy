@@ -28,6 +28,7 @@ pub mod zip;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
+pub use darner_gpu::build;
 pub use darner_gpu::bvh;
 pub use darner_gpu::cardmem;
 pub use darner_gpu::cardzones;
