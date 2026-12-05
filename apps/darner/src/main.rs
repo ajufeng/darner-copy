@@ -11,6 +11,7 @@ mod aspect;
 mod census;
 mod copyback;
 mod effects;
+mod embedded_shaders;
 mod folders;
 mod heap_events;
 mod hooks;
@@ -219,6 +220,8 @@ fn main() -> Result<()> {
     for line in unsafe { folders::apply() } {
         println!("{line}");
     }
+    // The replacement shaders built into the executable, when no folder has them.
+    embedded_shaders::ensure();
     darner_core::logging::init();
     darner_tracy::thread_name("darner-main");
     darner_tracy::wait_for_profiler();

@@ -206,6 +206,7 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
     let Ok(entries) = std::fs::read_dir(&sources) else {
+        embed(&out);
         return;
     };
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
@@ -247,4 +248,28 @@ fn replacements() {
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    embed(&out);
+}
+
+/// The compiled replacements go into the executable too (`src/embedded_shaders.rs`
+/// unpacks them when no folder is found), so darner.exe alone is enough: a list of
+/// `(file name, include_bytes!)` written into OUT_DIR.
+fn embed(out: &Path) {
+    let mut names: Vec<(String, PathBuf)> = std::fs::read_dir(out)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("dxil" | "views" | "interface")))
+        .filter_map(|p| Some((p.file_name()?.to_str()?.to_owned(), p)))
+        .collect();
+    names.sort();
+    let mut code = String::from("pub static FILES: &[(&str, &[u8])] = &[\n");
+    for (name, path) in &names {
+        let full = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        code.push_str(&format!("    ({name:?}, include_bytes!({:?})),\n", full.display().to_string()));
+    }
+    code.push_str("];\n");
+    let file = Path::new(&std::env::var("OUT_DIR").expect("cargo sets OUT_DIR")).join("embedded_shaders.rs");
+    std::fs::write(&file, code).expect("the list is written into OUT_DIR");
 }
