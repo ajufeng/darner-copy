@@ -342,7 +342,7 @@ fn free_gb(path: &std::path::Path) -> Option<u64> {
 const PRELOAD_JOBS: &str = "DARNER_PRELOAD_JOBS";
 
 /// `DARNER_PRELOAD_KEEP_MARKS=1` (off by default): a translator change keeps `warm-done.txt`.
-const KEEP_MARKS: &str = "DARNER_PRELOAD_KEEP_MARKS";
+pub(crate) const KEEP_MARKS: &str = "DARNER_PRELOAD_KEEP_MARKS";
 
 const KEPT: &[&str] = &[
     "DARNER_HOME",

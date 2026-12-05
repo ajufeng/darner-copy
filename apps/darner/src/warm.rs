@@ -387,7 +387,49 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             fill_library(&dir, &names, &marks, &made, &done_out)?;
         }
     }
+    // `DARNER_PRELOAD_KEEP_MARKS=1` keeps the marks across a translator change, so the file would
+    // only grow: a warm over every known pipeline ends by dropping the names of this build's marks
+    // that no pipeline has any more. (Not `--used` or `--limit`: they name only some pipelines.)
+    if !used && limit.is_none() && std::env::var_os(crate::play::KEEP_MARKS).is_some_and(|v| v == "1") {
+        drop(done_out);
+        match compact_done_file(&done_file, &marks, &names.values().map(String::as_str).collect()) {
+            Ok(0) => {}
+            Ok(dropped) => println!("warm-done.txt: {dropped} marks of names no pipeline has any more were dropped"),
+            Err(e) => println!("warm-done.txt was not compacted: {e}"),
+        }
+    }
     Ok(())
+}
+
+/// `text` (a `warm-done.txt`) without the lines of fingerprint `marks` whose name is not in
+/// `current`, each of those once; and how many lines went. Lines of other fingerprints (another
+/// program's, card's or driver's marks) and lines of no known shape are kept as they are.
+fn compact_done(text: &str, marks: &str, current: &HashSet<&str>) -> (String, usize) {
+    let (mut out, mut dropped, mut seen) = (String::with_capacity(text.len()), 0, HashSet::new());
+    for line in text.lines() {
+        let ours = line.split_once(' ').filter(|(of, _)| *of == marks);
+        match ours {
+            Some((_, name)) if !current.contains(name) || !seen.insert(name) => dropped += 1,
+            _ => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    (out, dropped)
+}
+
+/// Rewrites `file` with [`compact_done`]'s text (through a file beside it, renamed over it) when
+/// that drops a line; returns how many.
+fn compact_done_file(file: &Path, marks: &str, current: &HashSet<&str>) -> Result<usize> {
+    let text = std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    let (out, dropped) = compact_done(&text, marks, current);
+    if dropped > 0 {
+        let temp = file.with_extension("txt.new");
+        std::fs::write(&temp, out).with_context(|| format!("writing {}", temp.display()))?;
+        std::fs::rename(&temp, file).with_context(|| format!("replacing {}", file.display()))?;
+    }
+    Ok(dropped)
 }
 
 /// The library's file in the pipelines folder (`pipeline/library.rs`).
@@ -831,6 +873,37 @@ fn make(dir: &Path, these: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::{HashSet, compact_done, compact_done_file, done_names};
+
+    #[test]
+    fn compacting_the_done_marks_keeps_only_current_names_of_this_fingerprint() {
+        let current: HashSet<&str> = ["a", "b"].into_iter().collect();
+        let text = "me a\nme old1\nother old2\nme b\nme a\nno-space-line\nme old3\n";
+        let (out, dropped) = compact_done(text, "me", &current);
+        // The two stale names and the repeated one go; another fingerprint's line and the odd line stay.
+        assert_eq!(dropped, 3);
+        assert_eq!(out, "me a\nother old2\nme b\nno-space-line\n");
+        assert_eq!(done_names(&out, "me"), current);
+        // Nothing stale: the same lines, nothing dropped.
+        let (same, none) = compact_done("me a\nme b\n", "me", &current);
+        assert_eq!((same.as_str(), none), ("me a\nme b\n", 0));
+    }
+
+    #[test]
+    fn compacting_the_done_file_rewrites_it_only_when_a_line_goes() {
+        let dir = std::env::temp_dir().join(format!("darner-compact-done-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("warm-done.txt");
+        let current: HashSet<&str> = ["a"].into_iter().collect();
+        std::fs::write(&file, "me a\nme gone\n").unwrap();
+        assert_eq!(compact_done_file(&file, "me", &current).unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "me a\n");
+        assert!(!dir.join("warm-done.txt.new").exists());
+        assert_eq!(compact_done_file(&file, "me", &current).unwrap(), 0);
+        assert!(compact_done_file(&dir.join("missing.txt"), "me", &current).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
