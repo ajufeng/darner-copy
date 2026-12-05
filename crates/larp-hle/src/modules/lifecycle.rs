@@ -293,6 +293,48 @@ pub fn wait_for_previous() {
     }
 }
 
+/// Set by `larp play` (`apps/larp` `play.rs`) for its restart: the program,
+/// and its arguments as Windows PowerShell words (`$env:LARP_MENU_EXE` for
+/// the title's executable), and the folder it was started in.
+const MENU_PLAY: &str = "LARP_MENU_PLAY";
+const MENU_ARGS: &str = "LARP_MENU_ARGS";
+const MENU_CWD: &str = "LARP_MENU_CWD";
+
+/// Whether [`restart_play`] can start this run again: `larp play` started it.
+pub fn can_restart() -> bool {
+    std::env::var_os(MENU_PLAY).is_some_and(|p| !p.is_empty())
+}
+
+/// The settings menu's restart: starts `larp play` again with this start's
+/// options in a console of its own, then ends the title as on any end
+/// (suspended first). The new start waits for this run to be gone (its
+/// one-at-a-time lock). `then`: Windows PowerShell put before the start
+/// (`$env:LARP_X='1'; `), empty for none. `Err`: why not, and nothing ends.
+/// Ported from Darner's darner-gpu `host/menu.rs` (`restart_as`).
+pub fn restart_play(then: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    if !can_restart() {
+        return Err("not started by `larp play`: start it again by hand".to_owned());
+    }
+    let args = std::env::var(MENU_ARGS).unwrap_or_default();
+    // By its variable, not its text: PowerShell also reads typographic
+    // quotes as quotes, and a path with one would break the command.
+    let command = format!(
+        "Start-Sleep 3; {then}& $env:{MENU_PLAY} {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed. Press Enter to close' }}"
+    );
+    let mut shell = std::process::Command::new("powershell.exe");
+    shell.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &command]);
+    if let Some(cwd) = std::env::var_os(MENU_CWD).filter(|p| !p.is_empty()) {
+        shell.current_dir(cwd);
+    }
+    // CREATE_NEW_CONSOLE
+    shell.creation_flags(0x0000_0010);
+    let child = shell.spawn().map_err(|e| format!("Windows PowerShell did not start: {e}"))?;
+    tracing::info!(pid = child.id(), command, "restart: started, the title ends");
+    end_title("restart", Box::new(|| {}));
+    Ok(())
+}
+
 fn end() {
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();

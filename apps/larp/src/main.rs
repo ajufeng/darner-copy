@@ -1,7 +1,10 @@
 //! `larp`: the command-line front end.
 //!
 //! Every command reads the user's own files and writes only to stdout or to
-//! the user's cache directory (outside the repository).
+//! the user's cache directory (outside the repository). `play` (and `larp`
+//! started with nothing after its name, a double click) also keeps a switches
+//! file and the files it fetches under `%LOCALAPPDATA%\larp`, and
+//! Microsoft's Direct3D 12 runtime beside the program (`play.rs`).
 
 mod agility;
 mod census;
@@ -11,6 +14,7 @@ mod hooks;
 mod inspect;
 mod mips;
 mod pieces;
+mod play;
 mod run;
 mod shader;
 mod subrender;
@@ -32,8 +36,22 @@ struct Cli {
     command: Command,
 }
 
+// Parsed once at start: the size of its largest variant does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
+    /// Play: the title with the switches file and these options (`larp`
+    /// alone, a double click, does this with none). Fetches what is missing
+    /// first, after asking: NVIDIA's DLSS files, AMD's FSR files, Microsoft's
+    /// Direct3D 12 runtime.
+    Play(play::Play),
+    /// Fetch NVIDIA's DLSS and frame generation files (from NVIDIA's GitHub).
+    GetDlss,
+    /// Fetch AMD's FSR upscaling and frame generation files (from AMD's GitHub).
+    GetFsr,
+    /// Fetch Microsoft's Direct3D 12 runtime into D3D12 beside this program
+    /// (from nuget.org).
+    GetD3d12,
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -144,8 +162,28 @@ fn main() -> Result<()> {
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    let cli = Cli::parse();
+    // Started with nothing after its name (a double click): play. Started
+    // with options and no command (a shortcut's): play's options. An error in
+    // what was given stays on screen in a console of its own, which otherwise
+    // closes before it can be read.
+    let command_line: Vec<_> = std::env::args_os().collect();
+    let bare = command_line.len() == 1;
+    let cli = match Cli::try_parse_from(play::with_play(command_line)) {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            if e.use_stderr() && play::console_is_ours() {
+                println!("Press Enter to close this window.");
+                let _ = std::io::stdin().read_line(&mut String::new());
+            }
+            std::process::exit(e.exit_code());
+        }
+    };
     match cli.command {
+        Command::Play(options) => play::start(&options, bare),
+        Command::GetDlss => play::get_dlss(),
+        Command::GetFsr => play::get_fsr(),
+        Command::GetD3d12 => play::get_d3d12(),
         Command::Inspect {
             file,
             imports,

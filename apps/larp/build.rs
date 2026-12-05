@@ -32,7 +32,45 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
     }
+    build_name();
     replacements();
+}
+
+/// The build `play`'s update check compares with the newest release
+/// (`LARP_BUILD`): `LARP_BUILD_NAME` when set, else the release tag it was
+/// built at (v2026.12.05.01), with the commits since when it was built later
+/// (v2026.12.05.01-3), else the commit. Ported from Darner's darner-gpu
+/// `build.rs`.
+fn build_name() {
+    println!("cargo:rerun-if-env-changed=LARP_BUILD_NAME");
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .current_dir(here)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    for path in ["HEAD", "logs/HEAD", "packed-refs", "refs/tags"] {
+        if let Some(p) = git(&["rev-parse", "--path-format=absolute", "--git-path", path]) {
+            println!("cargo:rerun-if-changed={p}");
+        }
+    }
+    let build = std::env::var("LARP_BUILD_NAME").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| {
+        match git(&["describe", "--tags", "--match", "v20*", "--long", "HEAD"]) {
+            // tag-commits-gHASH
+            Some(d) => {
+                let mut parts = d.rsplitn(3, '-');
+                let (_, since, tag) = (parts.next(), parts.next().unwrap_or("0"), parts.next().unwrap_or(&d));
+                if since == "0" { tag.to_owned() } else { format!("{tag}-{since}") }
+            }
+            None => git(&["rev-parse", "--short=8", "HEAD"]).unwrap_or_else(|| "unknown".to_owned()),
+        }
+    });
+    println!("cargo:rustc-env=LARP_BUILD={build}");
 }
 
 /// A replacement's stage names and dxc's target profiles.
