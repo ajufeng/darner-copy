@@ -3267,6 +3267,34 @@ mod tests {
     }
 
     #[test]
+    fn with_both_switches_the_progress_record_sits_beside_the_shared_mark_for_every_exe() {
+        use crate::preload_resume::{Left, Partial, Resume, path_for, read, write};
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("one.exe"), dir.path().join("two.exe"));
+        std::fs::write(&one, b"build one").unwrap();
+        std::fs::write(&two, b"build two").unwrap();
+        let shared = shared_mark_in(dir.path(), "t", "card", 1);
+        // Exe one stops at 28 of 35 files: the record goes beside the mark `window_mark` returned.
+        let mark = window_mark(dir.path(), &one, Some(&shared)).unwrap();
+        assert_eq!(mark, shared);
+        write(&mark, &Partial { step: 1, done: 28, total: 35, finished: false }).unwrap();
+        assert!(path_for(&shared).exists());
+        // Exe two, another file, gets the same mark and reads the same record.
+        let mark_two = window_mark(dir.path(), &two, Some(&shared)).unwrap();
+        assert_eq!(read(&mark_two), read(&shared));
+        assert_eq!(resumed_from_record(&mark_two), Some(Resume::Open(Some(Left { count: 7, files: true }))));
+        // With the shared mark off, exe two's own mark has no record: nothing is resumed.
+        let own = window_mark(dir.path(), &two, None).unwrap();
+        assert_ne!(own, shared);
+        assert_eq!(resumed_from_record(&own), None);
+        // The record that saw the library saved writes the shared mark: neither exe opens the window after.
+        write(&shared, &Partial { step: 3, done: 5, total: 5, finished: true }).unwrap();
+        assert_eq!(resumed_from_record(&shared), Some(Resume::Finished));
+        assert!(window_mark(dir.path(), &one, Some(&shared)).is_none());
+        assert!(window_mark(dir.path(), &two, Some(&shared)).is_none());
+    }
+
+    #[test]
     fn shared_marks_follow_the_setting() {
         let on = BTreeMap::from([("DARNER_WARM_SHARED".to_owned(), "1".to_owned())]);
         let off = BTreeMap::from([("DARNER_WARM_SHARED".to_owned(), "0".to_owned())]);
