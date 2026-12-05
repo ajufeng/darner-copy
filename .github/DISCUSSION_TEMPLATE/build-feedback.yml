@@ -1,0 +1,77 @@
+title: "[build feedback] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not post game files, copyrighted footage, or links to either.** No attached game data, no gameplay or cutscene videos, no download links. Such posts are removed.
+        
+        Feedback on a release or test build. One post per PC is enough; edit it if you test more.
+        Describe problems in words and attach the log. Add a screenshot only when the fault is visual and hard to describe, cropped to the fault. Please don't attach gameplay or cutscene videos.
+  - type: input
+    id: build
+    attributes:
+      label: Build
+      description: The BUILD line on the stats panel, or the release tag.
+      placeholder: v2026.12.05.01-test
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card, video memory and driver
+      placeholder: RTX 4070 12 GB, driver 621.40
+    validations:
+      required: true
+  - type: input
+    id: ram
+    attributes:
+      label: RAM and page file
+      placeholder: 32 GB, page file 16-32 GB
+    validations:
+      required: true
+  - type: dropdown
+    id: verdict
+    attributes:
+      label: Compared with the previous release
+      options:
+        - Better
+        - Same
+        - Worse
+        - Mixed
+    validations:
+      required: true
+  - type: dropdown
+    id: framegen
+    attributes:
+      label: Frame generation
+      options:
+        - "Off"
+        - DLSS
+        - FSR
+        - MFG Unlocker / other mod
+    validations:
+      required: true
+  - type: input
+    id: settings
+    attributes:
+      label: Console, resolution, upscaler and mode, texture quality
+      placeholder: Series X, 2560x1440, DLSS performance, textures FULL
+    validations:
+      required: true
+  - type: dropdown
+    id: first
+    attributes:
+      label: Was this the first start of this build (shaders still being made)?
+      options:
+        - "No, shaders were ready"
+        - "Yes, first start"
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What you saw
+      description: Frame rate, anything that looks wrong (where, when), crashes. Attach the zip from F1, TOOLS, ZIP LOGS FOR A BUG REPORT, and paste the console window's text around any problem.
+    validations:
+      required: true

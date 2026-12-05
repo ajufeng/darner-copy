@@ -1,0 +1,63 @@
+name: Test report
+description: "Results from a play session: what worked, frame rates, nothing broken to fix."
+title: "[report] "
+labels: [report]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not post game files, copyrighted footage, or links to either.** No attached game data, no gameplay or cutscene videos, no download links. Such posts are removed.
+        
+        For test results. If something is broken, open a crash, graphics or performance issue for it as well.
+        Search the [open issues](../issues) first; if yours is there, add your logs to it instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: Results
+      description: How long you played, where, the frame rates (F3), and what worked.
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU and driver
+      placeholder: RTX 4070 12 GB, driver 621.24
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: CPU, RAM and Windows version
+      placeholder: Ryzen 7 5800X, 32 GB, Windows 11
+    validations:
+      required: true
+  - type: input
+    id: release
+    attributes:
+      label: Darner release or commit
+      description: F3 shows it on the panel (BUILD ...).
+      placeholder: v2026.12.05.01-test
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings
+      description: Series X or S, resolution, upscaler and its mode, frame generation, and anything else you changed in F1.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Make one zip of the logs: in the game F1, tab TOOLS, ZIP LOGS FOR A BUG REPORT; after a crash run `darner.exe zip-logs` in the folder with `darner.exe`. File Explorer opens on `darner-logs-<date>-<time>.zip` in `%LOCALAPPDATA%\darner\data\reports\`: drag it into this box. Write its name here.
+        This build writes no play log file: copy the text of the console window that opens with the game into this box too (the part around the problem is enough).
+    validations:
+      required: false
+  - type: dropdown
+    id: claim
+    attributes:
+      label: Are you working on a fix?
+      options:
+        - "No"
+        - "Yes, I'm on it"
+        - "I'd like to, with some pointers"
