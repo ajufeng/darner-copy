@@ -13,7 +13,7 @@
 //! line naming the activity from the last line read (opening the saved library, making
 //! pipelines, saving it), and a note when the count has stood still for a minute while the
 //! compiles go on. The preload's lines, and what it logs, are also written to
-//! `<home>\logs\darner-preload-<time>.log`, which a player can attach to a report.
+//! `<home>\logs\darner-preload-<time>-<pid>.log`, which a player can attach to a report.
 //!
 //! Drawn by hand with GDI in the project's colours, so it needs no manifest and no common
 //! controls.
@@ -358,18 +358,78 @@ fn is_logged_by_child(line: &str) -> bool {
     stamp || s.starts_with("[log] ")
 }
 
+/// One log line, newline included, written with a single `write_all` under the lock the
+/// parent's two reader threads share, so a line of one never lands inside a line of the
+/// other. (The child's own logger appends through its own handle: it can still land
+/// between two of ours, but the parent's lines no longer split each other.)
+fn log_line(file: &Mutex<std::fs::File>, line: &str) {
+    use std::io::Write;
+    let mut text = String::with_capacity(line.len() + 1);
+    text.push_str(line);
+    text.push('\n');
+    let _ = file.lock().unwrap_or_else(|e| e.into_inner()).write_all(text.as_bytes());
+}
+
+/// The lines of `reader` up to its end, bad UTF-8 turned into U+FFFD instead of stopping at
+/// the first such line (`BufRead::lines` ends there, the rest of the child's output would be
+/// lost, and its pipe left to fill). `\n` and `\r\n` are taken off.
+fn lossy_lines(reader: impl std::io::Read) -> impl Iterator<Item = String> {
+    let mut reader = BufReader::new(reader);
+    let mut bytes = Vec::new();
+    std::iter::from_fn(move || {
+        bytes.clear();
+        // A read error ends the stream like the end does.
+        match reader.read_until(b'\n', &mut bytes) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&bytes);
+                Some(line.trim_end_matches(['\n', '\r']).to_owned())
+            }
+        }
+    })
+}
+
 /// Reads the child's stderr line by line: each line goes to `echo` (the console and the
 /// progress), and the plain ones, once, to the log file.
-fn read_stderr(err: impl std::io::Read, mut file: Option<std::fs::File>, mut echo: impl FnMut(&str)) {
-    use std::io::Write;
-    for line in BufReader::new(err).lines().map_while(Result::ok) {
+fn read_stderr(err: impl std::io::Read, file: Option<std::sync::Arc<Mutex<std::fs::File>>>, mut echo: impl FnMut(&str)) {
+    for line in lossy_lines(err) {
         echo(&line);
         if !is_logged_by_child(&line)
-            && let Some(file) = file.as_mut()
+            && let Some(file) = file.as_ref()
         {
-            let _ = writeln!(file, "{line}");
+            log_line(file, &line);
         }
     }
+}
+
+/// `text` made to fit by `fits` (true when a string is narrow enough): as it is when it fits, else
+/// with the middle of the path replaced by an ellipsis so that the start (the label) and the file
+/// name, the end from the last backslash, stay. A name too long for the room alone is cut from its
+/// left. Ends in something that fits unless nothing does, then the ellipsis alone.
+fn fit_path(text: &str, mut fits: impl FnMut(&str) -> bool) -> String {
+    const GAP: char = '\u{2026}';
+    if fits(text) {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let tail_at = chars.iter().rposition(|&c| c == '\\').unwrap_or(chars.len() / 2);
+    let (head, tail) = chars.split_at(tail_at);
+    let join = |head: &[char], tail: &[char]| head.iter().chain(std::iter::once(&GAP)).chain(tail).collect::<String>();
+    // The longest start that fits with the whole name after it.
+    for keep in (0..=head.len()).rev() {
+        let shown = join(&head[..keep], tail);
+        if fits(&shown) {
+            return shown;
+        }
+    }
+    // The name alone is too long: its end stays.
+    for from in 1..tail.len() {
+        let shown = join(&[], &tail[from..]);
+        if fits(&shown) {
+            return shown;
+        }
+    }
+    GAP.to_string()
 }
 
 /// Runs the preload of `folder` with `program` and shows its window until it ends or the
@@ -402,15 +462,19 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
         Err(e) => return Outcome::Finished(Err(e)),
     };
     *CONTROL.lock().unwrap_or_else(|e| e.into_inner()) = child.stdin.take();
-    // The lines printed (not logged by the child) are added to the same file.
-    let mut file = log.as_ref().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
+    // The lines printed (not logged by the child) are added to the same file, by both reader
+    // threads through one handle and one lock (`log_line`).
+    let file = log
+        .as_ref()
+        .and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok())
+        .map(|f| std::sync::Arc::new(Mutex::new(f)));
+    let err_file = file.clone();
     let reader = child.stdout.take().map(|out| {
         std::thread::spawn(move || {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
+            for line in lossy_lines(out) {
                 println!("{line}");
-                if let Some(file) = file.as_mut() {
-                    use std::io::Write;
-                    let _ = writeln!(file, "{line}");
+                if let Some(file) = file.as_ref() {
+                    log_line(file, &line);
                 }
                 if saved_line(&line) {
                     SAVED.store(true, Ordering::Relaxed);
@@ -420,8 +484,6 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
             ENDED.store(true, Ordering::Relaxed);
         })
     });
-    // The stdout thread owns `file`; the stderr thread appends through its own handle.
-    let err_file = log.as_ref().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
     let err_reader = child.stderr.take().map(|err| {
         std::thread::spawn(move || {
             read_stderr(err, err_file, |line| {
@@ -464,7 +526,7 @@ mod window {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject,
-        DrawTextW, EndPaint, FillRect, FrameRect, HDC, InvalidateRect, PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode,
+        DrawTextW, EndPaint, FillRect, FrameRect, GetTextExtentPoint32W, HDC, InvalidateRect, PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode,
         SetTextColor,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -507,7 +569,6 @@ mod window {
     const DT_VCENTER: u32 = 0x4;
     const DT_SINGLELINE: u32 = 0x20;
     const DT_NOPREFIX: u32 = 0x800;
-    const DT_PATH_ELLIPSIS: u32 = 0x4000;
     const VK_RETURN: usize = 0x0D;
 
     const fn rgb(r: u32, g: u32, b: u32) -> u32 {
@@ -606,13 +667,42 @@ mod window {
     /// # Safety
     /// `dc` is a device context to draw into.
     unsafe fn text(dc: HDC, what: &str, at: [i32; 4], size: i32, weight: i32, colour: u32, format: u32) {
+        unsafe { draw(dc, what, at, size, weight, colour, format, false) }
+    }
+
+    /// As [`text`], with the middle of a path in `what` left out where it does not fit the
+    /// row (`super::fit_path`, measured in the row's font): `DT_PATH_ELLIPSIS` did not
+    /// shorten a long path at 125 % (120 dpi) in zh-CN and cut off its end.
+    ///
+    /// # Safety
+    /// `dc` is a device context to draw into.
+    unsafe fn text_path(dc: HDC, what: &str, at: [i32; 4], size: i32, weight: i32, colour: u32, format: u32) {
+        unsafe { draw(dc, what, at, size, weight, colour, format, true) }
+    }
+
+    /// # Safety
+    /// `dc` is a device context to draw into.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw(dc: HDC, what: &str, at: [i32; 4], size: i32, weight: i32, colour: u32, format: u32, path: bool) {
         unsafe {
             let face = wide(if darner_core::i18n::chinese() { "Microsoft YaHei UI" } else { "Segoe UI" });
             let font = CreateFontW(-scaled(size), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
             let old = SelectObject(dc, font);
             SetTextColor(dc, colour);
             let mut r = rect(at);
-            let w = wide(what);
+            let shown = if path {
+                let room = r.right - r.left;
+                super::fit_path(what, |candidate| {
+                    let w: Vec<u16> = candidate.encode_utf16().collect();
+                    let mut extent = windows_sys::Win32::Foundation::SIZE { cx: 0, cy: 0 };
+                    // SAFETY: `dc` holds the row's font; `w` is `w.len()` UTF-16 units.
+                    let ok = GetTextExtentPoint32W(dc, w.as_ptr(), w.len() as i32, &mut extent);
+                    ok != 0 && extent.cx <= room
+                })
+            } else {
+                what.to_owned()
+            };
+            let w = wide(&shown);
             DrawTextW(dc, w.as_ptr(), -1, &mut r, format | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(dc, old);
             DeleteObject(font);
@@ -651,7 +741,7 @@ mod window {
             text(dc, super::tr(hint), [MARGIN, 192, right, 212], 13, 400, DIM, DT_LEFT);
             if !log.is_empty() {
                 let shown = super::tr_format("preload.log", &[&log]);
-                text(dc, &shown, [MARGIN, 276 + extra(), right, 296 + extra()], 11, 400, DIM, DT_LEFT | DT_PATH_ELLIPSIS);
+                text_path(dc, &shown, [MARGIN, 276 + extra(), right, 296 + extra()], 11, 400, DIM, DT_LEFT);
             }
             if extra() > 0 {
                 let (load, paused) = (LOAD.load(Ordering::Relaxed), PAUSED.load(Ordering::Relaxed));
@@ -844,7 +934,7 @@ mod tests {
                    Caused by:\n    \
                    Cannot create a file when that file already exists. (os error 183)\n";
         let mut echoed = 0;
-        read_stderr(err.as_bytes(), Some(file), |_| echoed += 1);
+        read_stderr(err.as_bytes(), Some(std::sync::Arc::new(Mutex::new(file))), |_| echoed += 1);
         assert_eq!(echoed, 6);
         let log = std::fs::read_to_string(&path).unwrap();
         let _ = std::fs::remove_file(&path);
@@ -861,6 +951,80 @@ mod tests {
         assert!(!saved_line("1000 of 5595 in the library, 12 s"));
         assert!(!saved_line("3000 of 62500, 95 s"));
         assert!(!saved_line("into the pipeline library: 5595 pipelines (loading and slow ones), 8 threads"));
+    }
+
+    #[test]
+    fn a_long_path_keeps_its_label_and_its_file_name() {
+        // One unit of width per character.
+        let label = "Log: ";
+        let long = format!("{label}C:\\Users\\someone\\AppData\\Local\\darner\\logs\\darner-preload-20261204-101500-4242.log");
+        for room in [long.chars().count(), 70, 50, 46, 40, 30, 26] {
+            let shown = fit_path(&long, |s| s.chars().count() <= room);
+            assert!(shown.chars().count() <= room, "{room}: {shown}");
+            if room < long.chars().count() {
+                assert!(shown.starts_with(label) || room < 46, "{room}: {shown}");
+                assert!(shown.ends_with("-4242.log"), "{room}: {shown}");
+                assert!(shown.contains('\u{2026}'), "{room}: {shown}");
+            } else {
+                assert_eq!(shown, long);
+            }
+        }
+        // The file name alone is longer than the room: its end stays.
+        let shown = fit_path(&long, |s| s.chars().count() <= 12);
+        assert_eq!(shown.chars().count(), 12);
+        assert!(shown.starts_with('\u{2026}') && shown.ends_with(".log"), "{shown}");
+        // A path with no backslash and nothing that fits.
+        assert_eq!(fit_path("abcdef", |s| s.chars().count() <= 1), "\u{2026}");
+        // A wide-character label (zh-CN) is cut by characters, never in the middle of one.
+        let zh = "\u{65e5}\u{5fd7}\u{ff1a}C:\\a\\b\\c\\d\\e\\f\\g\\x.log";
+        let shown = fit_path(zh, |s| s.chars().count() <= 10);
+        assert!(shown.starts_with("\u{65e5}\u{5fd7}") && shown.ends_with("\\x.log"), "{shown}");
+    }
+
+    #[test]
+    fn two_threads_writing_lines_to_one_log_never_split_each_other() {
+        let path = std::env::temp_dir().join(format!("darner-preload-ui-lines-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let open = || std::fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+        let file = std::sync::Arc::new(Mutex::new(open()));
+        let writers: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|who| {
+                let file = file.clone();
+                std::thread::spawn(move || {
+                    for n in 0..500 {
+                        log_line(&file, &format!("{who} {n} {}", who.repeat(200)));
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let log = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(log.lines().count(), 1000);
+        for line in log.lines() {
+            let who = &line[..1];
+            assert!(line.ends_with(&who.repeat(200)), "{line}");
+        }
+    }
+
+    #[test]
+    fn bad_utf8_in_a_line_does_not_end_the_reading() {
+        let bytes: &[u8] = b"first\r\nbad \xff\xfe here\nlast, no newline";
+        let lines: Vec<String> = lossy_lines(bytes).collect();
+        assert_eq!(lines, ["first", "bad \u{fffd}\u{fffd} here", "last, no newline"]);
+        assert_eq!(lossy_lines(&b""[..]).count(), 0);
+        assert_eq!(lossy_lines(&b"\n\n"[..]).collect::<Vec<_>>(), ["", ""]);
+    }
+
+    #[test]
+    fn the_log_name_in_the_module_doc_has_the_pid() {
+        let source = include_str!("preload_ui.rs");
+        assert!(source.contains("darner-preload-<time>-<pid>.log"));
+        let old = ["darner-preload-<time>", ".log"].concat();
+        assert!(!source.contains(&old));
     }
 
     #[test]
