@@ -9,11 +9,20 @@
 //! (`report_unhandled`, which the runtime calls ahead of the title's own)
 //! and appended to the crash log, with the title's last debug output, which
 //! often states the reason. Panics of ours go to the crash log too.
+//!
+//! A report names the fault, the registers, the code in memory around the
+//! fault (read through the kernel, so an unreadable page leaves out only its
+//! part), the stack, and what the layer was doing at the time
+//! ([`note_at_crash`]: the pipeline creations running). Each report is one
+//! append to the crash log, so two threads' reports never interleave.
+//! (The fuller report, the code bytes and the single append are ported from
+//! Darner's darner-loader/src/crash.rs.)
 
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
     EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
+    NTSTATUS,
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -32,6 +41,22 @@ pub(crate) const MAX_FRAMES: usize = 40;
 
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// A line the crash report adds after the stack, from a part of the program the loader
+/// does not know (the pipelines being made: a driver's compiler that faults while making
+/// one is named only by its offset otherwise).
+static NOTE: std::sync::OnceLock<fn() -> String> = std::sync::OnceLock::new();
+
+/// Sets [`NOTE`]'s source, once. It runs on the crashing thread and must
+/// not wait on a lock (the crash may be inside it).
+pub fn note_at_crash(note: fn() -> String) {
+    let _ = NOTE.set(note);
+}
+
+/// The crash log, if [`log_crashes_to`] set one (for the logs zip).
+pub fn crash_log() -> Option<&'static std::path::Path> {
+    LOG.get().map(std::path::PathBuf::as_path)
+}
 
 /// Also appends every unhandled-exception report and panic to `file`, so a
 /// crash can be read after the console is gone.
@@ -59,14 +84,55 @@ pub fn log_crash(text: &str) {
 }
 
 fn append_to_log(text: &str) {
-    use std::io::Write;
     let Some(file) = LOG.get() else { return };
+    let _ = append_record(file, text);
+}
+
+fn append_record(file: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
-    if let Ok(mut f) = opened {
-        let _ = write!(f, "unix time {now}, process {}\n{text}\n", std::process::id());
+    let record = format!("unix time {now}, process {}\n{text}\n", std::process::id());
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
+    // Formatting directly into the file can append fragments separately.
+    // Use one append, with no lock to acquire from an exception handler.
+    // Under Wine, records that two threads append at the same time can
+    // interleave. There the file is locked for the write. The wait is
+    // bounded, and the record is written anyway if the lock never comes.
+    if on_wine() {
+        lock_briefly(&file);
+    }
+    if file.write(record.as_bytes())? == record.len() {
+        Ok(())
+    } else {
+        // Retrying a short write could put another report between its pieces.
+        Err(Error::new(ErrorKind::WriteZero, "incomplete crash record append"))
+    }
+}
+
+/// Whether this runs under Wine (its ntdll exports `wine_get_version`).
+fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll, which is always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+/// Takes the file's lock, trying for a bounded time: a thread that faulted
+/// while holding it lets it go when its handle closes. The lock goes with the
+/// handle.
+fn lock_briefly(file: &std::fs::File) {
+    for _ in 0..10_000 {
+        match file.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::yield_now(),
+            _ => return,
+        }
     }
 }
 
@@ -381,17 +447,57 @@ pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),
 /// but none past the end of `at`'s page: the next page may not be mapped.
 /// For an instruction the CPU refused, they name it (`0f 01 fd` is
-/// `rdpru`), which the address alone does not.
-///
-/// # Safety
-/// `at`'s page is readable.
-unsafe fn instruction_bytes(at: usize) -> String {
+/// `rdpru`), which the address alone does not. Read through the kernel: the
+/// page can become unreadable before the report is written.
+fn instruction_bytes(at: usize) -> Option<String> {
     let n = (0x1000 - (at & 0xfff)).min(15);
-    // SAFETY: `n` bytes from `at` stay inside its page, which the caller
-    // says is readable.
-    let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, n) };
-    let hex: Vec<_> = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    hex.join(" ")
+    let mut bytes = [0; 15];
+    if !read_memory(at as u64, &mut bytes[..n]) {
+        return None;
+    }
+    let hex: Vec<_> = bytes[..n].iter().map(|b| format!("{b:02x}")).collect();
+    Some(hex.join(" "))
+}
+
+/// The 32 bytes before `at` and the 16 from it, as hex with `|` at `at`; each part read on its
+/// own, so a page that cannot be read leaves out only its part (`??`). `None` if neither reads.
+fn code_around(at: usize) -> Option<String> {
+    let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+    let mut before = [0u8; 32];
+    let mut after = [0u8; 16];
+    let b = at.checked_sub(before.len()).is_some_and(|s| read_memory(s as u64, &mut before));
+    let a = read_memory(at as u64, &mut after);
+    if !a && !b {
+        return None;
+    }
+    let part = |ok: bool, bytes: &[u8]| if ok { hex(bytes) } else { "??".into() };
+    Some(format!("{} | {}", part(b, &before), part(a, &after)))
+}
+
+/// `buf.len()` bytes of this process from `at`, through the kernel, which
+/// refuses a page that cannot be read instead of faulting: whether all of
+/// them were read.
+fn read_memory(at: u64, buf: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut read = 0usize;
+    // SAFETY: a read into our own buffer of its length; the kernel checks
+    // the source.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), at as *const _, buf.as_mut_ptr().cast(), buf.len(), &mut read)
+    } != 0;
+    ok && read == buf.len()
+}
+
+/// The label for the instruction bytes a report gives for this exception,
+/// if it gives them: a refused instruction's, or a breakpoint's (an `int3`
+/// and what follows it tell an assertion from padding).
+fn faulting_instruction_label(code: NTSTATUS) -> Option<&'static str> {
+    match code {
+        EXCEPTION_ILLEGAL_INSTRUCTION | EXCEPTION_PRIV_INSTRUCTION => Some("code"),
+        EXCEPTION_BREAKPOINT => Some("breakpoint"),
+        _ => None,
+    }
 }
 
 /// MSVC's code for a C++ `throw`, and its magic first parameter.
@@ -455,9 +561,10 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     } else if code == CPP_EXCEPTION && record.NumberParameters >= 4 && p[0] == CPP_MAGIC {
         // SAFETY: a live MSVC throw.
         format!(" (C++ {} thrown)", unsafe { thrown(&p) })
-    } else if code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION {
-        // SAFETY: the CPU refused the instruction at `at`, so it fetched it.
-        format!(" (code {})", unsafe { instruction_bytes(at) })
+    } else if let Some(label) = faulting_instruction_label(code)
+        && let Some(bytes) = instruction_bytes(at)
+    {
+        format!(" ({label} {bytes})")
     } else {
         String::new()
     };
@@ -496,8 +603,18 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R14,
         context.R15
     ));
+    // The code as it is in memory around the fault, to hold against the file's bytes at that
+    // offset: a code byte that differs (a bad cached image, RAM or disk) shows here alone.
+    if let Some(code) = code_around(at) {
+        line(format!("  code in memory around the fault: {code}"));
+    }
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
+    }
+    // What the layer was doing (the pipelines being made), which the stack
+    // alone does not name inside a driver's compiler.
+    if let Some(note) = NOTE.get().map(|f| f()).filter(|n| !n.is_empty()) {
+        line(format!("  at the crash: {note}"));
     }
     // A breakpoint is a title assertion. One of them fires on a pointer
     // read from the thread's static block (the texture-request job's lists
@@ -570,6 +687,41 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
             context.Rip = unsafe { (rsp as *const u64).read() };
             context.Rsp += 8;
         } else {
+            // A function that keeps a frame register is unwound through it:
+            // RtlVirtualUnwind reads the stack at that register. Sampling a
+            // live thread, after a step taken by `rsp` above, the register
+            // can hold anything, and the read faulted inside ntdll. Stop
+            // where it does not point into this thread's stack.
+            // SAFETY: `entry` is the table entry the lookup gave for `image`;
+            // its unwind information lies in that image, the frame register
+            // in the low four bits of its fourth byte.
+            let frame_register = unsafe {
+                let info = image as usize + (*entry).Anonymous.UnwindInfoAddress as usize;
+                (info as *const u8).add(3).read() & 0x0F
+            };
+            if frame_register != 0 {
+                let value = match frame_register {
+                    1 => context.Rcx,
+                    2 => context.Rdx,
+                    3 => context.Rbx,
+                    4 => context.Rsp,
+                    5 => context.Rbp,
+                    6 => context.Rsi,
+                    7 => context.Rdi,
+                    8 => context.R8,
+                    9 => context.R9,
+                    10 => context.R10,
+                    11 => context.R11,
+                    12 => context.R12,
+                    13 => context.R13,
+                    14 => context.R14,
+                    15 => context.R15,
+                    _ => context.Rax,
+                } as usize;
+                if value < low || value >= high {
+                    break;
+                }
+            }
             let (mut data, mut frame) = (null_mut(), 0);
             // SAFETY: `entry` belongs to `image`; the context is our copy.
             unsafe {

@@ -609,6 +609,48 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
+/// The preset (model) the settings asked for ([`ask_preset`]): 0 NGX's own
+/// default, a preset's number (A 1 ... O 15), or [`PRESET_UNASKED`] for the
+/// start's ([`preset`]).
+static ASKED_PRESET: AtomicU32 = AtomicU32::new(PRESET_UNASKED);
+const PRESET_UNASKED: u32 = u32::MAX;
+
+/// Asks for a DLSS preset (model) by its number (`None`: the start's, from
+/// `LARP_DLSS_PRESET` or M), from any thread at any time: the DLSS feature
+/// is made again with it at the next upscaler dispatch. (Ported from Darner's
+/// `DARNER_DLSS_PRESET` and its F1 row, darner-gpu/src/streamline.rs.)
+pub fn ask_preset(preset: Option<u32>) {
+    let preset = preset.filter(|&p| p <= 15).unwrap_or(PRESET_UNASKED);
+    if ASKED_PRESET.swap(preset, Relaxed) != preset && preset != PRESET_UNASKED {
+        tracing::info!(preset = preset_name(preset), "DLSS: preset asked for; the feature is made again with it at the next dispatch");
+    }
+}
+
+/// The preset a feature made now gets: the one asked for, else the start's.
+fn preset_now(ngx: &Ngx) -> u32 {
+    match ASKED_PRESET.load(Relaxed) {
+        PRESET_UNASKED => ngx.preset,
+        asked => asked,
+    }
+}
+
+/// For the settings menu: the preset DLSS's feature was made with last, and
+/// whether a new one waits for the next dispatch.
+pub fn preset_status() -> String {
+    let Some(ngx) = ngx() else {
+        return "DLSS is not there.".to_owned();
+    };
+    let now = preset_now(ngx);
+    match MADE_PRESET.load(Relaxed) {
+        PRESET_UNASKED => format!("Preset {} at the first DLSS feature.", preset_name(now)),
+        made if made == now => format!("DLSS runs preset {}.", preset_name(made)),
+        made => format!("DLSS runs preset {}; {} at the next dispatch.", preset_name(made), preset_name(now)),
+    }
+}
+
+/// The preset of the last feature made.
+static MADE_PRESET: AtomicU32 = AtomicU32::new(PRESET_UNASKED);
+
 /// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
 fn preset() -> u32 {
     match std::env::var("LARP_DLSS_PRESET") {
@@ -628,6 +670,7 @@ fn preset() -> u32 {
 
 fn preset_name(preset: u32) -> String {
     match preset {
+        0 => "default (NGX's)".to_owned(),
         1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
         n => n.to_string(),
     }
@@ -770,6 +813,8 @@ struct Feature {
     /// Made to find the exposure itself (the context's flag, or a dispatch
     /// without an exposure texture).
     auto_exposure: bool,
+    /// The preset (model) it was made with ([`preset_now`]).
+    preset: u32,
 }
 
 impl Drop for Feature {
@@ -796,9 +841,9 @@ struct Context {
     max_upscale: [u32; 2],
     feature: Mutex<Option<Arc<Feature>>>,
     /// What the last feature that could not be made was asked for (render
-    /// and output size, auto exposure): not tried again as long as the
+    /// and output size, auto exposure, preset): not tried again as long as the
     /// title asks the same.
-    refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
+    refused: Mutex<Option<([u32; 2], [u32; 2], bool, u32)>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
 }
@@ -1129,6 +1174,7 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
+    let preset = preset_now(ngx);
     for hint in [
         c"DLSS.Hint.Render.Preset.DLAA",
         c"DLSS.Hint.Render.Preset.Quality",
@@ -1137,7 +1183,7 @@ fn make_feature(
         c"DLSS.Hint.Render.Preset.UltraPerformance",
         c"DLSS.Hint.Render.Preset.UltraQuality",
     ] {
-        map.set_u32(hint, ngx.preset);
+        map.set_u32(hint, preset);
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -1162,11 +1208,12 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = preset_name(preset),
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
-    Some(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure })
+    MADE_PRESET.store(preset, Relaxed);
+    Some(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure, preset })
 }
 
 /// A title resource's host copy, made readable as a draw's shader view is
@@ -1328,13 +1375,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
             // With no exposure texture the feature finds the exposure.
             let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+            let preset = preset_now(ngx);
             let fits = slot.as_ref().is_some_and(|f| {
-                f.output == upscale
+                f.preset == preset
+                    && f.output == upscale
                     && render[0] <= f.render[0]
                     && render[1] <= f.render[1]
                     && (f.auto_exposure || !auto_exposure)
             });
-            let asked = (wanted_render, upscale, auto_exposure);
+            let asked = (wanted_render, upscale, auto_exposure, preset);
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
             if fits {
                 (slot.clone(), None)

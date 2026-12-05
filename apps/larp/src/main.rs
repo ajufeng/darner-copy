@@ -14,6 +14,7 @@ mod pieces;
 mod run;
 mod shader;
 mod subrender;
+mod support;
 mod translate;
 
 use std::path::PathBuf;
@@ -126,6 +127,24 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// Put the logs for a report (the run's log, the crash logs) into one
+    /// zip in the data folder's `reports`, and show it in File Explorer.
+    ZipLogs,
+    /// Export the title's save into a zip in `Saves` beside the executable,
+    /// to send to another player.
+    ExportSave {
+        exe: PathBuf,
+        /// The zip's name (default: `save <date> <time>`).
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Import a save from `Saves` beside the executable at the next start
+    /// (the save it replaces is zipped first). Without a name, list them.
+    ImportSave {
+        exe: PathBuf,
+        /// The zip (or save folder) in `Saves` to import.
+        name: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -185,8 +204,13 @@ fn main() -> Result<()> {
             stream_budget,
             card_budget,
             title_args,
-        } => run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args),
+        } => run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
+            // Kept in a log file: the console that shows it closes with the start.
+            .inspect_err(|e| larp_hle::startup_error::record(&format!("{e:#}"), env!("CARGO_PKG_VERSION"))),
         Command::Config => show_config(),
+        Command::ZipLogs => support::zip_logs(),
+        Command::ExportSave { exe, name } => support::export_save(&exe, name.as_deref()),
+        Command::ImportSave { exe, name } => support::import_save(&exe, name.as_deref()),
     }
 }
 

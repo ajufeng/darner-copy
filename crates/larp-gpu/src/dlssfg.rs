@@ -281,6 +281,12 @@ fn asked() -> u32 {
     ASKED.load(Relaxed)
 }
 
+/// The frames asked for of DLSS as things stand (0: none, or FSR named as the generator):
+/// what `crate::mfg` goes by before the host device is made.
+pub(crate) fn asked_at_start() -> u32 {
+    if ASKED_GENERATOR.load(Relaxed) == 2 { 0 } else { asked() }
+}
+
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
@@ -477,6 +483,49 @@ static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 /// The inputs of the dispatch last submitted, until a present takes them.
 static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 
+/// Frame generation paused while a movie plays full screen ([`pause_in_movies`]; on unless
+/// the settings turn it off). Generated frames between a video's frames make its still
+/// letterbox edges and cuts flicker. A movie is a video frame decoded lately
+/// ([`video_frame`], from the video player's write-back hook) while the title's scene is not
+/// being upscaled ([`dispatched`]): a video on a screen in the world, with the world drawn
+/// around it, does not pause it. (Ported from Darner's movie gate, `DARNER_MOVIE_GATE`,
+/// darner-gpu/src/streamline.rs, with its scene check.)
+static PAUSE_IN_MOVIES: AtomicBool = AtomicBool::new(true);
+/// When a video frame was last decoded, and the title's scene last upscaled
+/// (`crate::host::now_ms`; 0: never).
+static VIDEO_AT_MS: AtomicU64 = AtomicU64::new(0);
+static SCENE_AT_MS: AtomicU64 = AtomicU64::new(0);
+/// How recent a video frame keeps frame generation paused, and how recent an upscaled scene
+/// keeps it going: a few frames at the slowest rates the title plays at.
+const MOVIE_HOLD_MS: u64 = 250;
+/// Whether the last present was paused for a movie (for the log's lines at a change).
+static IN_MOVIE: AtomicBool = AtomicBool::new(false);
+static MOVIE_PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+/// Pauses frame generation while a movie plays (`true`) or lets it go on (`false`), from any
+/// thread at any time.
+pub fn pause_in_movies(pause: bool) {
+    PAUSE_IN_MOVIES.store(pause, Relaxed);
+}
+
+/// The title's video player decoded a frame (its write-back of the frame's planes).
+pub fn video_frame() {
+    VIDEO_AT_MS.store(crate::host::now_ms().max(1), Relaxed);
+}
+
+/// Whether the present now shows a movie, with the pause on.
+fn movie_showing() -> bool {
+    if !PAUSE_IN_MOVIES.load(Relaxed) {
+        return false;
+    }
+    let now = crate::host::now_ms();
+    let lately = |at: &AtomicU64| {
+        let at = at.load(Relaxed);
+        at != 0 && now.saturating_sub(at) <= MOVIE_HOLD_MS
+    };
+    lately(&VIDEO_AT_MS) && !lately(&SCENE_AT_MS)
+}
+
 // Since the last report.
 /// By generator ([`Generator::index`]).
 static GENERATED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -561,6 +610,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    SCENE_AT_MS.store(crate::host::now_ms().max(1), Relaxed);
     if generated_each() == 0 {
         return;
     }
@@ -1397,6 +1447,18 @@ pub(crate) fn present(
     };
     if plain {
         return aside(p, &STEPPED_ASIDE);
+    }
+    // A movie: its frames as they are, nothing generated between them.
+    let movie = movie_showing();
+    if movie != IN_MOVIE.swap(movie, Relaxed) {
+        if movie {
+            tracing::info!("frame generation: paused while a movie plays");
+        } else {
+            tracing::info!(presents = MOVIE_PRESENTS.swap(0, Relaxed), "frame generation: on again after a movie");
+        }
+    }
+    if movie {
+        return aside(p, &MOVIE_PRESENTS);
     }
     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {

@@ -186,6 +186,23 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // One of the title's sizes, by its text (`2560x1440`).
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        // A preset's letter, its number, or `auto`/0 for NGX's own default.
+        Target::DlssPreset => match text.trim() {
+            t if t.eq_ignore_ascii_case("auto") => Some(0.0),
+            t if t.len() == 1 && t.as_bytes()[0].is_ascii_alphabetic() => {
+                let letter = t.as_bytes()[0].to_ascii_uppercase();
+                (b'A'..=b'O').contains(&letter).then(|| f64::from(letter - b'A' + 1))
+            }
+            t => t.parse::<u32>().ok().filter(|n| *n <= 15).map(f64::from),
+        },
+        // On or off, by the option's own texts or 1 and 0.
+        Target::MoviePause | Target::MfgUnlocker => match text.trim() {
+            "1" => Some(1.0),
+            "0" => Some(0.0),
+            t if t.eq_ignore_ascii_case("on") => Some(if s.target == Target::MoviePause { 0.0 } else { 1.0 }),
+            t if t.eq_ignore_ascii_case("off") => Some(if s.target == Target::MoviePause { 1.0 } else { 0.0 }),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
         // The levels down, 0 to 2, or one of the option's own values.
         Target::TextureDetail => match text.trim() {
             "0" => Some(0.0),
@@ -221,6 +238,9 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::DlssPreset => larp_gpu::dlss::ask_preset(value.map(|v| v as u32)),
+        Target::MoviePause => larp_gpu::dlssfg::pause_in_movies(value.is_none_or(|v| v != 0.0)),
+        Target::MfgUnlocker => larp_gpu::mfg::ask(value.is_some_and(|v| v != 0.0)),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -235,6 +255,9 @@ fn ours_status(target: Target) -> String {
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
+        Target::DlssPreset => larp_gpu::dlss::preset_status(),
+        Target::MoviePause => String::new(),
+        Target::MfgUnlocker => larp_gpu::mfg::status(),
         Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -520,7 +543,10 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => None,
+            | Target::TextureDetail
+            | Target::DlssPreset
+            | Target::MoviePause
+            | Target::MfgUnlocker => None,
         }
     }
 }
@@ -546,7 +572,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => {}
+            | Target::TextureDetail
+            | Target::DlssPreset
+            | Target::MoviePause
+            | Target::MfgUnlocker => {}
         }
     }
 }

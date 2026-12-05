@@ -47,6 +47,15 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// The DLSS preset (model) (`larp_gpu::dlss` `ask_preset`): 0 NGX's
+    /// own default, else the preset's number (A 1 ... O 15).
+    DlssPreset,
+    /// Whether frame generation pauses while a movie plays full screen
+    /// (`larp_gpu::dlssfg` `pause_in_movies`): 1 paused, 0 on.
+    MoviePause,
+    /// MFG Unlocker, a mod loaded at the start on a GeForce RTX 20 or 30
+    /// (`larp_gpu::mfg`): 1 on, 0 off.
+    MfgUnlocker,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -67,6 +76,9 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::DlssPreset => Some("M, or LARP_DLSS_PRESET"),
+            Target::MoviePause => Some("paused"),
+            Target::MfgUnlocker => Some("off"),
         }
     }
 
@@ -81,7 +93,10 @@ impl Target {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => false,
+            | Target::TextureDetail
+            | Target::DlssPreset
+            | Target::MoviePause
+            | Target::MfgUnlocker => false,
         }
     }
 }
@@ -274,6 +289,24 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_SHARPENING"),
     },
     Setting {
+        key: "dlss_preset",
+        page: Page::Picture,
+        label: "DLSS preset (model)",
+        about: "The model DLSS upscales with: the transformer presets J, K, L and M, the older E and F, or auto (NGX picks by the mode). Changed at the next frame. NVIDIA cards.",
+        target: Target::DlssPreset,
+        choices: &[
+            c("auto", 0.0),
+            c("e", 5.0),
+            c("f", 6.0),
+            c("j", 10.0),
+            c("k", 11.0),
+            c("l", 12.0),
+            c("m", 13.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_DLSS_PRESET"),
+    },
+    Setting {
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
@@ -292,6 +325,26 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("dlss", 1.0), c("fsr", 2.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "movie_frame_generation",
+        page: Page::Picture,
+        label: "Frame generation in movies",
+        about: "Paused: no pictures are generated while a movie plays full screen (they make its still borders and cuts flicker); a video on a screen in the world does not pause it.",
+        target: Target::MoviePause,
+        choices: &[c("paused", 1.0), c("on", 0.0)],
+        when: When::Now,
+        env: Some("LARP_MOVIE_FRAME_GENERATION"),
+    },
+    Setting {
+        key: "mfg_unlocker",
+        page: Page::Picture,
+        label: "MFG Unlocker (RTX 20/30)",
+        about: "Someone else's mod (MFG Unlocker, MFGUnlocker.dll in %LOCALAPPDATA%\\larp\\mfg-unlocker) that lets a GeForce RTX 20 or 30 run DLSS frame generation. Loaded at the start only on those cards with frame generation on. NVIDIA does not support it.",
+        target: Target::MfgUnlocker,
+        choices: SWITCH,
+        when: When::Start("the mod is loaded before the card's device is made"),
+        env: Some("LARP_MFG_UNLOCKER"),
     },
     Setting {
         key: "reflex",
