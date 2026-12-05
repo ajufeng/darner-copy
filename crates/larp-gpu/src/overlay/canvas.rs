@@ -15,6 +15,8 @@ pub type Rgb = (u8, u8, u8);
 /// The menu's face (Windows' own; GDI falls back to another where it is missing).
 const UI: &str = "Bahnschrift";
 const CJK: &str = "Microsoft YaHei UI";
+/// The stats panel's face (`super::stats`), as Darner's: numbers line up.
+const MONO: &str = "Consolas";
 
 /// The colours of the menu.
 pub mod theme {
@@ -36,6 +38,26 @@ pub mod theme {
     pub const TEXT: Rgb = (232, 226, 244);
     pub const LABEL: Rgb = (198, 190, 218);
     pub const MUTED: Rgb = (146, 136, 172);
+    /// Behind a graph of the stats panel, and the shadow under its text.
+    pub const GRAPH_BG: Rgb = (24, 18, 40);
+    pub const SHADOW: Rgb = (5, 3, 10);
+}
+
+/// `base` pixels at 100% at `pct` percent (Darner's `s`).
+pub(super) const fn s(base: u32, pct: u32) -> u32 {
+    (base * pct + 50) / 100
+}
+
+/// The height of a text of `base` pixels (at 100%) at `pct` percent: never
+/// under the smallest that still reads.
+pub(super) const fn text_px(base: u32, pct: u32) -> u32 {
+    let px = s(base, pct);
+    if px < SMALLEST { SMALLEST } else { px }
+}
+
+/// How far the shadow under a text lies at `pct` percent.
+pub(super) const fn shadow(pct: u32) -> i32 {
+    if pct < 220 { 1 } else { (pct / 110) as i32 }
 }
 
 /// The scale of the menu in percent for a picture `height` lines high: 100 at
@@ -182,8 +204,10 @@ fn installed(families: &[&str]) -> Vec<u16> {
 fn host_face(name: &'static str) -> &'static [u16] {
     static UI_FACE: OnceLock<Vec<u16>> = OnceLock::new();
     static CJK_FACE: OnceLock<Vec<u16>> = OnceLock::new();
+    static MONO_FACE: OnceLock<Vec<u16>> = OnceLock::new();
     match name {
         CJK => CJK_FACE.get_or_init(|| installed(&[CJK, "Microsoft YaHei"])),
+        MONO => MONO_FACE.get_or_init(|| installed(&[MONO, "Courier New", "Lucida Console"])),
         _ => UI_FACE.get_or_init(|| installed(&[UI, "Tahoma"])),
     }
 }
@@ -203,6 +227,15 @@ pub(super) struct Face {
 impl Face {
     pub(super) const fn ui(px: u32, bold: bool) -> Face {
         Face { name: UI, px, bold }
+    }
+
+    pub(super) const fn mono(px: u32, bold: bool) -> Face {
+        Face { name: MONO, px, bold }
+    }
+
+    /// Its height in pixels.
+    pub(super) const fn px(self) -> u32 {
+        self.px
     }
 
     fn for_text(self, text: &str) -> Face {
@@ -514,6 +547,37 @@ impl Canvas {
             });
         }
         w
+    }
+
+    /// Draws `text` with its upper left corner (or, with `from_right`, its
+    /// upper right) at `(x, y)`, over a shadow `shadow` pixels down and right
+    /// (none at 0).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn text_at(&mut self, x: i32, y: i32, text: &str, face: Face, color: Rgb, shadow: i32, from_right: bool) {
+        if text.is_empty() {
+            return;
+        }
+        let units = utf16(text);
+        let count = (units.len() - 1) as i32;
+        self.with_face(face.for_text(text), |hdc| {
+            // SAFETY: the count excludes the terminating NUL; room for the
+            // answer; GDI clips to the picture.
+            unsafe {
+                let x = if from_right {
+                    let mut size = GdiSize { cx: 0, cy: 0 };
+                    GetTextExtentPoint32W(hdc, units.as_ptr(), count, &mut size);
+                    x - size.cx
+                } else {
+                    x
+                };
+                if shadow > 0 {
+                    SetTextColor(hdc, colorref(theme::SHADOW));
+                    TextOutW(hdc, x + shadow, y + shadow, units.as_ptr(), count);
+                }
+                SetTextColor(hdc, colorref(color));
+                TextOutW(hdc, x, y, units.as_ptr(), count);
+            }
+        });
     }
 
     /// The picture as the overlay copies it: RGB, the top row first.

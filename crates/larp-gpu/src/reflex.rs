@@ -147,6 +147,15 @@ pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
 }
 
+/// The mode the driver runs now: none while it is off or refused (the
+/// stats panel's row, `crate::overlay::stats`).
+pub(crate) fn reading() -> Option<Mode> {
+    if !ACTIVE.load(Relaxed) || GIVEN.load(Relaxed) == Mode::Off as u8 {
+        return None;
+    }
+    Some(if GIVEN.load(Relaxed) == Mode::Boost as u8 { Mode::Boost } else { Mode::On })
+}
+
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
     let wanted = WANTED.load(Relaxed);

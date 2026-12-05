@@ -9,8 +9,8 @@
 //! kept textures / budget), what of the card's memory each of the layer's
 //! pools holds (`crate::hostmem`), and the host pipelines made and being
 //! made, and what limits the frame rate with the processor's use and the
-//! PC's free memory ([`limits`]). Toggled with F9 or F3 (`larp_hle`'s
-//! gameinput), shown from the start with `LARP_PERF_OVERLAY=1`. The
+//! PC's free memory ([`limits`]). Toggled with F9 (`larp_hle`'s gameinput;
+//! F3 is Darner's stats panel, [`super::stats`]), shown from the start with `LARP_PERF_OVERLAY=1`. The
 //! settings menu, in the middle, shows beside it.
 //!
 //! Hidden, a present reads one atomic here. Shown, each of the title's
@@ -21,8 +21,9 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-// Ported from Darner's stats panel (F3) and its "what limits FPS" advisor.
-mod limits;
+// Ported from Darner's stats panel and its "what limits FPS" advisor; the
+// stats panel itself (F3) reads them too (`super::stats`).
+pub(super) mod limits;
 
 /// Toggles of the panel so far, odd while it shows; [`UNREAD`] until the
 /// environment was read.

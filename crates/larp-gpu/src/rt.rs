@@ -191,6 +191,12 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
+/// Host ray tracing runs: its structures were made ready (the stats
+/// panel's row, `crate::overlay::stats`).
+pub(crate) fn hardware() -> bool {
+    matches!(READY.get(), Some(Some(_)))
+}
+
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
 /// `None` without the builder's hooks or below ray-tracing tier 1.1.
