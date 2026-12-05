@@ -157,6 +157,11 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
+    // Mouse and keyboard: the 1:1 aim and the vehicle camera's auto-centre
+    // (`larp_hle::mousehook`), then the button prompts the settings ask for
+    // (`larp_hle::prompts`; the settings file is read above).
+    larp_hle::mousehook::install(&hash, image.base());
+    larp_hle::prompts::install_for(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
     let late = LateDlls {
         host: resolver.host.clone(),

@@ -44,8 +44,8 @@ pub(super) struct Menu {
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; 2],
-    top: [usize; 2],
+    cursor: [usize; 3],
+    top: [usize; 3],
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default).
     edit: Option<usize>,
@@ -59,7 +59,7 @@ pub(super) struct Menu {
     note: Option<String>,
 }
 
-const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
+const PAGES: [Page; 3] = [Page::Picture, Page::Untested, Page::Controls];
 
 /// The options of page `page`, by index into the state's.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
@@ -275,8 +275,8 @@ fn show(s: &State) {
     let top = s.menu.top[page];
     let mut rows = Vec::new();
     let mut title = vec![span(1, "Settings", Tone::Heading)];
-    let mut column = 46;
-    for (i, name) in ["Picture", "Untested"].iter().enumerate() {
+    let mut column = 34;
+    for (i, name) in ["Picture", "Untested", "Controls"].iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
             format!("[{name}]")
@@ -291,6 +291,7 @@ fn show(s: &State) {
     let about_page = match PAGES[page] {
         Page::Picture => "Read in the title's code.",
         Page::Untested => "Read by the title; their effect on this host is not known.",
+        Page::Controls => "Mouse and keyboard; keys in bindings.ini beside the settings file.",
     };
     rows.push(row(
         Band::Plain,

@@ -32,6 +32,7 @@ pub(super) fn section(page: Page) -> &'static str {
     match page {
         Page::Picture => "picture",
         Page::Untested => "untested",
+        Page::Controls => "controls",
     }
 }
 
@@ -155,13 +156,16 @@ pub(super) fn default_text() -> String {
 ; reported in the log and ignored.
 ",
     );
-    for page in [Page::Picture, Page::Untested] {
+    for page in [Page::Picture, Page::Untested, Page::Controls] {
         out.push('\n');
         match page {
             Page::Picture => out.push_str("; Settings whose effect was read in the title's code.\n"),
             Page::Untested => out.push_str(
                 "; Untested: settings the title reads whose effect on this host is not known. Quality levels:\n\
                  ; low, medium, high, ultra.\n",
+            ),
+            Page::Controls => out.push_str(
+                "; The layer's mouse and keyboard options. The keys are in bindings.ini, beside this file.\n",
             ),
         }
         out.push_str(&format!("[{}]\n", section(page)));

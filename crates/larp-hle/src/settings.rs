@@ -193,6 +193,26 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // One of the option's own values, by its text or its number (the
+        // sensitivity also any multiple from 0.05 to 10; `mnk` and
+        // `mouse_and_keyboard` name the second controls).
+        Target::Input(input) => {
+            let t = text.trim();
+            let number = t.trim_end_matches(['x', 'X']).parse::<f64>().ok();
+            s.choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(t) || number == Some(c.value))
+                .map(|c| c.value)
+                .or_else(|| match input {
+                    larp_game::settings::Input::MouseSensitivity => number.filter(|v| (0.05..=10.0).contains(v)),
+                    larp_game::settings::Input::Controls
+                        if t.eq_ignore_ascii_case("mnk") || t.eq_ignore_ascii_case("mouse_and_keyboard") =>
+                    {
+                        Some(1.0)
+                    }
+                    _ => None,
+                })
+        }
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -221,6 +241,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::Input(input) => crate::modules::gameinput::mnk::set_option(input, value),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -235,6 +256,7 @@ fn ours_status(target: Target) -> String {
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
+        Target::Input(input) => crate::modules::gameinput::mnk::status(input),
         Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -520,7 +542,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => None,
+            | Target::TextureDetail
+            | Target::Input(_) => None,
         }
     }
 }
@@ -546,7 +569,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => {}
+            | Target::TextureDetail
+            | Target::Input(_) => {}
         }
     }
 }

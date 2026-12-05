@@ -51,6 +51,28 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// One of the layer's mouse and keyboard options
+    /// (`larp_hle::modules::gameinput::mnk`).
+    Input(Input),
+}
+
+/// The layer's mouse and keyboard options (ported from Darner's F1 menu:
+/// CONTROLS, the vehicle auto-centre, the mouse's sensitivity and the
+/// button prompts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Input {
+    /// 0 a gamepad (the keyboard's stand-in pad while none is connected),
+    /// 1 mouse and keyboard (`bindings.ini`, the mouse aims 1:1).
+    Controls,
+    /// The pictures the title's prompts show: 0 Xbox, 1 PlayStation, 2
+    /// keyboard keys.
+    Prompts,
+    /// The camera's return behind a vehicle: 0 off, 1 the title's.
+    VehicleAutoCentre,
+    /// The mouse's aim, as a multiple of the base sensitivity.
+    MouseSensitivity,
+    /// 0 mouse up looks up, 1 inverted.
+    MouseInvertY,
 }
 
 impl Target {
@@ -67,6 +89,11 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::Input(Input::Controls) => Some("gamepad"),
+            Target::Input(Input::Prompts) => Some("keys with mouse and keyboard, else Xbox"),
+            Target::Input(Input::VehicleAutoCentre) => Some("off with mouse and keyboard, else the title's"),
+            Target::Input(Input::MouseSensitivity) => Some("1x"),
+            Target::Input(Input::MouseInvertY) => Some("off"),
         }
     }
 
@@ -81,7 +108,8 @@ impl Target {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => false,
+            | Target::TextureDetail
+            | Target::Input(_) => false,
         }
     }
 }
@@ -131,6 +159,8 @@ pub enum Page {
     Picture,
     /// Fields the title reads whose effect on this host is not known.
     Untested,
+    /// The layer's mouse and keyboard options.
+    Controls,
 }
 
 /// One value offered: its text in the file and the menu, and the number
@@ -462,6 +492,66 @@ pub const SETTINGS: &[Setting] = &[
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
+    Setting {
+        key: "controls",
+        page: Page::Controls,
+        label: "Controls",
+        about: "Mouse and keyboard: the keys of bindings.ini (beside this file) press the pad, the mouse aims 1:1 and is held in the window (released in menus, on the map and with F10). Gamepad: pads, and the keyboard's own stand-in pad.",
+        target: Target::Input(Input::Controls),
+        choices: &[c("gamepad", 0.0), c("mouse and keyboard", 1.0)],
+        when: When::Now,
+        env: Some("LARP_CONTROLS"),
+    },
+    Setting {
+        key: "button_prompts",
+        page: Page::Controls,
+        label: "Button prompts",
+        about: "The pictures of the title's button prompts: its Xbox buttons, a PlayStation pad's symbols, or the keys bindings.ini binds.",
+        target: Target::Input(Input::Prompts),
+        choices: &[c("xbox", 0.0), c("playstation", 1.0), c("keys", 2.0)],
+        when: When::Start("the title reads its button pictures once"),
+        env: Some("LARP_PROMPTS"),
+    },
+    Setting {
+        key: "vehicle_auto_centre",
+        page: Page::Controls,
+        label: "Vehicle camera auto-centre",
+        about: "Whether the camera swings back behind a vehicle by itself. F8 switches it while playing with mouse and keyboard.",
+        target: Target::Input(Input::VehicleAutoCentre),
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_VEHICLE_AUTO_CENTRE"),
+    },
+    Setting {
+        key: "mouse_sensitivity",
+        page: Page::Controls,
+        label: "Mouse sensitivity",
+        about: "How far the camera turns per mouse count, as a multiple of the base (the native 1:1 aim). Without the aim hook, bindings.ini's Sensitivity line sets the stick instead.",
+        target: Target::Input(Input::MouseSensitivity),
+        choices: &[
+            c("0.25x", 0.25),
+            c("0.5x", 0.5),
+            c("0.75x", 0.75),
+            c("1x", 1.0),
+            c("1.25x", 1.25),
+            c("1.5x", 1.5),
+            c("2x", 2.0),
+            c("3x", 3.0),
+            c("4x", 4.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_MOUSE_SENS"),
+    },
+    Setting {
+        key: "mouse_invert_y",
+        page: Page::Controls,
+        label: "Invert mouse up/down",
+        about: "Mouse forward looks down.",
+        target: Target::Input(Input::MouseInvertY),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_MOUSE_INVERT_Y"),
+    },
     untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Now),
     untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
     untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
