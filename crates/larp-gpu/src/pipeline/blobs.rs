@@ -247,6 +247,28 @@ impl Drop for Call {
     }
 }
 
+/// For a crash report (the crashing thread runs it): the pipeline creations running, this
+/// thread's marked. Never waits on the list's lock (the crash may be inside it). Ported from
+/// Darner's darner-gpu/src/pipeline/library.rs.
+pub(crate) fn running_calls_at_crash() -> String {
+    let Ok(calls) = CALLS.try_lock() else {
+        return String::new();
+    };
+    let (me, now) = (crate::host::thread_id(), crate::host::now_us());
+    let mut text = String::new();
+    for (thread, what, name, since) in calls.iter() {
+        use std::fmt::Write;
+        let _ = write!(
+            text,
+            "{}pipeline {what} of {name} for {:.1} ms{}",
+            if text.is_empty() { "" } else { "; " },
+            now.saturating_sub(*since) as f64 / 1000.0,
+            if *thread == me { " (this thread)" } else { "" }
+        );
+    }
+    text
+}
+
 /// For the report when the host device is removed: the pipeline creations
 /// running at that moment.
 pub(crate) fn removal_note() -> String {

@@ -19,6 +19,10 @@ pub mod rainrange;
 pub mod runtime;
 pub mod settings;
 pub mod startup;
+pub mod log_zip;
+pub mod save_share;
+pub mod startup_error;
+pub mod zip;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

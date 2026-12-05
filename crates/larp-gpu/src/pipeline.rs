@@ -920,6 +920,12 @@ pub(crate) fn removal_note() -> String {
     blobs::removal_note()
 }
 
+/// For a crash report (`larp_loader::note_at_crash`): the pipeline
+/// creations running, this thread's marked (`blobs::running_calls_at_crash`).
+pub fn running_calls_at_crash() -> String {
+    blobs::running_calls_at_crash()
+}
+
 /// `dump` prints every thread's stack (`larp_loader::dump_stacks`); the
 /// stall observer calls it once a run, at its second report of a stall
 /// (`crate::stall`).

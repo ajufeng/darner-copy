@@ -2046,6 +2046,8 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
             present.push((plane as u32, buffer as usize));
         }
     }
+    // A video frame is shown: frame generation pauses while a movie plays full screen.
+    larp_hle::dlssfg::video_frame();
     larp_hle::texevents::video_written(pager_windows(), player as usize, set, &present);
     result
 }

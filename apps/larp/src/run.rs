@@ -77,6 +77,14 @@ pub fn run(
     larp_hle::modules::files::mount_at('G', title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     larp_hle::modules::files::mount_at('T', &temp);
+    // Save sharing (`larp export-save` / `larp import-save`): an import staged
+    // earlier is put in place before the title runs (not on a run that only binds).
+    if execute
+        && let Some(data) = storage.parent()
+        && let Some(line) = larp_hle::save_share::start(data, title_dir)
+    {
+        println!("saves          {line}");
+    }
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
     larp_hle::console::set(match console {
         Console::SeriesX => larp_hle::console::Console::SeriesX,
@@ -128,6 +136,8 @@ pub fn run(
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // A driver's compiler that faults while making a pipeline: the crash names the pipeline.
+    larp_loader::note_at_crash(larp_hle::modules::d3d12x::running_calls_at_crash);
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
