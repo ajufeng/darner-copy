@@ -782,6 +782,7 @@
     "preload.activity.opening": "正在打开已保存的管线库。",
     "preload.activity.saving": "正在保存管线库。这可能需要一分钟或更久。",
     "preload.activity.still_working": "仍在处理：已有 {0} 秒没有新的计数。大型管线需要一些时间。",
+    "preload.activity.stopping": "正在保存已完成的部分，然后停止。这可能需要一分钟。",
     "preload.description": "预编译完成后，游玩时可减少现场编译造成的卡顿。",
     "preload.explain.build": "再构建先前记录的管线，并为游戏加载阶段保存管线库，",
     "preload.explain.duration": "所需时间取决于硬件，主要是 CPU 性能。",

@@ -60,6 +60,12 @@ enum Activity {
     LockHeld,
 }
 
+/// How long the window waits for the preload to save and exit after asking it to stop
+/// (`DARNER_PRELOAD_SAVE_PARTIAL=1`, step 3), before it kills it. A save of the library
+/// takes seconds (1 to 2 GB) plus the pipelines in hand (seconds each); a kill in the middle
+/// of the write leaves the older library, so this is long.
+const STOP_WAIT: Duration = Duration::from_secs(60);
+
 /// A count standing still this long, with compiles going on, gets a note.
 const STILL_AFTER: Duration = Duration::from_secs(60);
 
@@ -102,6 +108,8 @@ static SAVED: AtomicBool = AtomicBool::new(false);
 static RESUME: Mutex<String> = Mutex::new(String::new());
 /// The preload's process ended by itself.
 static ENDED: AtomicBool = AtomicBool::new(false);
+/// When the preload was asked to stop and the window waits for it.
+static STOPPING: Mutex<Option<Instant>> = Mutex::new(None);
 /// 0: nothing chosen; 1: play now; 2: quit.
 static CHOICE: AtomicU8 = AtomicU8::new(0);
 /// The button under the pointer: 0 none, 1 play now, 2 quit.
@@ -119,9 +127,17 @@ fn send(control: Control) {
     }
 }
 
+/// Whether the preset and Pause buttons act: not while the preload is asked to stop (it
+/// opens its gate for the stop, so a limit or a pause would only confuse).
+fn buttons_work(stopping: bool) -> bool {
+    !stopping
+}
+
 /// A preset button or the pause button was pressed.
 fn control(what: Control) {
     match what {
+        // The stop is not a button: `try_graceful_stop` sends it.
+        Control::Stop => return,
         Control::Limit(p) => LOAD.store(p, Ordering::Relaxed),
         Control::Pause => PAUSED.store(true, Ordering::Relaxed),
         Control::Go => PAUSED.store(false, Ordering::Relaxed),
@@ -280,7 +296,8 @@ fn activity_line(p: &Progress, now: Instant) -> Option<String> {
 }
 
 /// The window's hint under the description: step 3's pipelines are written to the
-/// library only when it finishes, unless `DARNER_PRELOAD_SAVE_EVERY` saves them on the way.
+/// library only when it finishes, unless `DARNER_PRELOAD_SAVE_EVERY` or
+/// `DARNER_PRELOAD_SAVE_PARTIAL` saves them on the way.
 fn play_hint(p: &Progress, saves_on_the_way: bool) -> &'static str {
     if p.step == 3 && !saves_on_the_way { "preload.play_now_description_store" } else { "preload.play_now_description" }
 }
@@ -432,6 +449,46 @@ fn fit_path(text: &str, mut fits: impl FnMut(&str) -> bool) -> String {
     GAP.to_string()
 }
 
+/// Whether a choice is answered by asking the preload to stop (and waiting for its save)
+/// instead of killing it: the switch is on, step 3 is the one running (steps 1 and 2 make
+/// their pipelines in processes of their own, which only a kill ends, and lose nothing a
+/// save would keep), and the pipe to the preload is there.
+fn stops_gracefully(save_partial: bool, step: usize, has_pipe: bool) -> bool {
+    save_partial && step == 3 && has_pipe
+}
+
+/// Writes the stop line to `pipe` and closes it (the end of the pipe says stop too).
+fn ask_to_stop(mut pipe: impl Write) -> std::io::Result<()> {
+    writeln!(pipe, "{}", crate::warm::stop::STOP_LINE)?;
+    pipe.flush()
+}
+
+/// Asks the preload to stop when that is possible ([`stops_gracefully`]); true when it did,
+/// and the window then waits for it.
+fn try_graceful_stop() -> bool {
+    let mut pipe = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    if !stops_gracefully(crate::warm::save_partial_on(), progress().step, pipe.is_some()) {
+        return false;
+    }
+    let Some(pipe) = pipe.take() else { return false };
+    if ask_to_stop(pipe).is_err() {
+        // Nobody listens: the kill below.
+        return false;
+    }
+    *STOPPING.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    true
+}
+
+/// How long the stop has taken, while the window waits for it.
+fn stopping_for() -> Option<Duration> {
+    STOPPING.lock().unwrap_or_else(|e| e.into_inner()).map(|t| t.elapsed())
+}
+
+/// Whether the window has waited long enough for a stop (`waited` since the ask).
+fn stop_waited_out(waited: Duration) -> bool {
+    waited >= STOP_WAIT
+}
+
 /// Runs the preload of `folder` with `program` and shows its window until it ends or the
 /// player chooses. Without a window (none could be made) it runs to its end as before.
 pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
@@ -442,6 +499,7 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
     let controls = preload_gate::enabled();
     LOAD.store(preload_gate::start_percent(), Ordering::Relaxed);
     PAUSED.store(false, Ordering::Relaxed);
+    *STOPPING.lock().unwrap_or_else(|e| e.into_inner()) = None;
     // Its own log, for a player to attach; the start's log is the title's.
     let log = log_path();
     *LOG_PATH.lock().unwrap_or_else(|e| e.into_inner()) = log.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
@@ -456,6 +514,11 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
         command.stdin(Stdio::piped());
     }
     // stderr too: the log lines (`compile memory`, a save skipped) come there.
+    // The pipe is also the stop's (CONTROL). With `DARNER_PRELOAD_SAVE_PARTIAL=1` its stdin is a pipe: a line `stop` (or the pipe
+    // closing, this window gone) makes it finish the pipelines in hand, save and exit.
+    if crate::warm::save_partial_on() {
+        command.env(crate::warm::stop::LISTEN, "1").stdin(Stdio::piped());
+    }
     let child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
     let mut child = match child {
         Ok(child) => child,
@@ -494,8 +557,13 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
     });
     window::show();
     let choice = CHOICE.load(Ordering::Relaxed);
+    // Closing the pipe is a stop too, for a preload the window leaves in any other way.
+    *CONTROL.lock().unwrap_or_else(|e| e.into_inner()) = None;
     if choice != 0 && !ENDED.load(Ordering::Relaxed) {
-        // The preload makes pipelines in processes of its own: all of them go.
+        // Not ended by itself: it was asked to stop and did not in time (the wait is in the
+        // window), or it was not asked. The preload makes pipelines in processes of its own
+        // (steps 1 and 2): all of them go. (A job object would need the child suspended at
+        // its start to catch its children; `taskkill /T` is what was proven.)
         let _ = Command::new("taskkill")
             .args(["/PID", &child.id().to_string(), "/T", "/F"])
             .stdout(Stdio::null())
@@ -520,7 +588,7 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
 }
 
 mod window {
-    use super::{CHOICE, ENDED, HOVER, LOAD, Ordering, PAUSED, control, lines, preload_gate, progress};
+    use super::{CHOICE, ENDED, HOVER, LOAD, Ordering, PAUSED, control, lines, preload_gate, progress, stop_waited_out, stopping_for, try_graceful_stop};
     use crate::preload_gate::Control;
     use std::time::Instant;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -713,8 +781,11 @@ mod window {
     /// `dc` is a device context the size of the client area.
     unsafe fn paint(dc: HDC, client: &RECT) {
         let p = progress();
-        let (mut step, count, activity) = lines(&p, Instant::now());
-        let hint = super::play_hint(&p, crate::warm::save_every_from(std::env::var("DARNER_PRELOAD_SAVE_EVERY").ok().as_deref()).is_some());
+        let (mut step, count, mut activity) = lines(&p, Instant::now());
+        if super::stopping_for().is_some() {
+            activity = super::tr("preload.activity.stopping").to_owned();
+        }
+        let hint = super::play_hint(&p, crate::warm::save_every_from(std::env::var("DARNER_PRELOAD_SAVE_EVERY").ok().as_deref()).is_some() || crate::warm::save_partial_on());
         let log = super::LOG_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let resume = super::RESUME.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if !resume.is_empty() {
@@ -775,6 +846,26 @@ mod window {
         }
     }
 
+    /// A choice: Play now or Quit. The window goes at once, unless the preload is asked to
+    /// stop and save (it then stays, saying so, until the preload ended or the wait is over).
+    /// A second choice while it waits changes nothing.
+    ///
+    /// # Safety
+    /// `hwnd` is this window.
+    unsafe fn choose(hwnd: HWND, choice: u8) {
+        if stopping_for().is_some() {
+            return;
+        }
+        CHOICE.store(choice, Ordering::Relaxed);
+        if !ENDED.load(Ordering::Relaxed) && try_graceful_stop() {
+            // SAFETY: a plain repaint of this window.
+            unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+        } else {
+            // SAFETY: as the caller says.
+            unsafe { DestroyWindow(hwnd) };
+        }
+    }
+
     unsafe extern "system" fn proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         let point = || ((lparam & 0xFFFF) as i16 as i32, (lparam >> 16 & 0xFFFF) as i16 as i32);
         unsafe {
@@ -798,7 +889,7 @@ mod window {
                     return 0;
                 }
                 WM_TIMER => {
-                    if ENDED.load(Ordering::Relaxed) {
+                    if ENDED.load(Ordering::Relaxed) || stopping_for().is_some_and(stop_waited_out) {
                         DestroyWindow(hwnd);
                     } else {
                         InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -817,23 +908,22 @@ mod window {
                     let (x, y) = point();
                     let pressed = button_at(x, y);
                     if pressed >= 3 {
-                        // A load preset or pause: the window stays.
-                        pressed_control(pressed);
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        // A load preset or pause: the window stays (and does nothing while stopping).
+                        if super::buttons_work(stopping_for().is_some()) {
+                            pressed_control(pressed);
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
                     } else if pressed != 0 {
-                        CHOICE.store(pressed, Ordering::Relaxed);
-                        DestroyWindow(hwnd);
+                        choose(hwnd, pressed);
                     }
                     return 0;
                 }
                 WM_KEYDOWN if wparam == VK_RETURN => {
-                    CHOICE.store(1, Ordering::Relaxed);
-                    DestroyWindow(hwnd);
+                    choose(hwnd, 1);
                     return 0;
                 }
                 WM_CLOSE => {
-                    CHOICE.store(2, Ordering::Relaxed);
-                    DestroyWindow(hwnd);
+                    choose(hwnd, 2);
                     return 0;
                 }
                 WM_DESTROY => {
@@ -1028,6 +1118,23 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_pass_is_not_read_as_a_finished_one() {
+        let line = crate::warm::final_line(true, 120, 5595, 40.0);
+        assert!(!saved_line(&line));
+        let p = after(&["into the pipeline library: 5595 pipelines (loading and slow ones), 8 threads", "100 of 5595 in the library, 30 s", &line]);
+        assert_eq!((p.step, p.done, p.total), (3, 100, 5595), "the stop line moves nothing");
+        // the finished pass's line is read as before
+        assert!(saved_line(&crate::warm::final_line(false, 5595, 5595, 212.0)));
+    }
+
+    #[test]
+    fn the_stop_is_a_control_line_and_the_buttons_wait_while_it_is_asked() {
+        assert_eq!(crate::preload_gate::Control::Stop.line(), crate::warm::stop::STOP_LINE);
+        assert!(!buttons_work(true));
+        assert!(buttons_work(false));
+    }
+
+    #[test]
     fn a_file_start_line_with_no_shaders_yet_moves_the_window_to_step_one() {
         let line = crate::translate::progress_line(0, (19, 35, 1_000, 3_760), 9.0);
         let p = after(&[&line]);
@@ -1104,6 +1211,12 @@ mod tests {
         // an opening line first (the preload can say it before the count line): step 3
         let p = after(&["opening the pipeline library"]);
         assert_eq!((p.step, p.activity), (3, Activity::Opening));
+        // DARNER_PRELOAD_SAVE_PARTIAL: opening first, its own lines, then the count of those left
+        let skipped = "DARNER_PRELOAD_SAVE_PARTIAL: 500 pipelines are in the library an earlier preload saved, 322 left to make";
+        let other = "DARNER_PRELOAD_SAVE_PARTIAL: library-progress.txt is for another library, translator, driver or card; making them all";
+        let left = "into the pipeline library: 322 pipelines (loading and slow ones), 8 threads";
+        let p = after(&["opening the pipeline library", skipped, other, left]);
+        assert_eq!((p.step, p.done, p.total, p.activity), (3, 0, 322, Activity::Opening));
     }
 
     #[test]
@@ -1119,6 +1232,27 @@ mod tests {
         p.changed = ago(59);
         assert_eq!(activity_line(&p, now).unwrap(), "Making pipelines. A slow one can take seconds.");
         assert_eq!(activity_line(&Progress::NEW, now), None);
+    }
+
+    #[test]
+    fn only_step_three_with_the_switch_and_a_pipe_stops_gracefully_else_it_is_killed_as_before() {
+        assert!(stops_gracefully(true, 3, true));
+        // switch off: the hard kill, as on main
+        assert!(!stops_gracefully(false, 3, true));
+        // steps 1 and 2 have processes of their own that only a kill ends
+        assert!(!stops_gracefully(true, 2, true));
+        assert!(!stops_gracefully(true, 0, true));
+        // no pipe (the preload could not be given one)
+        assert!(!stops_gracefully(true, 3, false));
+    }
+
+    #[test]
+    fn the_stop_is_one_line_and_the_wait_is_bounded() {
+        let mut sent = Vec::new();
+        ask_to_stop(&mut sent).unwrap();
+        assert_eq!(sent, b"stop\n");
+        assert!(!stop_waited_out(STOP_WAIT - Duration::from_secs(1)));
+        assert!(stop_waited_out(STOP_WAIT));
     }
 
     #[test]

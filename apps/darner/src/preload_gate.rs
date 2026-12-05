@@ -42,6 +42,8 @@ pub(crate) enum Control {
     Pause,
     /// `go`: carry on.
     Go,
+    /// `stop`: finish the work in hand, save and end (`DARNER_PRELOAD_SAVE_PARTIAL=1`); the gate opens.
+    Stop,
 }
 
 impl Control {
@@ -51,6 +53,7 @@ impl Control {
             Control::Limit(p) => format!("limit {p}"),
             Control::Pause => "pause".into(),
             Control::Go => "go".into(),
+            Control::Stop => "stop".into(),
         }
     }
 
@@ -61,6 +64,7 @@ impl Control {
         let control = match command {
             "pause" => Control::Pause,
             "go" => Control::Go,
+            "stop" => Control::Stop,
             "limit" => Control::Limit(percent(words.next()?)?),
             _ => return None,
         };
@@ -91,6 +95,8 @@ pub(crate) struct Gate {
     paused: AtomicBool,
     /// Permits out now.
     running: AtomicUsize,
+    /// A stop was asked for: nothing is parked any more.
+    stopped: AtomicBool,
 }
 
 /// One operation's permit: held while it runs, given back on drop.
@@ -107,7 +113,7 @@ impl Drop for Turn<'_> {
 
 impl Gate {
     pub(crate) const fn new() -> Self {
-        Gate { percent: AtomicUsize::new(100), paused: AtomicBool::new(false), running: AtomicUsize::new(0) }
+        Gate { percent: AtomicUsize::new(100), paused: AtomicBool::new(false), running: AtomicUsize::new(0), stopped: AtomicBool::new(false) }
     }
 
     pub(crate) fn apply(&self, control: Control) {
@@ -115,11 +121,20 @@ impl Gate {
             Control::Limit(p) => self.percent.store(p.clamp(1, 100), Ordering::Relaxed),
             Control::Pause => self.paused.store(true, Ordering::Relaxed),
             Control::Go => self.paused.store(false, Ordering::Relaxed),
+            Control::Stop => {
+                self.stopped.store(true, Ordering::Relaxed);
+                self.paused.store(false, Ordering::Relaxed);
+            }
         }
     }
 
     /// Takes a permit if one is free now (not paused, fewer than the limit of `threads` out).
+    /// A stopped gate (`stop` asked for) hands one out at once: nothing is parked any more.
     fn try_enter(&self, threads: usize) -> Option<Turn<'_>> {
+        if self.stopped.load(Ordering::Relaxed) {
+            self.running.fetch_add(1, Ordering::AcqRel);
+            return Some(Turn(Some(self)));
+        }
         if self.paused.load(Ordering::Relaxed) {
             return None;
         }
@@ -163,13 +178,28 @@ pub(crate) fn wait_turn(threads: usize) -> Turn<'static> {
 }
 
 /// Reads the control lines from `input` until it ends; each one understood is applied to `gate`.
-fn listen_to(gate: &Gate, input: impl BufRead) {
+/// `on_stop` is `Some` when this process was started to listen for the window's stop
+/// (`DARNER_PRELOAD_SAVE_PARTIAL=1`, `warm::stop::listening`): a `stop` line and the end of the
+/// input (the window gone) both call it, and the reader ends. It is the one reader of stdin;
+/// without it the end of the input changes nothing.
+fn listen_to(gate: &Gate, input: impl BufRead, on_stop: Option<&dyn Fn()>) {
     for line in input.lines().map_while(Result::ok) {
         if let Some(control) = Control::parse(&line) {
             gate.apply(control);
+            if control == Control::Stop {
+                if let Some(stop) = on_stop {
+                    stop();
+                }
+                return;
+            }
         }
     }
-    // The end of the input (the window went away without a word): carry on as it was.
+    // The end of the input (the window went away without a word): carry on as it was, unless
+    // this process listens for a stop, where the pipe closing is one.
+    if let Some(stop) = on_stop {
+        gate.apply(Control::Stop);
+        stop();
+    }
 }
 
 /// `darner preload` calls it first: sets the start preset and starts reading stdin, when
@@ -180,7 +210,8 @@ pub(crate) fn start() {
     }
     GATE.apply(Control::Limit(start_percent()));
     let spawned = std::thread::Builder::new().name("darner-preload-controls".into()).spawn(|| {
-        listen_to(&GATE, std::io::stdin().lock());
+        let stop = || crate::warm::stop::request();
+        listen_to(&GATE, std::io::stdin().lock(), crate::warm::stop::listening().then_some(&stop as &dyn Fn()));
     });
     if let Err(e) = spawned {
         println!("(The preload's controls could not start: {e}. It runs without them.)");
@@ -198,10 +229,10 @@ mod tests {
         assert_eq!(Control::parse("limit 500"), Some(Control::Limit(100)));
         assert_eq!(Control::parse("pause"), Some(Control::Pause));
         assert_eq!(Control::parse("go"), Some(Control::Go));
-        for bad in ["", "limit", "limit 0", "limit x", "limit 5 6", "pause now", "stop", "LIMIT 5"] {
+        for bad in ["", "limit", "limit 0", "limit x", "limit 5 6", "pause now", "stop now", "LIMIT 5"] {
             assert_eq!(Control::parse(bad), None, "{bad:?}");
         }
-        for c in [Control::Limit(80), Control::Pause, Control::Go] {
+        for c in [Control::Limit(80), Control::Pause, Control::Go, Control::Stop] {
             assert_eq!(Control::parse(&c.line()), Some(c));
         }
     }
@@ -307,14 +338,35 @@ mod tests {
     #[test]
     fn the_listener_applies_what_it_understands_and_ignores_the_rest() {
         let gate = Gate::new();
-        listen_to(&gate, &b"limit 10\nnonsense\npause\n\nlimit 80\ngo\n"[..]);
+        listen_to(&gate, &b"limit 10\nnonsense\npause\n\nlimit 80\ngo\n"[..], None);
         assert!(!gate.paused.load(Ordering::Relaxed));
         assert_eq!(gate.percent.load(Ordering::Relaxed), 80);
         // Ending in a pause stays paused: the end of the input changes nothing.
-        listen_to(&gate, &b"pause\n"[..]);
+        listen_to(&gate, &b"pause\n"[..], None);
         assert!(gate.try_enter(4).is_none());
-        listen_to(&gate, &b""[..]);
+        listen_to(&gate, &b""[..], None);
         assert!(gate.try_enter(4).is_none());
+    }
+
+    #[test]
+    fn a_stop_line_opens_the_gate_and_calls_the_stop_and_the_end_of_input_does_too_when_listening() {
+        use std::cell::Cell;
+        let gate = Gate::new();
+        let calls = Cell::new(0);
+        let stop = || calls.set(calls.get() + 1);
+        listen_to(&gate, &b"pause\nlimit 10\nstop\npause\n"[..], Some(&stop));
+        assert_eq!(calls.get(), 1, "the reader ended at the stop line");
+        assert!(gate.try_enter(4).is_some(), "a stopped gate parks nothing, paused or limited");
+        let gate = Gate::new();
+        listen_to(&gate, &b"pause\n"[..], Some(&stop));
+        assert_eq!(calls.get(), 2, "the pipe closing is a stop");
+        assert!(gate.try_enter(4).is_some());
+        // Not listening: a stop line still opens the gate, the end of the input is nothing.
+        let gate = Gate::new();
+        listen_to(&gate, &b"pause\n"[..], None);
+        assert!(gate.try_enter(4).is_none());
+        assert_eq!(Control::parse("stop"), Some(Control::Stop));
+        assert_eq!(Control::Stop.line(), crate::warm::stop::STOP_LINE);
     }
 
     #[test]

@@ -797,6 +797,7 @@
     "preload.activity.opening": "Opening the saved pipeline library.",
     "preload.activity.saving": "Saving the pipeline library. This can take a minute or more.",
     "preload.activity.still_working": "Still working: no new count for {0} s. Large pipelines take a while.",
+    "preload.activity.stopping": "Saving what is done, then stopping. This can take a minute.",
     "preload.description": "Built once, so the game does not stop to make them while you play.",
     "preload.explain.build": "made in earlier runs are built, and those it needs while loading are stored where it loads",
     "preload.explain.duration": "This takes a while, and possibly a long time, depending on your hardware (CPU above all).",
