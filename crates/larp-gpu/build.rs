@@ -10,6 +10,9 @@ fn main() {
         .cpp(true)
         .std("c++17")
         .include("d3d12ma")
+        // A game folder's older MSVCP140 (14.29) has no constexpr mutex
+        // constructor: std::mutex::lock faults at MSVCP140+0x12f70.
+        .define("_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR", None)
         .file("d3d12ma/D3D12MemAlloc.cpp")
         .file("d3d12ma/shim.cpp")
         .warnings(false)
