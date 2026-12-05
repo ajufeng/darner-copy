@@ -840,20 +840,25 @@ pub(crate) fn record_preload() {
     if darner_core::folders::cache_named() {
         return;
     }
+    // A preload the window asked to stop is not a finished one: no mark (Test-only; a stop only
+    // happens with DARNER_PRELOAD_SAVE_PARTIAL=1).
+    if crate::warm::stop::requested() {
+        return;
+    }
     let (Ok(home), Ok(program)) = (home(), std::env::current_exe()) else { return };
-    // The mark the window waits for, chosen as `prepare` chooses it: by content under
-    // DARNER_WARM_SHARED=1, else by
-    // this exe's bytes. `prepare` puts the start's settings in the environment, so the
-    // window's `darner preload` reads the same switches.
-    let on = |name: &str| std::env::var(name).is_ok_and(|v| v == "1");
-    let mark = if on("DARNER_WARM_SHARED") {
-        shared_mark(&home)
-    } else {
-        mark_path(&home, &program)
-    };
-    if let Some(mark) = mark {
+    // The mark the window waits for, chosen as `prepare` chooses it: `content_mark` from the
+    // start's settings (`prepare` puts them in the environment, so the window's `darner preload`
+    // reads the same switches), else by this exe's bytes.
+    let settings: BTreeMap<String, String> =
+        ["DARNER_WARM_SHARED", "DARNER_PRELOAD_MARK_BY_PATH"].into_iter().filter_map(|k| std::env::var(k).ok().map(|v| (k.to_owned(), v))).collect();
+    if let Some(mark) = preload_record_mark(&settings, &home, &program) {
         write_mark(&mark);
     }
+}
+
+/// The mark `record_preload` writes: what `prepare` waits for ([`preload_mark_for`] of [`content_mark`]).
+fn preload_record_mark(s: &BTreeMap<String, String>, home: &Path, program: &Path) -> Option<PathBuf> {
+    preload_mark_for(content_mark(s, home, program), home, program)
 }
 
 /// `path` without the verbatim prefix `fs::canonicalize` gives it on Windows:
@@ -3399,6 +3404,17 @@ mod tests {
         let both = BTreeMap::from([("DARNER_WARM_SHARED".to_owned(), "1".to_owned()), ("DARNER_PRELOAD_MARK_BY_PATH".to_owned(), "1".to_owned())]);
         assert_eq!(content_mark(&both, home, exe), shared_mark(home));
         assert_eq!(content_mark(&set("DARNER_PRELOAD_MARK_BY_PATH"), home, exe), path_mark(home, exe));
+    }
+
+    #[test]
+    fn a_recorded_preload_takes_the_mark_the_start_waits_for() {
+        let home = Path::new("h");
+        let exe = Path::new("darner.exe");
+        let by = |k: &str| BTreeMap::from([(k.to_owned(), "1".to_owned())]);
+        assert_eq!(preload_record_mark(&by("DARNER_WARM_SHARED"), home, exe), shared_mark(home));
+        assert_eq!(preload_record_mark(&by("DARNER_PRELOAD_MARK_BY_PATH"), home, exe), path_mark(home, exe));
+        // No switch: the mark by the exe's bytes (none here, there is no such file).
+        assert_eq!(preload_record_mark(&BTreeMap::new(), home, exe), mark_path(home, exe));
     }
 
     #[test]
