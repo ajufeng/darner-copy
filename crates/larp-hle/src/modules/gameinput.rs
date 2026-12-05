@@ -1,6 +1,7 @@
 //! `gameinput.dll`: input devices from the host. Gamepads (host slots 0-3)
 //! come from SDL3 when its DLL is there and starts (`sdl`: XInput's pads
-//! and the DualShock 4 and DualSense too), else from XInput (`host`);
+//! and the DualShock 4 and DualSense too), else from XInput and HID read
+//! straight (`pads`: DualSense, DualShock 4, Stadia and other HID pads);
 //! while none is connected, the keyboard drives one
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
@@ -24,9 +25,18 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod generic;
+mod pads;
+mod playstation;
+mod ps5_rumble;
+mod ps5_trigger;
 mod script;
 mod sdl;
+mod stadia;
 mod stats;
+mod vehicle_notch;
+
+pub(crate) use pads::stop_rumble;
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -397,8 +407,9 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency.
-            rumble_motors: if index < PADS { 0x3 } else { 0 },
+            // Low and high frequency, and the triggers' while the
+            // DualSense trigger effects are on.
+            rumble_motors: if index < PADS { pads::rumble_motors() } else { 0 },
             ..Default::default()
         };
         Device {
@@ -758,14 +769,21 @@ impl State {
     }
 }
 
-/// The host's input: pads from SDL when it starts, else from XInput; the
-/// keyboard either way.
+/// The host's input: pads from SDL when it starts (not with `LARP_SDL=0`),
+/// else from XInput and HID (`pads`); the keyboard either way.
 fn host() -> Box<dyn Source> {
+    // The DualSense effect hooks, should the title image not have been
+    // known when the module was made.
+    pads::install_hooks();
+    if std::env::var_os("LARP_SDL").is_some_and(|v| v == "0") {
+        tracing::info!("host pads: SDL not asked (LARP_SDL=0)");
+        return Box::new(pads::Native::new());
+    }
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {
-            tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
-            Box::new(host::Host::default())
+            tracing::info!("host pads: no SDL, read natively: {why}");
+            Box::new(pads::Native::new())
         }
     }
 }
@@ -1176,21 +1194,21 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: trigger motors are dropped. XInput has none; SDL drives them
-// (`SDL_RumbleGamepadTriggers`) on pads that have them, and is not asked to.
-// The title sends trigger levels in slot 0x50.
+// The title sends trigger levels in slot 0x50: they become DualSense trigger
+// vibration while its trigger effects are on (`pads`), else are dropped.
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
     if device.index >= PADS {
         return;
     }
-    let [low, high, ..] = if params.is_null() {
+    let [low, high, left_trigger, right_trigger] = if params.is_null() {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
+    pads::set_trigger_levels(left_trigger, right_trigger);
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
     // the rumble thread, which sets the newest on the host. The title calls
@@ -1332,6 +1350,8 @@ static READING: Table<25> = Table([
 ]);
 
 pub(crate) fn module() -> HleModule {
+    // Before the title runs: its pad effect table and vehicle trigger call.
+    pads::install_hooks();
     HleModule {
         name: "gameinput",
         dlls: &["gameinput.dll"],
