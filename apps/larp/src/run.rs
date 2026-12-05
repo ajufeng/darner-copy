@@ -98,6 +98,9 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // The movie player's exports go through the intro movie skip's wrappers
+    // (`skip_intro_movies`, read at the first movie).
+    let with_dlls = larp_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -151,6 +154,8 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    // The player's screen effect patches (`no_aim_vignette`, `no_lens_flare`).
+    crate::effects::install(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -169,6 +174,21 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // The screen stays on while the title runs: a pad's input never reaches
+    // the system's activity timer, so the power plan's display timeout would
+    // turn the picture off with the pad in hand (`LARP_KEEP_AWAKE=0`: leave
+    // it to the power plan). Held until the title's main thread ends.
+    let _awake = if larp_hle::awake::asked() {
+        let held = larp_hle::awake::hold();
+        match held {
+            Some(_) => println!("display        the screen stays on while the title runs"),
+            None => println!("display        the screen could not be held on: the power plan's timeouts apply"),
+        }
+        held
+    } else {
+        println!("display        the power plan's own screen timeout (LARP_KEEP_AWAKE=0)");
+        None
+    };
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
@@ -344,6 +364,7 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
+                let resolver = larp_hle::modules::bink::SkipMovies { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",

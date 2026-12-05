@@ -154,7 +154,8 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         module
     };
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
-        return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
+        let found = host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
+        return bink_lookup(module, name, found);
     };
     // Values below 0x10000 are ordinals; we export by name only. A miss
     // fails as the host's does, with the last error set.
@@ -177,6 +178,22 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
             std::ptr::null_mut()
         }
     }
+}
+
+/// A movie player export the title looks up by name in a title image (its
+/// Bink DLL) goes through the movie skip's wrapper (`super::bink`), as the
+/// imports bound at load do.
+fn bink_lookup(module: *mut c_void, name: *const u8, found: *mut c_void) -> *mut c_void {
+    if found.is_null() || module.is_null() || (name as usize) < 0x1_0000 {
+        return found;
+    }
+    let Some(path) = runtime::image_path(module as usize) else {
+        return found;
+    };
+    let Some(file) = path.file_name().map(|f| f.to_string_lossy().into_owned()) else {
+        return found;
+    };
+    super::bink::wrap(&file, &narrow(name), found as usize) as *mut c_void
 }
 
 /// What a host module's `name` (or ordinal) is bound to at import binding

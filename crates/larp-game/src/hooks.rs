@@ -1083,6 +1083,41 @@ pub struct Speech {
     pub prepare_with_dsp: Function,
 }
 
+/// Bytes of title code at an offset in the image: compared before a patch
+/// writes over them.
+#[derive(Debug, Clone, Copy)]
+pub struct Code {
+    pub rva: usize,
+    pub bytes: &'static [u8],
+}
+
+/// Two screen effects a player may leave out, by patches of the title's
+/// code placed before it runs (`apps/larp` `effects.rs`; ported from
+/// Darner's `vi_patch.rs`, after ZiZc3's VI-Patch).
+#[derive(Debug, Clone, Copy)]
+pub struct Effects {
+    /// In the function that applies the exposure spot meter's modifiers by
+    /// the camera's state: `cmp byte [rip+...], 1 ; jne +27h`, ahead of
+    /// `SPOTMETER_aiming`'s block (a black vignette and a moved metering
+    /// spot while aiming). Its last two bytes are the `jne`, made `jmp`.
+    pub aim_vignette: Code,
+    /// The same for `SPOTMETER_fast` (moving fast): `test al, 40h ; sete
+    /// cl ; or cl, bl ; test cl, 1 ; jne +43h`.
+    pub fast_vignette: Code,
+    /// In the frame's post-effect modifiers: the call of performance
+    /// mode's modifiers (one argument, rcx). Made to call ours, which calls
+    /// it and then applies [`Effects::lens_flares_min`] at full strength.
+    pub lens_flare_call: CallSite,
+    /// `fx_modifier_find(set, hash) -> modifier` (null if none).
+    pub find_modifier: usize,
+    /// `fx_modifier_apply(modifier, strength: f32 in xmm1, r8d -1)`.
+    pub apply_modifier: usize,
+    /// The modifier set (an object in the image).
+    pub modifier_set: usize,
+    /// joaat("photomode_lensflaresmin"): `postfx_lens_flares_intensity` 0.
+    pub lens_flares_min: u32,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1164,6 +1199,8 @@ pub struct Hooks {
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
+    /// The aim vignette and the lens flare, for players who leave them out.
+    pub effects: Option<Effects>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1840,6 +1877,19 @@ const HOOKS: &[Hooks] = &[Hooks {
         line_play: Function { rva: 0x1AA_9BB0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
         prepare_sound: Function { rva: 0x2A9_B810, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
         prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
+    }),
+    effects: Some(Effects {
+        aim_vignette: Code { rva: 0x49_6AAF, bytes: &[0x80, 0x3D, 0xF6, 0x0F, 0x70, 0x07, 0x01, 0x75, 0x27] },
+        fast_vignette: Code {
+            rva: 0x49_6B47,
+            bytes: &[0xA8, 0x40, 0x0F, 0x94, 0xC1, 0x08, 0xD9, 0xF6, 0xC1, 0x01, 0x75, 0x43],
+        },
+        // After `mov rcx, [rip+...]` at +0x494DC4: `call +0x494EB0`.
+        lens_flare_call: CallSite { rva: 0x49_4DCB, bytes: [0xE8, 0xE0, 0x00, 0x00, 0x00] },
+        find_modifier: 0x49_4D20,
+        apply_modifier: 0x52A_9890,
+        modifier_set: 0xAB4_68C0,
+        lens_flares_min: 0x17E9_AD94,
     }),
 }];
 

@@ -6,10 +6,13 @@
 mod agility;
 mod census;
 mod copyback;
+mod effects;
+mod folders;
 mod heap_events;
 mod hooks;
 mod inspect;
 mod mips;
+mod nvprofile;
 mod pieces;
 mod run;
 mod shader;
@@ -126,6 +129,34 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// Pick where the saves and settings (data) and the shader caches
+    /// (cache) go, for the next start, which moves their files there.
+    /// Without a pick: the folders in use and the PC's fixed drives.
+    Folders {
+        /// The data folder (saves, the settings file), or `default`.
+        #[arg(long, value_name = "DIR")]
+        data: Option<String>,
+        /// The cache folder (translated shaders, images), or `default`.
+        #[arg(long, value_name = "DIR")]
+        cache: Option<String>,
+    },
+    /// NVIDIA's shader heap for the title through a driver profile (needs an
+    /// administrator prompt to write): 2 GiB by default, which stops the
+    /// device losses of a full heap with many pipelines.
+    NvProfile {
+        /// The shader heap's size, MiB: 1024 or 2048.
+        #[arg(long, default_value_t = 2048)]
+        mb: u32,
+        /// Delete the profile this made instead.
+        #[arg(long, conflicts_with = "status")]
+        remove: bool,
+        /// Only show what the driver applies now (no administrator needed).
+        #[arg(long)]
+        status: bool,
+        /// Another exe name the title runs under (a renamed larp.exe); may be given again.
+        #[arg(long = "exe", value_name = "NAME")]
+        exes: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -141,10 +172,16 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    let cli = Cli::parse();
+    // The folders picked with `larp folders`, before anything reads them; the
+    // first start after a pick moves the old folders' files.
+    // SAFETY: no other thread is started yet.
+    for line in unsafe { folders::apply() } {
+        println!("{line}");
+    }
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    let cli = Cli::parse();
     match cli.command {
         Command::Inspect {
             file,
@@ -187,6 +224,21 @@ fn main() -> Result<()> {
             title_args,
         } => run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args),
         Command::Config => show_config(),
+        Command::Folders { data, cache } => {
+            let pick = |p: Option<String>| p.map(|p| (!p.trim().eq_ignore_ascii_case("default")).then(|| PathBuf::from(p.trim())));
+            folders::command(pick(data), pick(cache))
+        }
+        Command::NvProfile { mb, remove, status, exes } => {
+            let own = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            let exes = nvprofile::exe_names(own.as_deref(), &exes);
+            if remove {
+                nvprofile::remove()
+            } else if status {
+                nvprofile::status(&exes)
+            } else {
+                nvprofile::install(mb, &exes)
+            }
+        }
     }
 }
 

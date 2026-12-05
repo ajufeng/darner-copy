@@ -217,11 +217,24 @@ fn world_on() -> bool {
 /// The first frame that ran 500 draws or more (`LARP_CAPTURE_WORLD`).
 static WORLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
+/// When the first frame of 500 draws or more was presented: the world, past
+/// the menus and loading screens (the same test as `LARP_CAPTURE_WORLD`'s).
+/// The intro movie skip (`larp_hle::modules::bink`) leaves movies in play
+/// alone from then on. Ported from Darner's `world_since`.
+pub fn world_since() -> Option<std::time::Instant> {
+    WORLD_SINCE.get().copied()
+}
+
+static WORLD_SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 /// At the present of `frame`: the draws run on the host so far.
 pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let before = LAST.swap(drawn, Relaxed);
+    if WORLD_SINCE.get().is_none() && drawn.saturating_sub(before) >= 500 {
+        let _ = WORLD_SINCE.set(std::time::Instant::now());
+    }
     if world_on()
         && drawn.saturating_sub(before) >= 500
         && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
