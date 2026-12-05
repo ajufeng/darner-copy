@@ -20,6 +20,9 @@
 
 mod file;
 mod menu;
+// The menu's Game page: the player's own rows and actions (ported from
+// Darner's F1 menu).
+pub mod player;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -112,6 +115,8 @@ struct State {
     live: bool,
     /// The title's first apply was seen.
     applied: bool,
+    /// The menu's Game page ([`player`]).
+    player: player::Player,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -325,6 +330,9 @@ pub fn load(path: PathBuf) {
         );
     }
     for e in file.entries() {
+        if player::is_key(e.key) {
+            continue;
+        }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",
@@ -390,6 +398,7 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
+    let player = player::load(&file, &path);
     *state() = Some(State {
         path,
         file,
@@ -398,6 +407,7 @@ pub fn load(path: PathBuf) {
         manager: None,
         live: false,
         applied: false,
+        player,
     });
 }
 

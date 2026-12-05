@@ -243,17 +243,34 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
-/// press shows or hides the panel. The title is not given the key.
+/// The performance panel's keys, F9 and F3 (`larp_gpu::overlay::perf`;
+/// F3 as Darner's stats panel had it): each press shows or hides the
+/// panel. The title is not given the keys.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const F9: u8 = 0x78;
+    const F3: u8 = 0x72;
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let held = keys.iter().any(|k| k.virtual_key == F9);
+    let held = keys.iter().any(|k| k.virtual_key == F9 || k.virtual_key == F3);
     if HELD.swap(held, Ordering::Relaxed) != held && held {
         larp_gpu::overlay::perf::toggle();
     }
-    keys.retain(|k| k.virtual_key != F9);
+    keys.retain(|k| k.virtual_key != F9 && k.virtual_key != F3);
     keys
+}
+
+/// Map key speed (`crate::settings::player`, ported from Darner): the
+/// sticks the keys push on the stand-in pad, scaled while the title is
+/// paused, on a start screen or in a menu. Triggers, buttons and real pads
+/// are not touched.
+fn menu_key_speed(mut pad: PadState) -> PadState {
+    let f = crate::settings::player::key_stick_factor();
+    if f < 1.0 {
+        pad.left_x *= f;
+        pad.left_y *= f;
+        pad.right_x *= f;
+        pad.right_y *= f;
+    }
+    pad
 }
 
 /// Diagnostics: F7 captures the next frame with its targets
@@ -287,9 +304,11 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// the title gets pads at rest and no keys.
 fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<PadState>; PADS], Vec<KeyState>) {
     use crate::settings as menu;
-    // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down.
-    const KEYS: [(u8, u32); 10] = [
+    // Virtual keys: F10 and F1, the arrows, Enter, Escape, Tab, Page Up,
+    // Page Down.
+    const KEYS: [(u8, u32); 11] = [
         (0x79, menu::TOGGLE),
+        (0x70, menu::TOGGLE),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
         (0x25, menu::LEFT),
@@ -704,7 +723,7 @@ impl State {
         let any_pad = pads.iter().any(Option::is_some);
         // Until a host pad has pressed something: with a pad in the user's
         // hands the keyboard is a keyboard.
-        let typed = if HOST_PAD_USED.load(Ordering::Relaxed) { PadState::default() } else { fallback(&keys) };
+        let typed = if HOST_PAD_USED.load(Ordering::Relaxed) { PadState::default() } else { menu_key_speed(fallback(&keys)) };
         for (slot, pad) in pads.into_iter().enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick

@@ -1,4 +1,4 @@
-//! The settings menu over the game: toggled with F10, driven by a pad's
+//! The settings menu over the game: toggled with F10 or F1, driven by a pad's
 //! d-pad or left stick, A and B and the shoulders, or by the keyboard's
 //! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
 //! gives the buttons held at each of its polls). While it is open, and
@@ -28,16 +28,16 @@ const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
 
-const COLUMNS: u16 = 76;
+pub(super) const COLUMNS: u16 = 76;
 /// Options shown at once; the list scrolls past them.
-const VISIBLE: usize = 14;
-const LABEL_AT: u16 = 2;
-const VALUE_AT: u16 = 34;
-const WHEN_AT: u16 = 60;
+pub(super) const VISIBLE: usize = 14;
+pub(super) const LABEL_AT: u16 = 2;
+pub(super) const VALUE_AT: u16 = 34;
+pub(super) const WHEN_AT: u16 = 60;
 /// Rows of the selected option's description.
-const ABOUT_ROWS: usize = 2;
+pub(super) const ABOUT_ROWS: usize = 2;
 /// Rows of when its change takes effect.
-const EFFECT_ROWS: usize = 2;
+pub(super) const EFFECT_ROWS: usize = 2;
 
 #[derive(Default)]
 pub(super) struct Menu {
@@ -60,6 +60,24 @@ pub(super) struct Menu {
 }
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
+
+// --- Game page (ported from Darner's F1 menu: `super::player`) ---
+/// The page of the player's own rows and actions, after the title's
+/// settings' pages; drawn and driven by `super::player`.
+pub(super) const GAME_PAGE: usize = PAGES.len();
+/// Every page: the title's settings' and the Game page.
+const PAGE_COUNT: usize = PAGES.len() + 1;
+/// The pages' names in the title row.
+const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "Untested", "Game"];
+
+/// Draws the menu again if it is open (a Game page action that finished on
+/// a thread of its own).
+pub(super) fn redraw(s: &State) {
+    if s.menu.open {
+        show(s);
+    }
+}
+// --- end Game page ---
 
 /// The options of page `page`, by index into the state's.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
@@ -133,11 +151,22 @@ fn close(s: &mut State) {
     s.menu.repeat = None;
     s.menu.note = None;
     s.menu.swallow = true;
+    super::player::closed(&mut s.player);
     overlay::hide();
 }
 
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
+    if page == GAME_PAGE {
+        match super::player::act(s, act) {
+            super::player::Then::Stay => {}
+            super::player::Then::Page(step) => {
+                s.menu.page = (GAME_PAGE as isize + PAGE_COUNT as isize + step) as usize % PAGE_COUNT;
+            }
+            super::player::Then::Close => close(s),
+        }
+        return;
+    }
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
@@ -161,9 +190,9 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (page + PAGES.len() - 1) % PAGES.len();
+        s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % PAGES.len();
+        s.menu.page = (page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
@@ -179,6 +208,9 @@ fn act_on(s: &mut State, act: u32) {
     }
     // The cursor's row stays in view.
     let page = s.menu.page;
+    if page >= PAGES.len() {
+        return;
+    }
     let at = s.menu.cursor[page];
     let top = &mut s.menu.top[page];
     if at < *top {
@@ -190,7 +222,7 @@ fn act_on(s: &mut State, act: u32) {
 
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
-fn change(s: &mut State, o: usize, to: Pick) {
+pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
     if opt.wanted == to {
         return;
@@ -227,7 +259,7 @@ fn change(s: &mut State, o: usize, to: Pick) {
 }
 
 /// Words of `text` in lines of at most `width` characters.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = vec![String::new()];
     for word in text.split_whitespace() {
         let line = lines.last_mut().expect("one line at least");
@@ -243,7 +275,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
+pub(super) fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
     Span {
         column,
         text: text.into(),
@@ -251,11 +283,11 @@ fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
     }
 }
 
-fn row(band: Band, spans: Vec<Span>) -> Row {
+pub(super) fn row(band: Band, spans: Vec<Span>) -> Row {
     Row { band, spans }
 }
 
-fn rule() -> Row {
+pub(super) fn rule() -> Row {
     row(Band::Rule, Vec::new())
 }
 
@@ -267,27 +299,36 @@ fn when_text(when: When) -> (&'static str, Tone) {
     }
 }
 
-/// The panel for the menu as it stands, shown from the next present.
-fn show(s: &State) {
-    let page = s.menu.page;
-    let list = on_page(s, page);
-    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let top = s.menu.top[page];
-    let mut rows = Vec::new();
+/// The panel's title row, the page `page` marked among the pages' names.
+pub(super) fn title_row(page: usize) -> Row {
     let mut title = vec![span(1, "Settings", Tone::Heading)];
-    let mut column = 46;
-    for (i, name) in ["Picture", "Untested"].iter().enumerate() {
+    let mut column = 40;
+    for (i, name) in PAGE_NAMES.iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
             format!("[{name}]")
         } else {
             format!(" {name} ")
         };
-        let width = text.len() as u16 + 2;
+        let width = text.len() as u16 + 1;
         title.push(span(column, text, tone));
         column += width;
     }
-    rows.push(row(Band::Title, title));
+    row(Band::Title, title)
+}
+
+/// The panel for the menu as it stands, shown from the next present.
+fn show(s: &State) {
+    let page = s.menu.page;
+    if page == GAME_PAGE {
+        super::player::show(s);
+        return;
+    }
+    let list = on_page(s, page);
+    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
+    let top = s.menu.top[page];
+    let mut rows = Vec::new();
+    rows.push(title_row(page));
     let about_page = match PAGES[page] {
         Page::Picture => "Read in the title's code.",
         Page::Untested => "Read by the title; their effect on this host is not known.",
@@ -391,7 +432,7 @@ fn show(s: &State) {
     let hints = if s.menu.edit.is_some() {
         "Left/Right choose   A/Enter set   B/Esc cancel"
     } else {
-        "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F10 hide"
+        "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F1 hide"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
     overlay::show(Panel {

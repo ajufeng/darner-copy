@@ -67,6 +67,12 @@ impl File {
     /// not have goes at the end of its section, a section it does not have
     /// at the end of the file.
     pub(super) fn set(&mut self, key: &str, value: &str, page: Page) {
+        self.set_in(key, value, section(page));
+    }
+
+    /// [`File::set`] in the section named `section` (the Game page's
+    /// options, `super::player`, have a section of their own).
+    pub(super) fn set_in(&mut self, key: &str, value: &str, section: &str) {
         let line = format!("{key} = {value}");
         if let Some(i) = self
             .lines
@@ -76,7 +82,7 @@ impl File {
             self.lines[i] = line;
             return;
         }
-        let header = format!("[{}]", section(page));
+        let header = format!("[{section}]");
         match self.lines.iter().position(|l| l.trim() == header) {
             Some(start) => {
                 // After the section's last entry, or its header.
@@ -176,5 +182,7 @@ pub(super) fn default_text() -> String {
             out.push_str(&format!("{} = default\n", s.key));
         }
     }
+    // The Game page's options (`super::player`).
+    out.push_str(&super::player::default_text());
     out
 }

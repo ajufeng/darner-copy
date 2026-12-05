@@ -159,12 +159,18 @@ fn hook(hwnd: HWND) {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+<<<<<<< HEAD
         // The title's top-level window: its logo as the window and taskbar
         // icon (`LARP_ICON`), and a caption that follows the system's dark
         // or light theme (`LARP_DARK_TITLE`).
         if wm::GetParent(hwnd).is_null() {
             super::icon::start(hwnd);
             super::theme::apply(hwnd);
+=======
+        // English keyboard (the settings menu's Game page).
+        if wm::GetParent(hwnd).is_null() {
+            crate::settings::player::window_made(hwnd);
+>>>>>>> feat/menu
         }
     }
 }
@@ -196,6 +202,7 @@ extern "system" fn window_proc(
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
+<<<<<<< HEAD
     // The title's own icon is let through; ours arrive the same way.
     if message == wm::WM_SETICON && !super::icon::is_ours(lparam) {
         tracing::debug!(big = wparam == wm::ICON_BIG as usize, "icon: the title set its own");
@@ -204,6 +211,12 @@ extern "system" fn window_proc(
     // SAFETY: a plain query on our window.
     if message == wm::WM_SETTINGCHANGE && unsafe { wm::GetParent(hwnd) }.is_null() {
         super::theme::apply_for_setting(hwnd, lparam);
+=======
+    // English keyboard (the settings menu's Game page): at the window's
+    // focus, and by our own message when it is changed.
+    if crate::settings::player::window_message(hwnd, message) {
+        return 0;
+>>>>>>> feat/menu
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
