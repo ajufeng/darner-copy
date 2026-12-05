@@ -5608,16 +5608,14 @@ impl State {
     /// 2026-12-02). `DARNER_RAYMISS_KEEP=1` runs it always, `0` never.
     ///
     /// `DARNER_RAYMISS_ESTIMATED=1` (off by default) runs it with ray tracing off too, while the
-    /// reflection stand-in follows it ([`miss_left_out`]). So does `DARNER_AMBIENT_SPECULAR_FILL=1`
-    /// (off by default): the tiles it alone writes are then written in every frame
-    /// (`crate::ambient::fill_asked`).
+    /// reflection stand-in follows it ([`miss_left_out`]).
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
         p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && self.miss_layer(p) == crate::ambient::MISS_OPAQUE
             && miss_left_out(*ASKED.get_or_init(|| std::env::var_os("DARNER_RAYMISS_KEEP").map(|v| v != "0")), || {
-                (crate::asked_for!("DARNER_RAYMISS_ESTIMATED") && crate::ambient::specular_on()
-                    || crate::ambient::fill_asked())
+                crate::asked_for!("DARNER_RAYMISS_ESTIMATED")
+                    && crate::ambient::specular_on()
                     && crate::ambient::on(crate::ambient::Role::Miss)
             })
     }
