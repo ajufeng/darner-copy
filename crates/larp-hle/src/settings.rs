@@ -19,6 +19,8 @@
 //! (`larp_game::settings::When::Reset`).
 
 mod file;
+// The F1 menu's data and shader cache folder rows.
+mod folders;
 mod menu;
 // The F1 menu's player rows (ported from Darner's F1 menu).
 pub mod player;

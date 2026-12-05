@@ -29,13 +29,19 @@
 //! - the player's own options (`super::player`);
 //! - the switches `larp play` reads at every start from
 //!   `%LOCALAPPDATA%\larp\larp-settings.txt` (full screen, HDR, the
-//!   output's shape): at the next start.
+//!   output's shape, the console, force MFG on RTX 40, the video memory
+//!   limit, the precompile workers): at the next start; the stats panel's
+//!   and the advisor's are given at once too (`larp_gpu::overlay::stats`);
+//! - the data and shader cache folders (`super::folders`, the file of
+//!   `larp folders`): moved at the next start;
+//! - KEY BINDINGS opens `bindings.ini` in Notepad.
 //!
 //! Drawn by `larp_gpu::overlay::f1`. Ported from Darner's
 //! darner-gpu/src/host/menu.rs (its pages, rows, buttons, keys, the pad's
-//! shortcut from darner-hle's menu_pad.rs); Darner's rendering switches,
-//! presets, auto-detect, shader preload and language rows are not ported,
-//! the layer has none of them.
+//! shortcut from darner-hle's menu_pad.rs); Darner's rendering and lighting
+//! switches, presets, auto-detect, shader preload, adapter, sharpener, FPS
+//! line, see-through and language rows are not ported, the layer has none
+//! of them.
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -76,18 +82,22 @@ const LINK: &str = "GIT.GTAHUB.ST/TRUSTNO1/DARNER";
 enum Tab {
     Picture,
     Effects,
+    Memory,
     FrameGen,
     Display,
+    Stats,
     Controls,
     Tools,
     Advanced,
 }
 
-const TABS: [(Tab, &str); 7] = [
+const TABS: [(Tab, &str); 9] = [
     (Tab::Picture, "PICTURE"),
     (Tab::Effects, "EFFECTS"),
+    (Tab::Memory, "MEMORY"),
     (Tab::FrameGen, "FRAME GEN"),
     (Tab::Display, "DISPLAY"),
+    (Tab::Stats, "STATS"),
     (Tab::Controls, "CONTROLS"),
     (Tab::Tools, "TOOLS"),
     (Tab::Advanced, "ADVANCED"),
@@ -98,13 +108,22 @@ const TABS: [(Tab, &str); 7] = [
 struct Switch {
     var: &'static str,
     values: &'static [(&'static str, &'static str)],
+    /// Given at once too, with the variable and the new value (`""`: not
+    /// set); the row then shows what this run has ([`Switch::now`]).
+    live: Option<fn(&'static str, &str)>,
+    /// What this run has, in the values' terms, where the variable's value
+    /// at the start does not say it (the console the title runs as, the
+    /// panel as F3 left it).
+    now: Option<fn() -> String>,
 }
 
 const FULLSCREEN: Switch = Switch {
     var: "LARP_FULLSCREEN",
     values: &[("", "OFF"), ("1", "ON"), ("stretch", "ON, STRETCHED")],
+    live: None,
+    now: None,
 };
-const HDR: Switch = Switch { var: "LARP_HDR", values: &[("", "OFF"), ("1", "ON")] };
+const HDR: Switch = Switch { var: "LARP_HDR", values: &[("", "OFF"), ("1", "ON")], live: None, now: None };
 const ASPECT: Switch = Switch {
     var: "LARP_ASPECT",
     values: &[
@@ -116,8 +135,117 @@ const ASPECT: Switch = Switch {
         ("4:3", "4:3 (1920X1440)"),
         ("auto", "AUTO (THE MONITOR'S)"),
     ],
+    live: None,
+    now: None,
 };
-const SWITCHES: [&Switch; 3] = [&FULLSCREEN, &HDR, &ASPECT];
+/// The console the title runs as (`apps/larp` play.rs; `--series-s` wins).
+const CONSOLE: Switch = Switch {
+    var: "LARP_CONSOLE",
+    values: &[("", "SERIES X"), ("series-s", "SERIES S")],
+    live: None,
+    now: Some(console_now),
+};
+/// MFG Unlocker on a GeForce RTX 40 too (`larp_gpu::mfg`).
+const FORCE_MFG: Switch =
+    Switch { var: "LARP_FORCE_MFG_RTX40", values: &[("", "OFF"), ("1", "ON")], live: None, now: None };
+/// The card memory budget (`larp run --card-budget`, `larp_gpu::cardmem`).
+const VRAM: Switch = Switch {
+    var: "LARP_CARD_BUDGET_MB",
+    values: &[("", "AUTO"), ("4096", "4 GB"), ("6144", "6 GB"), ("8192", "8 GB"), ("10240", "10 GB"), ("12288", "12 GB")],
+    live: None,
+    now: None,
+};
+/// The pipeline workers the preload and the title's creations use
+/// (`larp_gpu::pipeline`'s make.rs).
+const WORKERS: Switch = Switch {
+    var: "LARP_PIPELINE_WORKERS",
+    values: &[("", "AUTO"), ("2", "2"), ("4", "4"), ("6", "6"), ("8", "8"), ("12", "12"), ("16", "16")],
+    live: None,
+    now: None,
+};
+/// What limits the frame rate (F2) and the stats panel (F3).
+const ADVISOR: Switch =
+    Switch { var: "LARP_ADVISOR", values: &[("", "OFF"), ("1", "ON")], live: Some(advisor_live), now: Some(advisor_now) };
+const PANEL: Switch =
+    Switch { var: "LARP_PANEL", values: &[("", "OFF"), ("1", "ON")], live: Some(panel_live), now: Some(panel_now) };
+/// A part of the stats panel, shown unless its switch is 0 (cost: hidden
+/// unless it is 1).
+const SHOWN: &[(&str, &str)] = &[("", "SHOWN"), ("0", "HIDDEN")];
+const fn part(var: &'static str) -> Switch {
+    Switch { var, values: SHOWN, live: Some(part_live), now: None }
+}
+const PANEL_FPS: Switch = part("LARP_PANEL_FPS");
+const PANEL_GAME: Switch = part("LARP_PANEL_GAME");
+const PANEL_PICTURE: Switch = part("LARP_PANEL_PICTURE");
+const PANEL_GPU: Switch = part("LARP_PANEL_GPU");
+const PANEL_MEMORY: Switch = part("LARP_PANEL_MEMORY");
+const PANEL_CPU: Switch = part("LARP_PANEL_CPU");
+const PANEL_SPECS: Switch = part("LARP_PANEL_SPECS");
+const PANEL_GRAPHS: Switch = part("LARP_PANEL_GRAPHS");
+const PANEL_COST: Switch =
+    Switch { var: "LARP_PANEL_COST", values: &[("", "HIDDEN"), ("1", "SHOWN")], live: Some(part_live), now: None };
+
+const SWITCHES: [&Switch; 18] = [
+    &FULLSCREEN,
+    &HDR,
+    &ASPECT,
+    &CONSOLE,
+    &FORCE_MFG,
+    &VRAM,
+    &WORKERS,
+    &ADVISOR,
+    &PANEL,
+    &PANEL_FPS,
+    &PANEL_GAME,
+    &PANEL_PICTURE,
+    &PANEL_GPU,
+    &PANEL_MEMORY,
+    &PANEL_CPU,
+    &PANEL_SPECS,
+    &PANEL_GRAPHS,
+    &PANEL_COST,
+];
+/// [`SWITCHES`]' places, for the rows.
+const SW_FULLSCREEN: usize = 0;
+const SW_HDR: usize = 1;
+const SW_ASPECT: usize = 2;
+const SW_CONSOLE: usize = 3;
+const SW_FORCE_MFG: usize = 4;
+const SW_VRAM: usize = 5;
+const SW_WORKERS: usize = 6;
+const SW_ADVISOR: usize = 7;
+const SW_PANEL: usize = 8;
+/// The panel's parts, from here on in [`SWITCHES`].
+const SW_PARTS: usize = 9;
+
+fn console_now() -> String {
+    if crate::console::current() == crate::console::Console::SeriesS { "series-s" } else { "" }.to_owned()
+}
+
+fn advisor_live(_: &'static str, value: &str) {
+    larp_gpu::overlay::stats::set_advisor(value == "1");
+}
+
+fn advisor_now() -> String {
+    if larp_gpu::overlay::stats::advisor_on() { "1" } else { "" }.to_owned()
+}
+
+fn panel_live(_: &'static str, value: &str) {
+    larp_gpu::overlay::stats::set_shown(value == "1");
+}
+
+fn panel_now() -> String {
+    if larp_gpu::overlay::stats::is_shown() { "1" } else { "" }.to_owned()
+}
+
+fn part_live(var: &'static str, value: &str) {
+    let on = match value {
+        "0" => false,
+        "1" => true,
+        _ => var != "LARP_PANEL_COST",
+    };
+    larp_gpu::overlay::stats::set_part(var, on);
+}
 
 /// What a row changes.
 #[derive(Clone, Copy)]
@@ -128,6 +256,11 @@ enum What {
     Player(usize),
     /// One of [`SWITCHES`], by its place.
     Switch(usize),
+    /// The data folder (false) or the shader cache folder (true) of
+    /// `super::folders`.
+    Folder(bool),
+    /// Opens `bindings.ini` in Notepad.
+    Bindings,
 }
 
 /// A row of a page: what it changes, its name and what it does (in
@@ -146,13 +279,15 @@ struct Item {
 #[rustfmt::skip]
 const ROWS: &[(Tab, What, &str, &str, bool)] = &[
     (Tab::Picture, What::Opt("resolution"), "RESOLUTION",
-     "THE SIZE THE GAME DRAWS ITS PICTURE AT: ITS WINDOW AND BACK BUFFERS. THE TITLE MAKES THEM ONCE, AT THE START.", false),
-    (Tab::Picture, What::Switch(2), "ASPECT RATIO",
+     "THE SIZE THE GAME DRAWS ITS PICTURE AT: ITS WINDOW AND BACK BUFFERS (DLSS OR FSR RENDER A PART OF IT). THE CONSOLE'S SIZES: SERIES X 3840X2160, 2560X1440, 1920X1080; SERIES S 1920X1080, 1664X936, 1280X720. AT THE NEXT START.", false),
+    (Tab::Picture, What::Switch(SW_CONSOLE), "CONSOLE",
+     "WHICH CONSOLE THE GAME RUNS AS. SERIES X: MORE DETAIL AT A BIGGER SIZE. SERIES S: LESS DETAIL, SMALLER, FASTER ON SMALLER CARDS. AT THE NEXT START OF LARP PLAY (--SERIES-S WINS).", false),
+    (Tab::Picture, What::Switch(SW_ASPECT), "ASPECT RATIO",
      "THE SHAPE OF THE PICTURE, AT 1440 LINES (SERIES X). PICK YOUR MONITOR'S SHAPE TO FILL IT; ANOTHER SHAPE IS SHOWN WITH BLACK BARS. THE GAME'S MENUS ARE LAID OUT FOR IT.", false),
     (Tab::Picture, What::Opt("upscaler"), "DLSS/FSR",
      "WHAT UPSCALES THE PICTURE: NVIDIA DLSS (RTX), OR AMD FSR (FSR 4 ON THE CARDS THAT HAVE IT). THE GAME DRAWS A SMALLER PICTURE THAT IS UPSCALED. OFF: THE GAME'S OWN.", false),
     (Tab::Picture, What::Opt("upscaler_mode"), "DLSS/FSR MODE",
-     "HOW SMALL A PICTURE THE GAME DRAWS FOR DLSS OR FSR. QUALITY LOOKS BEST, PERFORMANCE AND ULTRA PERFORMANCE ARE FASTER.", false),
+     "HOW SMALL A PICTURE THE GAME DRAWS FOR DLSS OR FSR. DLAA DRAWS THE WHOLE SIZE AND ONLY SMOOTHS EDGES; QUALITY LOOKS BEST OF THE REST, PERFORMANCE AND ULTRA PERFORMANCE ARE FASTER. OFF: DLSS/FSR ABOVE.", false),
     (Tab::Picture, What::Opt("dlss_preset"), "DLSS MODEL",
      "THE DLSS MODEL THAT UPSCALES: THE TRANSFORMER MODELS J, K, L AND M, THE OLDER E AND F, OR AUTO: WHAT NVIDIA ADVISES FOR THE MODE.", false),
     (Tab::Picture, What::Opt("upscaler_sharpening"), "SHARPEN AMOUNT",
@@ -161,8 +296,10 @@ const ROWS: &[(Tab, What, &str, &str, bool)] = &[
      "CUTS INPUT LAG: EACH FRAME STARTS AS LATE AS THE CARD CAN TAKE IT, SO WHAT YOU PRESS SHOWS SOONER. BOOST KEEPS THE CARD'S CLOCKS UP. NVIDIA CARDS.", false),
     (Tab::Picture, What::Opt("frame_rate"), "FRAME RATE CAP",
      "THE MOST FRAMES A SECOND. 30 IS WHAT THE GAME RUNS AT ON THE CONSOLE. A CAP KEEPS FRAMES EVEN AND THE CARD COOLER. UNLOCKED: AS MANY AS THE PC MAKES.", false),
-    (Tab::Picture, What::Opt("texture_detail"), "TEXTURE QUALITY",
+    (Tab::Memory, What::Opt("texture_detail"), "TEXTURE QUALITY",
      "LESS VIDEO MEMORY, BLURRIER UP CLOSE: STREAMED TEXTURES ONE OR TWO LEVELS COARSER. FOR A CARD WHOSE MEMORY FILLS (THE VRAM ROW OF F3).", false),
+    (Tab::Memory, What::Switch(SW_VRAM), "VIDEO MEMORY LIMIT",
+     "THE MOST VIDEO MEMORY THE GAME AIMS TO USE, WHERE IT IS BELOW WHAT WINDOWS GIVES IT. LOWER LEAVES ROOM FOR OTHER APPS, BUT TEXTURES MAY LOAD LATER. AUTO: WHAT WINDOWS SAYS. AT THE NEXT START.", false),
     (Tab::Effects, What::Opt("no_aim_vignette"), "AIM AND SPEED VIGNETTE",
      "OFF: NO BLACK VIGNETTE WHEN AIMING OR MOVING FAST; THE EXPOSURE STAYS TOO.", true),
     (Tab::Effects, What::Opt("no_lens_flare"), "LENS FLARE",
@@ -185,12 +322,36 @@ const ROWS: &[(Tab, What, &str, &str, bool)] = &[
      "ON: NO FRAMES ARE MADE WHILE A MOVIE PLAYS FULL SCREEN (THEY MAKE ITS BORDERS AND CUTS FLICKER). A VIDEO ON A SCREEN IN THE WORLD DOES NOT PAUSE IT.", false),
     (Tab::FrameGen, What::Opt("mfg_unlocker"), "MFG UNLOCKER (MOD, RTX 20/30)",
      "A MOD, NOT OURS: DLSS FRAME GEN ON RTX 20 AND 30 CARDS, LOADED AT THE START WITH FRAME GEN ON. NVIDIA DOES NOT SUPPORT IT. IF THE GAME FAILS, TURN IT OFF.", false),
-    (Tab::Display, What::Switch(0), "FULLSCREEN (NO BORDER)",
+    (Tab::FrameGen, What::Switch(SW_FORCE_MFG), "FORCE MFG ON RTX 40 (MOD)",
+     "RTX 40: MFG UNLOCKER (A MOD, IN %LOCALAPPDATA%\\LARP\\MFG-UNLOCKER) IS LOADED SO DLSS MAY OFFER 3X AND 4X; PICK THEM ABOVE. NO FLIP METERING ON RTX 40: PACING IS LESS EVEN THAN 2X. IF THE CARD GIVES FEWER, 2X STAYS. AT THE NEXT START.", false),
+    (Tab::Display, What::Switch(SW_FULLSCREEN), "FULLSCREEN (NO BORDER)",
      "ON: THE GAME FILLS THE SCREEN IN A WINDOW WITH NO BORDER, BLACK BARS WHERE THE SCREEN IS ANOTHER SHAPE; STRETCHED: NO BARS. OFF: A WINDOW (ALT+ENTER STILL FILLS THE SCREEN).", false),
-    (Tab::Display, What::Switch(1), "HDR (TURN ON WINDOWS HDR)",
+    (Tab::Display, What::Switch(SW_HDR), "HDR (TURN ON WINDOWS HDR)",
      "ON: THE GAME RENDERS HDR FOR YOUR SCREEN. TURN ON HDR IN WINDOWS FIRST. OFF: SDR, AS BEFORE.", false),
     (Tab::Display, What::Opt("skip_intro_movies"), "SKIP INTRO VIDEOS",
      "SKIPS THE LOGOS AND INTRO VIDEOS AT THE START. VIDEOS DURING PLAY STILL PLAY.", false),
+    (Tab::Display, What::Switch(SW_ADVISOR), "WHAT LIMITS FPS (F2)",
+     "A LINE AT THE TOP SAYS WHAT HOLDS THE FRAME RATE BACK (THE CARD, THE CPU, SHADERS STILL BEING MADE) AND WHAT MAY HELP. F2 TURNS IT ON OR OFF WHILE YOU PLAY. ON NOW, AND AT EVERY START.", false),
+    (Tab::Stats, What::Switch(SW_PANEL), "STATS PANEL (F3)",
+     "A PANEL OF NUMBERS: FRAME TIMES, CARD AND MEMORY USE, WHAT WAS SKIPPED OR IS WAITED FOR. F3 TURNS IT ON OR OFF WHILE YOU PLAY. ON NOW, AND AT EVERY START.", false),
+    (Tab::Stats, What::Switch(SW_PARTS), "FPS AND FRAME TIME",
+     "FRAMES A SECOND, HOW LONG A FRAME TAKES, AND THE LONGEST FRAME LATELY (A STUTTER SHOWS UP THERE).", false),
+    (Tab::Stats, What::Switch(SW_PARTS + 1), "CONSOLE AND BUILD",
+     "WHICH CONSOLE THE GAME THINKS IT RUNS ON (SERIES X OR S) AND WHICH BUILD THIS IS.", false),
+    (Tab::Stats, What::Switch(SW_PARTS + 2), "RESOLUTION AND DLSS",
+     "THE SIZE THE GAME DRAWS AT AND THE SIZE SHOWN, THE UPSCALER AND ITS MODE, FRAME GENERATION.", false),
+    (Tab::Stats, What::Switch(SW_PARTS + 3), "GPU TIME AND DRAWS",
+     "HOW LONG THE GPU WORKS ON A FRAME AND HOW LONG THE GAME WAITS FOR IT. A BUSY GPU MEANS THE GPU LIMITS YOUR FPS.", false),
+    (Tab::Stats, What::Switch(SW_PARTS + 4), "GAME RAM AND VRAM",
+     "THE RAM THE GAME USES, AND THE VIDEO MEMORY IT USES OUT OF WHAT WINDOWS GIVES IT, PLUS SHARED MEMORY.", false),
+    (Tab::Stats, What::Switch(SW_PARTS + 5), "CPU USE AND FREE RAM",
+     "HOW BUSY THE CPU IS: THE GAME AND THE WHOLE PC. FREE RAM ON THE PC AND HOW MUCH MORE CAN BE COMMITTED.", false),
+    (Tab::Stats, What::Switch(SW_PARTS + 6), "PC SPECS (CPU, RAM, GPU)",
+     "THE CPU AND ITS CLOCK NOW, THE RAM AND ITS SPEED, THE GPU AND ITS VIDEO MEMORY.", false),
+    (Tab::Stats, What::Switch(SW_PARTS + 7), "GRAPHS",
+     "THE LAST MINUTES AS GRAPHS: FPS, THE GAME'S CPU USE, ITS RAM AND ITS VIDEO MEMORY, AND THE BARS UNDER THEM. POINT AT A PART OF A BAR.", false),
+    (Tab::Stats, What::Switch(SW_PARTS + 8), "WHAT THE PANEL COSTS",
+     "HOW MANY MICROSECONDS THE PANEL ITSELF TAKES A FRAME. FOR TESTING. HIDDEN BY DEFAULT.", false),
     // MOUSE AND KEYBOARD (crate::modules::gameinput::mnk; keys in bindings.ini).
     (Tab::Controls, What::Opt("controls"), "MOUSE AND KEYBOARD",
      "MOUSE AND KEYBOARD: THE KEYS OF BINDINGS.INI (BESIDE THE SETTINGS FILE) PRESS THE PAD, THE MOUSE AIMS 1:1 AND IS HELD IN THE WINDOW. GAMEPAD: CONTROLLERS, AND THE KEYBOARD'S OWN STAND-IN PAD.", false),
@@ -206,6 +367,16 @@ const ROWS: &[(Tab, What, &str, &str, bool)] = &[
      "ON: AN ENGLISH KEYBOARD LAYOUT IS USED IN THE GAME WINDOW, SO ANOTHER LANGUAGE'S INPUT METHOD DOES NOT TAKE THE KEYS.", false),
     (Tab::Controls, What::Player(player::KEY_SPEED), "MAP KEY SPEED",
      "HOW FAR THE KEYS PUSH THE STICK IN THE MAP AND MENUS, SO WASD MOVES THE SELECTION SLOWER. 1 IS FULL SPEED. ON FOOT THE KEYS ARE NOT CHANGED.", false),
+    (Tab::Controls, What::Player(player::MOUSE_CAPTURE), "MOUSE CAPTURE",
+     "ON: WHILE YOU PLAY WITH A CONTROLLER THE MOUSE STAYS IN THE GAME WINDOW AND ITS POINTER IS HIDDEN. OFF: THE POINTER STAYS FREE. MOUSE AND KEYBOARD ALWAYS HOLDS IT.", false),
+    (Tab::Controls, What::Bindings, "KEY BINDINGS",
+     "ENTER OPENS BINDINGS.INI IN NOTEPAD: THE KEYS AND MOUSE BUTTONS OF EACH ACTION FOR MOUSE AND KEYBOARD. SAVE IT AND THE GAME READS IT AGAIN AT ONCE.", false),
+    (Tab::Tools, What::Switch(SW_WORKERS), "PRECOMPILE WORKERS",
+     "THREADS THAT MAKE THE SHADER PIPELINES: THE PRELOAD BEFORE THE GAME AND THOSE IT MAKES WHILE IT RUNS. AUTO: THREE QUARTERS OF THE CPU'S THREADS. FEWER USE LESS MEMORY. AT THE NEXT START.", false),
+    (Tab::Tools, What::Folder(false), "DATA FOLDER",
+     "WHERE SAVES, THE SETTINGS FILE AND LOGS ARE KEPT. THE NEXT START COPIES THEM OVER (THE OLD FOLDER IS KEPT). A LARP_DATA_DIR SET IN WINDOWS WINS OVER THIS.", false),
+    (Tab::Tools, What::Folder(true), "SHADER CACHE FOLDER",
+     "WHERE TRANSLATED SHADERS AND PIPELINES ARE KEPT (SEVERAL GB). THE NEXT START MOVES THE CACHE THERE. A LARP_CACHE_DIR SET IN WINDOWS WINS OVER THIS.", false),
 ];
 
 /// Every row: [`ROWS`], then the settings file's other options on ADVANCED.
@@ -426,9 +597,11 @@ fn open(s: &mut State) {
     let file = switches_read();
     s.menu.switches = SWITCHES
         .iter()
-        .map(|sw| match file.iter().rev().find(|(k, _)| k == sw.var) {
-            Some((_, v)) => v.clone(),
-            None => std::env::var(sw.var).unwrap_or_default().trim().to_owned(),
+        .map(|sw| match (sw.live, sw.now, file.iter().rev().find(|(k, _)| k == sw.var)) {
+            // Given at once: what this run has (F2 and F3 change it too).
+            (Some(_), Some(now), _) => now(),
+            (_, _, Some((_, v))) => v.clone(),
+            _ => std::env::var(sw.var).unwrap_or_default().trim().to_owned(),
         })
         .collect();
 }
@@ -561,8 +734,29 @@ fn opt_picks(s: &State, o: usize) -> Vec<Pick> {
     let def = s.opts[o].def;
     match on_off(def.choices) {
         Some((off, on)) => vec![Some(off), Some(on)],
+        // The resolution: the sizes of the console the next start runs as.
+        None if def.key == "resolution" => {
+            let sizes = if next_series_s(s) { SERIES_S_SIZES } else { SERIES_X_SIZES };
+            std::iter::once(None)
+                .chain(sizes.iter().filter_map(|size| def.choices.iter().position(|c| c.text == *size)).map(Some))
+                .collect()
+        }
         None => std::iter::once(None).chain((0..def.choices.len()).map(Some)).collect(),
     }
+}
+
+/// The resolution row's sizes on each console (Darner's Series X and
+/// Series S resolutions, as the output sizes the layer offers).
+const SERIES_X_SIZES: [&str; 3] = ["3840x2160", "2560x1440", "1920x1080"];
+const SERIES_S_SIZES: [&str; 3] = ["1920x1080", "1664x936", "1280x720"];
+
+/// Whether the next start runs as the Series S: the CONSOLE row's, or this
+/// run's console where the command line chose it (`--series-s` wins).
+fn next_series_s(s: &State) -> bool {
+    let picked = s.menu.switches.get(SW_CONSOLE).is_some_and(|v| v.eq_ignore_ascii_case("series-s"));
+    let by_line = crate::console::current() == crate::console::Console::SeriesS
+        && !std::env::var("LARP_CONSOLE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("series-s"));
+    picked || by_line
 }
 
 /// Whether an on/off option is on now (its default is the layer's own: on
@@ -625,7 +819,14 @@ fn change(s: &mut State, i: usize, step: isize) {
             let at = sw.values.iter().position(|(v, _)| v.eq_ignore_ascii_case(&s.menu.switches[w]));
             let to = sw.values[next(at, sw.values.len())].0;
             s.menu.switches[w] = to.to_owned();
+            if let Some(live) = sw.live {
+                live(sw.var, to);
+            }
             match switches_write(sw.var, to) {
+                Ok(file) if sw.live.is_some() => {
+                    println!("settings       menu: {}={to} in {}, at once", sw.var, file.display());
+                    "SAVED. ON NOW".to_owned()
+                }
                 Ok(file) => {
                     println!("settings       menu: {}={to} in {}, at the next start", sw.var, file.display());
                     if crate::modules::lifecycle::can_restart() {
@@ -640,8 +841,32 @@ fn change(s: &mut State, i: usize, step: isize) {
                 }
             }
         }
+        What::Folder(cache) => super::folders::step(cache, step),
+        What::Bindings => open_bindings(),
     };
     s.menu.note = note;
+}
+
+/// KEY BINDINGS: `bindings.ini` in Notepad (written with the defaults
+/// first if there is none).
+fn open_bindings() -> String {
+    let path = match crate::modules::gameinput::mnk::bindings_written() {
+        Ok(path) => path,
+        Err(e) => {
+            tracing::warn!("settings: bindings.ini not written ({e})");
+            return "COULD NOT WRITE BINDINGS.INI".to_owned();
+        }
+    };
+    match std::process::Command::new("notepad.exe").arg(&path).spawn() {
+        Ok(_) => {
+            println!("settings       menu: {} opened in Notepad", path.display());
+            "OPENED IN NOTEPAD: SAVE IT, THE GAME READS IT AGAIN AT ONCE".to_owned()
+        }
+        Err(e) => {
+            tracing::warn!("settings: Notepad not started for {} ({e})", path.display());
+            "COULD NOT START NOTEPAD".to_owned()
+        }
+    }
 }
 
 fn saved_note(saved: Result<(), String>, live: bool) -> String {
@@ -808,6 +1033,9 @@ fn reset(s: &mut State) {
     for (w, sw) in SWITCHES.iter().enumerate() {
         if !s.menu.switches[w].is_empty() {
             s.menu.switches[w].clear();
+            if let Some(live) = sw.live {
+                live(sw.var, "");
+            }
             failed |= switches_write(sw.var, "").is_err();
         }
     }
@@ -951,9 +1179,11 @@ fn hint(s: &State) -> &'static str {
 fn value_colour(key: &str, shown: &str) -> Rgb {
     let first = shown.split([' ', '(']).next().unwrap_or("");
     match first {
-        "ON" | "2X" | "3X" | "4X" | "BOOST" => theme::MINT,
-        "OFF" | "NONE" => theme::MUTED,
-        _ if matches!(key, "resolution" | "upscaler" | "upscaler_mode" | "controls" | "LARP_ASPECT") => theme::CYAN,
+        "ON" | "2X" | "3X" | "4X" | "BOOST" | "SHOWN" => theme::MINT,
+        "OFF" | "NONE" | "HIDDEN" => theme::MUTED,
+        _ if matches!(key, "resolution" | "upscaler" | "upscaler_mode" | "controls" | "LARP_ASPECT" | "LARP_CONSOLE") => {
+            theme::CYAN
+        }
         _ => theme::TEXT,
     }
 }
@@ -1020,17 +1250,38 @@ fn row_of(s: &State, i: usize) -> Row {
             let now = &s.menu.switches[w];
             let at = sw.values.iter().position(|(v, _)| v.eq_ignore_ascii_case(now));
             let value = at.map_or_else(|| now.to_ascii_uppercase(), |a| sw.values[a].1.to_owned());
-            let toggle = (sw.values.len() == 2).then(|| at == Some(1));
-            let running = std::env::var(sw.var).unwrap_or_default();
-            let changed = !running.trim().eq_ignore_ascii_case(now);
+            // On and off, or shown and hidden: drawn as a switch.
+            let lit = |a: usize| matches!(sw.values[a].1, "ON" | "SHOWN");
+            let toggle = (sw.values.len() == 2 && (lit(0) || lit(1))).then(|| at.is_some_and(lit));
+            let running = match sw.now {
+                Some(this_run) => this_run(),
+                None => std::env::var(sw.var).unwrap_or_default(),
+            };
+            let live = sw.live.is_some();
+            let changed = !live && !running.trim().eq_ignore_ascii_case(now);
             let detail = changed.then(|| {
                 let shown = sw.values.iter().find(|(v, _)| v.eq_ignore_ascii_case(running.trim())).map_or(running.trim().to_ascii_uppercase(), |x| x.1.to_owned());
                 format!("THIS RUN: {shown}")
             });
             let colour = value_colour(sw.var, &value);
             let place = if toggle.is_some() { None } else { at.map(|a| (a + 1, sw.values.len())) };
-            Row::Setting { label, value, detail, colour, changed, live: false, toggle, place }
+            Row::Setting { label, value, detail, colour, changed, live, toggle, place }
         }
+        What::Folder(cache) => {
+            let f = super::folders::row(cache);
+            let colour = if f.outside { theme::AMBER } else { theme::TEXT };
+            Row::Setting { label, value: f.value, detail: f.detail, colour, changed: f.changed, live: false, toggle: None, place: f.place }
+        }
+        What::Bindings => Row::Setting {
+            label,
+            value: "OPEN IN NOTEPAD".to_owned(),
+            detail: Some(crate::modules::gameinput::mnk::bindings_path().display().to_string().to_ascii_uppercase()),
+            colour: theme::CYAN,
+            changed: false,
+            live: true,
+            toggle: None,
+            place: None,
+        },
     }
 }
 
@@ -1086,7 +1337,7 @@ fn show(s: &State) {
         .collect();
     let picked = shown.iter().position(|l| *l == s.menu.at);
     let about = match s.menu.at {
-        Line::Tabs => "WHICH ROWS ARE SHOWN: LEFT AND RIGHT, Q AND E OR THE SHOULDER BUTTONS TURN THE PAGE. PICTURE, EFFECTS, FRAME GEN, DISPLAY, CONTROLS, TOOLS (SHADERS, SAVES, LOGS, RESET) AND ADVANCED.".to_owned(),
+        Line::Tabs => "WHICH ROWS ARE SHOWN: LEFT AND RIGHT, Q AND E OR THE SHOULDER BUTTONS TURN THE PAGE. PICTURE, EFFECTS, MEMORY, FRAME GEN, DISPLAY, STATS, CONTROLS, TOOLS (FOLDERS, SHADERS, SAVES, LOGS, RESET) AND ADVANCED.".to_owned(),
         Line::Item(i) => items()[i].about.clone(),
         Line::Action(a) => ACTIONS[a].2.to_owned(),
     };

@@ -16,6 +16,11 @@
 //! up and down where `bindings.ini` binds it to nothing. In a vehicle's
 //! driver seat MoveUp and MoveDown also press the right and left triggers.
 //! F8 switches the vehicle camera's auto-centre.
+//!
+//! With a pad, Mouse capture (the F1 menu's, `crate::settings::player`)
+//! holds and hides the pointer the same way while the title plays, and lets
+//! it go at the same points; the mouse then moves nothing (Darner's
+//! `DARNER_MOUSE_CAPTURE`).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering::Relaxed};
@@ -259,6 +264,43 @@ fn parse(file: &str) -> Result<Bindings, String> {
     Ok(b)
 }
 
+/// The bindings' file ([`bindings_path`]), written with the defaults first
+/// if there is none (the settings menu's KEY BINDINGS opens it).
+pub fn bindings_written() -> std::io::Result<PathBuf> {
+    let path = bindings_path();
+    if !path.exists() {
+        std::fs::write(&path, DEFAULT_BINDINGS)?;
+        println!("bindings       {} written with the defaults", path.display());
+    }
+    Ok(path)
+}
+
+/// Mouse capture with a pad: the pointer held while the title plays.
+fn pad_capture() -> bool {
+    !on() && crate::settings::player::mouse_capture()
+}
+
+/// With a pad and Mouse capture on, at every poll: the pointer held in the
+/// window while it has the focus and the title plays, let go in its menus,
+/// on its map, with the settings menu open or after a click away.
+fn hold_for_pad() {
+    if !pad_capture() {
+        if CAPTURED.load(Relaxed) {
+            release();
+        }
+        return;
+    }
+    let hwnd = window();
+    // SAFETY: plain queries.
+    let focused = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() } == hwnd;
+    let menu = MENU_TAKES.load(Relaxed) || larp_gpu::pipeline::holding_input();
+    if !focused || menu || mousehook::is_menu_or_paused() || !ARMED.load(Relaxed) {
+        release();
+    } else {
+        capture(hwnd);
+    }
+}
+
 /// Where the bindings are: `LARP_MNK_BINDINGS`, else `bindings.ini` beside
 /// the settings file.
 pub fn bindings_path() -> PathBuf {
@@ -436,7 +478,7 @@ fn window() -> HWND {
 /// A message of the title's window, before the title's procedure. `Some`
 /// is the answer when the title is not to see it.
 pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
-    if !on() {
+    if !on() && !pad_capture() {
         if CAPTURED.load(Relaxed) {
             release();
         }
@@ -798,6 +840,7 @@ fn same_key(bound: u8, held: u8) -> bool {
 /// `bindings.ini` has never read (the keyboard's own table then).
 pub(super) fn pad(keys: &[KeyState]) -> Option<PadState> {
     if !on() {
+        hold_for_pad();
         return None;
     }
     let b = config()?;

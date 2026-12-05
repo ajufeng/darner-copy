@@ -11,7 +11,9 @@
 //!   `--dlss` `LARP_UPSCALER` and `LARP_UPSCALER_SCALE`, `--framegen`
 //!   `LARP_FRAME_GENERATION`, `--fg-type` `LARP_FRAME_GENERATOR`, `--reflex`
 //!   `LARP_REFLEX`, `--fps` `LARP_FRAME_RATE`, and `--series-s` the console
-//!   model. One given wins over the settings file for that run (F1 shows it
+//!   model (else the switches file's `LARP_CONSOLE=series-s`, F1's CONSOLE;
+//!   `LARP_CARD_BUDGET_MB` there is `larp run --card-budget`, F1's VIDEO
+//!   MEMORY LIMIT). One given wins over the settings file for that run (F1 shows it
 //!   as set from outside); one not given leaves it to the settings file.
 //! - The switches file, `%LOCALAPPDATA%\larp\larp-settings.txt`: one
 //!   `LARP_NAME=value` a line, put into the environment at every start (an
@@ -174,7 +176,7 @@ pub(crate) fn start(o: &Play, bare: bool) -> Result<()> {
             true,
             ready.console,
             None,
-            None,
+            ready.card_budget,
             &o.title_args,
         )
     });
@@ -191,6 +193,9 @@ pub(crate) fn start(o: &Play, bare: bool) -> Result<()> {
 struct Ready {
     exe: PathBuf,
     console: crate::Console,
+    /// `LARP_CARD_BUDGET_MB` (the F1 menu's VIDEO MEMORY LIMIT), as
+    /// `larp run --card-budget` takes it.
+    card_budget: Option<u64>,
 }
 
 /// Finds the title, offers what is missing, and puts the switches into the
@@ -293,8 +298,23 @@ fn prepare(o: &Play) -> Result<Ready> {
     }
     // After the switches file and `--set`: their `LARP_UPDATE_CHECK=0` counts too.
     check_for_update(std::env::var(UPDATE_CHECK).is_ok_and(|v| v.trim() == "0"));
-    let console = if o.series_s { crate::Console::SeriesS } else { crate::Console::SeriesX };
-    Ok(Ready { exe, console })
+    // `--series-s`, else the switches file's `LARP_CONSOLE=series-s` (the F1 menu's CONSOLE).
+    let console = if o.series_s || series_s_switch() { crate::Console::SeriesS } else { crate::Console::SeriesX };
+    let card_budget = std::env::var(CARD_BUDGET).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|mb| *mb >= 1024);
+    if let Some(mb) = card_budget {
+        println!("card memory    budget {mb} MB ({CARD_BUDGET}, the settings menu's VIDEO MEMORY LIMIT)");
+    }
+    Ok(Ready { exe, console, card_budget })
+}
+
+/// The console the switches file names (`LARP_CONSOLE`): `series-s` (or
+/// `s`) for the Series S; anything else the Series X.
+const CONSOLE: &str = "LARP_CONSOLE";
+/// The card memory budget in MB, as `larp run --card-budget` (1024 or more).
+const CARD_BUDGET: &str = "LARP_CARD_BUDGET_MB";
+
+fn series_s_switch() -> bool {
+    std::env::var(CONSOLE).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "series-s" | "seriess" | "s"))
 }
 
 /// What a new switches file says.
