@@ -119,8 +119,9 @@ pub(super) fn row(cache: bool) -> Shown {
         let letter = path.chars().next().map(|c| c.to_ascii_uppercase());
         fixed_drives().into_iter().find(|(l, _)| Some(*l) == letter).map(|(_, gb)| gb)
     };
+    // Darner's texts for the default folders.
     let value = if pick.is_empty() {
-        "DEFAULT".to_owned()
+        if cache { "DEFAULT CACHE FOLDER" } else { "DEFAULT (APPDATA ON C:)" }.to_owned()
     } else {
         match free(pick) {
             Some(gb) => format!("{} ({gb} GB FREE)", pick.to_ascii_uppercase()),
@@ -188,7 +189,7 @@ pub(super) fn step(cache: bool, step: isize) -> String {
         }
         Err(e) => {
             tracing::warn!("settings: {} not written ({e})", file.display());
-            "COULD NOT SAVE FOLDERS.TXT".to_owned()
+            "COULD NOT SAVE THE FOLDERS".to_owned()
         }
     }
 }
