@@ -1,7 +1,7 @@
 //! The layer's settings for the title (`larp_game::settings`): the
 //! settings file beside the saves, the values it gives put into the
 //! title's settings blocks at the title's own points, and the menu over
-//! the game that changes them (F10, [`input`]).
+//! the game that changes them (the F1 menu, [`input`]).
 //!
 //! How a value reaches the title: at the entry of every
 //! `frame_settings_mgr_apply` ([`applying`]), the block the title is about
@@ -20,8 +20,7 @@
 
 mod file;
 mod menu;
-// The menu's Game page: the player's own rows and actions (ported from
-// Darner's F1 menu).
+// The F1 menu's player rows (ported from Darner's F1 menu).
 pub mod player;
 
 use std::path::{Path, PathBuf};
@@ -31,7 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
-pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
+pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PAD, PREV_PAGE, RIGHT, TOGGLE, UP, input};
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -128,7 +127,7 @@ struct State {
     live: bool,
     /// The title's first apply was seen.
     applied: bool,
-    /// The menu's Game page ([`player`]).
+    /// The F1 menu's player rows ([`player`]).
     player: player::Player,
 }
 

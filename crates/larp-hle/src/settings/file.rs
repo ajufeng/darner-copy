@@ -71,7 +71,7 @@ impl File {
         self.set_in(key, value, section(page));
     }
 
-    /// [`File::set`] in the section named `section` (the Game page's
+    /// [`File::set`] in the section named `section` (the player's
     /// options, `super::player`, have a section of their own).
     pub(super) fn set_in(&mut self, key: &str, value: &str, section: &str) {
         let line = format!("{key} = {value}");
@@ -156,7 +156,7 @@ pub(super) fn default_text() -> String {
 ; console build has no menu for, and the layer's own options.
 ;
 ; `default` leaves the title's own value (the layer's, for one of the layer's options): with every key at
-; default this file changes nothing. The menu over the game (F10) shows the same options and writes
+; default this file changes nothing. The menu over the game (F1) shows the same options and writes
 ; each change here at once, keeping these comments. An environment variable that sets the same thing
 ; (each option's comment names it) wins over this file. Unknown keys and values not listed are
 ; reported in the log and ignored.
@@ -186,7 +186,7 @@ pub(super) fn default_text() -> String {
             out.push_str(&format!("{} = default\n", s.key));
         }
     }
-    // The Game page's options (`super::player`).
+    // The player's options (`super::player`).
     out.push_str(&super::player::default_text());
     out
 }

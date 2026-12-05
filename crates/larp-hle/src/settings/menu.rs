@@ -1,16 +1,39 @@
-//! The settings menu over the game: toggled with F10 or F1, driven by a pad's
-//! d-pad or left stick, A and B and the shoulders, or by the keyboard's
-//! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
-//! gives the buttons held at each of its polls). While it is open, and
-//! until everything is let go after it closes, the title is given no pad
-//! or keyboard input. Drawn by `larp_gpu::overlay`.
+//! The F1 menu over the game: Darner's F1 menu on the layer's settings.
+//! F1 shows and hides it; the pages are tabs under its title (Q and E, Tab,
+//! Page Up and Page Down, a pad's shoulders, or Left and Right with the tabs
+//! picked turn them); Up and Down pick a row, Left and Right change its value
+//! (written to the settings file at once), Enter runs the button picked; Esc
+//! or B closes. An arrow held repeats. The buttons that restart or close the
+//! game, clear the shader cache, reset everything or import a save ask for a
+//! second Enter first. With `LARP_MENU_PAD=1` a pad's two stick buttons
+//! pressed together also show and hide it (`crate::modules::gameinput`).
+//! While it is open, and until everything is let go after it closes, the
+//! title is given no pad or keyboard input, and the mouse is let go
+//! (`crate::modules::gameinput::mnk::menu_takes`).
+//!
+//! What each row changes:
+//! - the settings file's options (`larp_game::settings`, `super`): the
+//!   layer's rendering does the work, at once or at the next start as each
+//!   option says;
+//! - the player's own options (`super::player`);
+//! - the switches `larp play` reads at every start from
+//!   `%LOCALAPPDATA%\larp\larp-settings.txt` (full screen, HDR, the
+//!   output's shape): at the next start.
+//!
+//! Drawn by `larp_gpu::overlay::f1`. Ported from Darner's
+//! darner-gpu/src/host/menu.rs (its pages, rows, buttons, keys, the pad's
+//! shortcut from darner-hle's menu_pad.rs); Darner's rendering switches,
+//! presets, auto-detect, shader preload and language rows are not ported,
+//! the layer has none of them.
 
+use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use larp_game::settings::{Page, When};
-use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
+use larp_game::settings::{Page, SETTINGS, When};
+use larp_gpu::overlay::f1::{self, Rgb, Row, View, theme};
 
-use super::{Pick, QUEUED, State, file, save, state};
+use super::{Pick, QUEUED, State, player, save, state};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -22,95 +45,301 @@ pub const BACK: u32 = 0x20;
 pub const PREV_PAGE: u32 = 0x40;
 pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
+/// Not an action: a pad gave some of what is held (the hints then name the
+/// pad's buttons).
+pub const PAD: u32 = 0x200;
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
-/// A direction held repeats after this, then this often.
-const REPEAT_AFTER: Duration = Duration::from_millis(350);
-const REPEAT_EVERY: Duration = Duration::from_millis(90);
+/// A direction held repeats after this, then this often (Darner's).
+const REPEAT_AFTER: Duration = Duration::from_millis(300);
+const REPEAT_EVERY: Duration = Duration::from_millis(60);
 
-pub(super) const COLUMNS: u16 = 76;
-/// Options shown at once; the list scrolls past them.
-pub(super) const VISIBLE: usize = 14;
-pub(super) const LABEL_AT: u16 = 2;
-pub(super) const VALUE_AT: u16 = 34;
-pub(super) const WHEN_AT: u16 = 60;
-/// Rows of the selected option's description.
-pub(super) const ABOUT_ROWS: usize = 2;
-/// Rows of when its change takes effect.
-pub(super) const EFFECT_ROWS: usize = 2;
+/// The box's title, and the foot's link to where this comes from.
+const TITLE: &str = "DARNER SETTINGS";
+const LINK: &str = "GIT.GTAHUB.ST/TRUSTNO1/DARNER";
+
+/// The pages, in the tabs' order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    Picture,
+    Effects,
+    FrameGen,
+    Display,
+    Controls,
+    Tools,
+    Advanced,
+}
+
+const TABS: [(Tab, &str); 7] = [
+    (Tab::Picture, "PICTURE"),
+    (Tab::Effects, "EFFECTS"),
+    (Tab::FrameGen, "FRAME GEN"),
+    (Tab::Display, "DISPLAY"),
+    (Tab::Controls, "CONTROLS"),
+    (Tab::Tools, "TOOLS"),
+    (Tab::Advanced, "ADVANCED"),
+];
+
+/// A switch of the switches file `larp play` reads at every start: its
+/// variable, and its values with their names (`""`: not set).
+struct Switch {
+    var: &'static str,
+    values: &'static [(&'static str, &'static str)],
+}
+
+const FULLSCREEN: Switch = Switch {
+    var: "LARP_FULLSCREEN",
+    values: &[("", "OFF"), ("1", "ON"), ("stretch", "ON, STRETCHED")],
+};
+const HDR: Switch = Switch { var: "LARP_HDR", values: &[("", "OFF"), ("1", "ON")] };
+const ASPECT: Switch = Switch {
+    var: "LARP_ASPECT",
+    values: &[
+        ("", "AS THE RESOLUTION"),
+        ("16:9", "16:9 (2560X1440)"),
+        ("16:10", "16:10 (2304X1440)"),
+        ("21:9", "21:9 (3440X1440)"),
+        ("32:9", "32:9 (5120X1440)"),
+        ("4:3", "4:3 (1920X1440)"),
+        ("auto", "AUTO (THE MONITOR'S)"),
+    ],
+};
+const SWITCHES: [&Switch; 3] = [&FULLSCREEN, &HDR, &ASPECT];
+
+/// What a row changes.
+#[derive(Clone, Copy)]
+enum What {
+    /// One of the settings file's options, by its key.
+    Opt(&'static str),
+    /// One of the player's own options (`super::player::VALUES`).
+    Player(usize),
+    /// One of [`SWITCHES`], by its place.
+    Switch(usize),
+}
+
+/// A row of a page: what it changes, its name and what it does (in
+/// capitals, as Darner's), and whether its switch shows the opposite of the
+/// option (on: the effect is there; the option takes it away).
+struct Item {
+    what: What,
+    tab: Tab,
+    label: String,
+    about: String,
+    invert: bool,
+}
+
+/// Darner's rows, on the layer's options. Every option of the settings file
+/// not named here is on ADVANCED.
+#[rustfmt::skip]
+const ROWS: &[(Tab, What, &str, &str, bool)] = &[
+    (Tab::Picture, What::Opt("resolution"), "RESOLUTION",
+     "THE SIZE THE GAME DRAWS ITS PICTURE AT: ITS WINDOW AND BACK BUFFERS. THE TITLE MAKES THEM ONCE, AT THE START.", false),
+    (Tab::Picture, What::Switch(2), "ASPECT RATIO",
+     "THE SHAPE OF THE PICTURE, AT 1440 LINES (SERIES X). PICK YOUR MONITOR'S SHAPE TO FILL IT; ANOTHER SHAPE IS SHOWN WITH BLACK BARS. THE GAME'S MENUS ARE LAID OUT FOR IT.", false),
+    (Tab::Picture, What::Opt("upscaler"), "DLSS/FSR",
+     "WHAT UPSCALES THE PICTURE: NVIDIA DLSS (RTX), OR AMD FSR (FSR 4 ON THE CARDS THAT HAVE IT). THE GAME DRAWS A SMALLER PICTURE THAT IS UPSCALED. OFF: THE GAME'S OWN.", false),
+    (Tab::Picture, What::Opt("upscaler_mode"), "DLSS/FSR MODE",
+     "HOW SMALL A PICTURE THE GAME DRAWS FOR DLSS OR FSR. QUALITY LOOKS BEST, PERFORMANCE AND ULTRA PERFORMANCE ARE FASTER.", false),
+    (Tab::Picture, What::Opt("dlss_preset"), "DLSS MODEL",
+     "THE DLSS MODEL THAT UPSCALES: THE TRANSFORMER MODELS J, K, L AND M, THE OLDER E AND F, OR AUTO: WHAT NVIDIA ADVISES FOR THE MODE.", false),
+    (Tab::Picture, What::Opt("upscaler_sharpening"), "SHARPEN AMOUNT",
+     "SHARPENS THE UPSCALED PICTURE: FSR'S OWN UNDER FSR, NIS UNDER DLSS. HIGHER IS SHARPER. ONLY WITH DLSS OR FSR ON.", false),
+    (Tab::Picture, What::Opt("reflex"), "NVIDIA REFLEX",
+     "CUTS INPUT LAG: EACH FRAME STARTS AS LATE AS THE CARD CAN TAKE IT, SO WHAT YOU PRESS SHOWS SOONER. BOOST KEEPS THE CARD'S CLOCKS UP. NVIDIA CARDS.", false),
+    (Tab::Picture, What::Opt("frame_rate"), "FRAME RATE CAP",
+     "THE MOST FRAMES A SECOND. 30 IS WHAT THE GAME RUNS AT ON THE CONSOLE. A CAP KEEPS FRAMES EVEN AND THE CARD COOLER. UNLOCKED: AS MANY AS THE PC MAKES.", false),
+    (Tab::Picture, What::Opt("texture_detail"), "TEXTURE QUALITY",
+     "LESS VIDEO MEMORY, BLURRIER UP CLOSE: STREAMED TEXTURES ONE OR TWO LEVELS COARSER. FOR A CARD WHOSE MEMORY FILLS (THE VRAM ROW OF F3).", false),
+    (Tab::Effects, What::Opt("no_aim_vignette"), "AIM AND SPEED VIGNETTE",
+     "OFF: NO BLACK VIGNETTE WHEN AIMING OR MOVING FAST; THE EXPOSURE STAYS TOO.", true),
+    (Tab::Effects, What::Opt("no_lens_flare"), "LENS FLARE",
+     "OFF: NO LENS FLARE.", true),
+    (Tab::Effects, What::Opt("motion_blur"), "MOTION BLUR",
+     "THE GAME'S MOTION BLUR.", false),
+    (Tab::Effects, What::Opt("motion_blur_scale"), "MOTION BLUR STRENGTH",
+     "HOW STRONG THE MOTION BLUR IS, A FACTOR ON ITS LENGTH (THE GAME'S IS 1).", false),
+    (Tab::Effects, What::Opt("motion_blur_limit"), "MOTION BLUR LIMIT",
+     "THE LONGEST BLUR (THE GAME'S IS 16).", false),
+    (Tab::Effects, What::Opt("taa"), "TEMPORAL ANTI-ALIASING",
+     "THE GAME'S TAA: 0 TURNS IT OFF, 1 IS THE GAME'S OWN.", false),
+    (Tab::Effects, What::Opt("gamma"), "GAMMA",
+     "THE PICTURE'S GAMMA: 15 IS THE GAME'S OWN, LOWER IS DARKER.", false),
+    (Tab::FrameGen, What::Opt("frame_generation"), "FRAME GENERATION",
+     "ADDS FRAMES MADE BETWEEN THE GAME FRAMES: SMOOTHER MOTION, A LITTLE MORE DELAY ON YOUR INPUT. 2X SHOWS TWICE THE FRAMES; 3X AND 4X NEED AN RTX 50 CARD (OR A MOD). NEEDS DLSS OR FSR.", false),
+    (Tab::FrameGen, What::Opt("frame_generator"), "FRAME GEN TYPE",
+     "WHICH FRAME GENERATION: NVIDIA DLSS (RTX 40 AND LATER) OR AMD FSR. EITHER WORKS WITH EITHER UPSCALER.", false),
+    (Tab::FrameGen, What::Opt("movie_frame_generation"), "FRAME GEN PAUSED IN MOVIES",
+     "ON: NO FRAMES ARE MADE WHILE A MOVIE PLAYS FULL SCREEN (THEY MAKE ITS BORDERS AND CUTS FLICKER). A VIDEO ON A SCREEN IN THE WORLD DOES NOT PAUSE IT.", false),
+    (Tab::FrameGen, What::Opt("mfg_unlocker"), "MFG UNLOCKER (MOD, RTX 20/30)",
+     "A MOD, NOT OURS: DLSS FRAME GEN ON RTX 20 AND 30 CARDS, LOADED AT THE START WITH FRAME GEN ON. NVIDIA DOES NOT SUPPORT IT. IF THE GAME FAILS, TURN IT OFF.", false),
+    (Tab::Display, What::Switch(0), "FULLSCREEN (NO BORDER)",
+     "ON: THE GAME FILLS THE SCREEN IN A WINDOW WITH NO BORDER, BLACK BARS WHERE THE SCREEN IS ANOTHER SHAPE; STRETCHED: NO BARS. OFF: A WINDOW (ALT+ENTER STILL FILLS THE SCREEN).", false),
+    (Tab::Display, What::Switch(1), "HDR (TURN ON WINDOWS HDR)",
+     "ON: THE GAME RENDERS HDR FOR YOUR SCREEN. TURN ON HDR IN WINDOWS FIRST. OFF: SDR, AS BEFORE.", false),
+    (Tab::Display, What::Opt("skip_intro_movies"), "SKIP INTRO VIDEOS",
+     "SKIPS THE LOGOS AND INTRO VIDEOS AT THE START. VIDEOS DURING PLAY STILL PLAY.", false),
+    // MOUSE AND KEYBOARD (crate::modules::gameinput::mnk; keys in bindings.ini).
+    (Tab::Controls, What::Opt("controls"), "MOUSE AND KEYBOARD",
+     "MOUSE AND KEYBOARD: THE KEYS OF BINDINGS.INI (BESIDE THE SETTINGS FILE) PRESS THE PAD, THE MOUSE AIMS 1:1 AND IS HELD IN THE WINDOW. GAMEPAD: CONTROLLERS, AND THE KEYBOARD'S OWN STAND-IN PAD.", false),
+    (Tab::Controls, What::Opt("button_prompts"), "BUTTON PROMPTS",
+     "THE PICTURES OF THE GAME'S BUTTON PROMPTS: XBOX BUTTONS, A PLAYSTATION PAD'S SYMBOLS, OR THE KEYS BINDINGS.INI BINDS.", false),
+    (Tab::Controls, What::Opt("vehicle_auto_centre"), "VEHICLE AUTO-CENTER",
+     "ON: THE GAME SWINGS THE CAMERA BACK BEHIND A VEHICLE YOU DRIVE. OFF: THE CAMERA STAYS WHERE YOU TURNED IT.", false),
+    (Tab::Controls, What::Opt("mouse_sensitivity"), "MOUSE SENSITIVITY",
+     "HOW FAR THE CAMERA TURNS FOR THE MOUSE'S MOVE, AS A MULTIPLE OF THE 1:1 AIM.", false),
+    (Tab::Controls, What::Opt("mouse_invert_y"), "INVERT MOUSE UP/DOWN",
+     "ON: MOUSE FORWARD LOOKS DOWN.", false),
+    (Tab::Controls, What::Player(player::IME), "ENGLISH KEYBOARD",
+     "ON: AN ENGLISH KEYBOARD LAYOUT IS USED IN THE GAME WINDOW, SO ANOTHER LANGUAGE'S INPUT METHOD DOES NOT TAKE THE KEYS.", false),
+    (Tab::Controls, What::Player(player::KEY_SPEED), "MAP KEY SPEED",
+     "HOW FAR THE KEYS PUSH THE STICK IN THE MAP AND MENUS, SO WASD MOVES THE SELECTION SLOWER. 1 IS FULL SPEED. ON FOOT THE KEYS ARE NOT CHANGED.", false),
+];
+
+/// Every row: [`ROWS`], then the settings file's other options on ADVANCED.
+fn items() -> &'static [Item] {
+    static ITEMS: OnceLock<Vec<Item>> = OnceLock::new();
+    ITEMS.get_or_init(|| {
+        let mut all: Vec<Item> = ROWS
+            .iter()
+            .filter(|(_, what, ..)| !matches!(what, What::Opt(key) if !SETTINGS.iter().any(|s| s.key == *key)))
+            .map(|&(tab, what, label, about, invert)| Item { what, tab, label: label.to_owned(), about: about.to_owned(), invert })
+            .collect();
+        for s in SETTINGS {
+            if ROWS.iter().any(|(_, what, ..)| matches!(what, What::Opt(key) if *key == s.key)) {
+                continue;
+            }
+            let about = match s.page {
+                Page::Untested => format!("UNTESTED: {}", s.about.to_ascii_uppercase()),
+                _ => s.about.to_ascii_uppercase(),
+            };
+            all.push(Item { what: What::Opt(s.key), tab: Tab::Advanced, label: s.label.to_ascii_uppercase(), about, invert: false });
+        }
+        all
+    })
+}
+
+/// The buttons: the TOOLS page's, then those on every page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    ClearShaders,
+    Reset,
+    Export,
+    Import,
+    ZipLogs,
+    Close,
+    SaveQuit,
+    SaveRestart,
+    Save,
+}
+
+const ACTIONS: [(Action, &str, &str, Rgb); 9] = [
+    (Action::ClearShaders, "CLEAR SHADER CACHE (RESTARTS THE GAME)",
+     "DELETES THE TRANSLATED SHADERS AND PIPELINES MADE SO FAR AND RESTARTS. THEY ARE MADE AGAIN AS THE GAME NEEDS THEM: EXPECT STUTTER FOR A WHILE. SAVES ARE KEPT.", theme::AMBER),
+    (Action::Reset, "RESET ALL TO DEFAULTS",
+     "EVERY SETTING OF EVERY PAGE BACK TO ITS DEFAULT, WRITTEN AT ONCE. SOME APPLY AT THE NEXT START. YOUR GAME SAVES ARE KEPT.", theme::AMBER),
+    (Action::Export, "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)",
+     "MAKES A ZIP OF YOUR SAVE IN SAVES, IN THE FOLDER OF THE GAME'S EXECUTABLE. SEND THAT ZIP TO SHARE IT. YOUR SAVE STAYS AS IT IS; GAME SETTINGS ARE LEFT OUT.", theme::CYAN),
+    (Action::Import, "IMPORT SAVE (PICK FROM SAVES)",
+     "PUT A SAVE ZIP INTO SAVES, IN THE FOLDER OF THE GAME'S EXECUTABLE, THEN PRESS ENTER HERE AND PICK IT FROM THE LIST. YOUR GAME SETTINGS ARE KEPT.", theme::CYAN),
+    (Action::ZipLogs, "ZIP LOGS FOR A BUG REPORT",
+     "ZIPS THE NEWEST PLAY LOG AND CRASH LOGS AND SHOWS THE ZIP IN FILE EXPLORER: ATTACH THAT ZIP TO YOUR ISSUE REPORT. NO SAVES, SETTINGS OR GAME FILES GO IN IT.", theme::CYAN),
+    (Action::Close, "CLOSE", "CLOSES THIS MENU. CHANGES ARE SAVED AS YOU MAKE THEM.", theme::LABEL),
+    (Action::SaveQuit, "SAVE AND CLOSE GAME",
+     "SAVES THESE SETTINGS AND CLOSES THE GAME. PROGRESS SINCE YOUR LAST GAME SAVE IS LOST.", theme::PINK),
+    (Action::SaveRestart, "SAVE AND RESTART NOW",
+     "SAVES THESE SETTINGS AND STARTS THE GAME AGAIN WITH THEM. PROGRESS SINCE YOUR LAST GAME SAVE IS LOST.", theme::PINK),
+    (Action::Save, "SAVE FOR NEXT START",
+     "SAVES THESE SETTINGS FOR THE NEXT START. EACH CHANGE IS SAVED AS YOU MAKE IT TOO: THIS ONLY MAKES SURE.", theme::CYAN),
+];
+/// The first button shown on every page (the ones before it are on TOOLS).
+const EVERY_PAGE: usize = 5;
+
+/// The second Enter each of these asks for.
+fn confirm_text(action: Action) -> Option<&'static str> {
+    match action {
+        Action::ClearShaders => Some("ENTER AGAIN: SAVE, CLOSE THE GAME AND CLEAR SHADERS"),
+        Action::Reset => Some("ENTER AGAIN: EVERY SETTING BACK TO ITS DEFAULT"),
+        Action::SaveQuit => Some("ENTER AGAIN: SAVE AND CLOSE THE GAME"),
+        Action::SaveRestart => Some("ENTER AGAIN: SAVE AND RESTART THE GAME"),
+        _ => None,
+    }
+}
+
+/// What is picked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Line {
+    /// The tabs.
+    #[default]
+    Tabs,
+    /// A row, by its place in [`items`].
+    Item(usize),
+    /// A button, by its place in [`ACTIONS`].
+    Action(usize),
+}
+
+/// IMPORT SAVE's list: the saves in `Saves`, then a line back.
+struct Picking {
+    names: Vec<String>,
+    at: usize,
+    top: usize,
+}
+
+/// What asks for a second Enter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Armed {
+    Action(Action),
+    Import(usize),
+}
 
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
-    page: usize,
-    /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; 3],
-    top: [usize; 3],
-    /// While a value is being chosen: its index in the option's picks
-    /// (0 the default).
-    edit: Option<usize>,
+    tab: usize,
+    at: Line,
+    /// The first of the page's rows shown.
+    top: usize,
     /// What was held at the last poll.
     held: u32,
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
     /// Closed, and the title gets nothing until all is let go.
     swallow: bool,
-    /// A line for the next panel (a refused change).
-    note: Option<String>,
+    /// The foot's line: what was done, or asks.
+    note: String,
+    armed: Option<Armed>,
+    picking: Option<Picking>,
+    /// The switches file's values of [`SWITCHES`], read at each opening.
+    switches: Vec<String>,
+    /// A pad drove the menu last.
+    pad: bool,
 }
 
-const PAGES: [Page; 3] = [Page::Picture, Page::Untested, Page::Controls];
-
-// --- Game page (ported from Darner's F1 menu: `super::player`) ---
-/// The page of the player's own rows and actions, after the title's
-/// settings' pages; drawn and driven by `super::player`.
-pub(super) const GAME_PAGE: usize = PAGES.len();
-/// Every page: the title's settings' and the Game page.
-const PAGE_COUNT: usize = PAGES.len() + 1;
-/// The pages' names in the title row.
-const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "Untested", "Controls", "Game"];
-
-/// Draws the menu again if it is open (a Game page action that finished on
-/// a thread of its own).
+/// Draws the menu again if it is open (an action that finished on a thread
+/// of its own).
 pub(super) fn redraw(s: &State) {
     if s.menu.open {
         show(s);
     }
 }
-// --- end Game page ---
 
-/// The options of page `page`, by index into the state's.
-fn on_page(s: &State, page: usize) -> Vec<usize> {
-    (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == PAGES[page])
-        .collect()
-}
-
-/// Where `pick` stands in an option's picks: the default first.
-fn index(pick: Pick) -> usize {
-    pick.map_or(0, |i| i + 1)
-}
-
-fn pick(index: usize) -> Pick {
-    index.checked_sub(1)
-}
-
-/// The menu's share of a poll of the input: `held`, the actions held now,
-/// and whether anything at all is pressed. True if the title is to get no
-/// input from this poll.
+/// The menu's share of a poll of the input: `held`, the actions held now
+/// (with [`PAD`] if a pad gave some), and whether anything at all is
+/// pressed. True if the title is to get no input from this poll.
 pub fn input(held: u32, anything: bool) -> bool {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    let pad = held & PAD != 0;
+    let held = held & !PAD;
     let pressed = held & !s.menu.held;
     s.menu.held = held;
     if pressed & TOGGLE != 0 {
         if s.menu.open {
             close(s);
         } else {
-            s.menu.open = true;
-            s.menu.swallow = false;
+            open(s);
+            s.menu.pad = pad;
             show(s);
         }
         return true;
@@ -137,6 +366,7 @@ pub fn input(held: u32, anything: bool) -> bool {
         _ => {}
     }
     if act != 0 {
+        s.menu.pad = pad;
         act_on(s, act);
         if s.menu.open {
             show(s);
@@ -145,87 +375,240 @@ pub fn input(held: u32, anything: bool) -> bool {
     true
 }
 
+fn open(s: &mut State) {
+    s.menu.open = true;
+    s.menu.swallow = false;
+    s.menu.note.clear();
+    s.menu.armed = None;
+    s.menu.picking = None;
+    let file = switches_read();
+    s.menu.switches = SWITCHES
+        .iter()
+        .map(|sw| match file.iter().rev().find(|(k, _)| k == sw.var) {
+            Some((_, v)) => v.clone(),
+            None => std::env::var(sw.var).unwrap_or_default().trim().to_owned(),
+        })
+        .collect();
+}
+
 fn close(s: &mut State) {
     s.menu.open = false;
-    s.menu.edit = None;
     s.menu.repeat = None;
-    s.menu.note = None;
+    s.menu.note.clear();
+    s.menu.armed = None;
+    s.menu.picking = None;
     s.menu.swallow = true;
-    super::player::closed(&mut s.player);
-    overlay::hide();
+    f1::hide();
+}
+
+/// The rows of the page shown, by their place in [`items`].
+fn page_items(tab: usize) -> Vec<usize> {
+    let tab = TABS[tab % TABS.len()].0;
+    items().iter().enumerate().filter(|(_, i)| i.tab == tab).map(|(n, _)| n).collect()
+}
+
+/// The buttons of the page shown, by their place in [`ACTIONS`].
+fn page_actions(tab: usize) -> Vec<usize> {
+    let first = if TABS[tab % TABS.len()].0 == Tab::Tools { 0 } else { EVERY_PAGE };
+    (first..ACTIONS.len()).collect()
+}
+
+/// The page's lines in the order Up and Down go through them: the tabs, the
+/// rows, the buttons.
+fn page_lines(tab: usize) -> Vec<Line> {
+    std::iter::once(Line::Tabs)
+        .chain(page_items(tab).into_iter().map(Line::Item))
+        .chain(page_actions(tab).into_iter().map(Line::Action))
+        .collect()
 }
 
 fn act_on(s: &mut State, act: u32) {
-    let page = s.menu.page;
-    if page == GAME_PAGE {
-        match super::player::act(s, act) {
-            super::player::Then::Stay => {}
-            super::player::Then::Page(step) => {
-                s.menu.page = (GAME_PAGE as isize + PAGE_COUNT as isize + step) as usize % PAGE_COUNT;
+    // Only an Enter right after the first one does what asks for it.
+    let armed = s.menu.armed.take();
+    if s.menu.picking.is_some() {
+        pick_act(s, act, armed);
+        return;
+    }
+    if act & (PREV_PAGE | NEXT_PAGE) != 0 {
+        turn(s, if act & PREV_PAGE != 0 { -1 } else { 1 });
+        return;
+    }
+    let lines = page_lines(s.menu.tab);
+    let at = lines.iter().position(|l| *l == s.menu.at).unwrap_or(0);
+    let n = lines.len();
+    if act & (UP | DOWN) != 0 {
+        s.menu.note.clear();
+        s.menu.at = lines[if act & UP != 0 { (at + n - 1) % n } else { (at + 1) % n }];
+        follow(s);
+        return;
+    }
+    if act & (LEFT | RIGHT) != 0 {
+        let step = if act & LEFT != 0 { -1 } else { 1 };
+        match s.menu.at {
+            Line::Tabs => turn(s, step),
+            Line::Item(i) => change(s, i, step),
+            // The buttons lie side by side: Left and Right go from one to the next.
+            Line::Action(a) => {
+                let buttons = page_actions(s.menu.tab);
+                let b = buttons.iter().position(|&x| x == a).unwrap_or(0) as isize;
+                let to = (b + step).rem_euclid(buttons.len() as isize) as usize;
+                s.menu.at = Line::Action(buttons[to]);
+                s.menu.note.clear();
             }
-            super::player::Then::Close => close(s),
         }
         return;
     }
-    let list = on_page(s, page);
-    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let Some(&o) = list.get(at) else { return };
-    s.menu.note = None;
-    if let Some(e) = s.menu.edit {
-        let n = s.opts[o].def.choices.len() + 1;
-        if act & (UP | LEFT) != 0 {
-            s.menu.edit = Some((e + n - 1) % n);
-        } else if act & (DOWN | RIGHT) != 0 {
-            s.menu.edit = Some((e + 1) % n);
-        } else if act & CONFIRM != 0 {
-            s.menu.edit = None;
-            change(s, o, pick(e));
-        } else if act & BACK != 0 {
-            s.menu.edit = None;
+    if act & CONFIRM != 0 {
+        match s.menu.at {
+            Line::Tabs => turn(s, 1),
+            Line::Item(i) => change(s, i, 1),
+            Line::Action(a) => run(s, ACTIONS[a].0, armed),
         }
         return;
     }
-    if act & UP != 0 {
-        s.menu.cursor[page] = (at + list.len() - 1) % list.len();
-    } else if act & DOWN != 0 {
-        s.menu.cursor[page] = (at + 1) % list.len();
-    } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
-    } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % PAGE_COUNT;
-    } else if act & CONFIRM != 0 {
-        match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
-            Some(var) => {
-                s.menu.note = Some(format!(
-                    "Fixed by {var} in the environment: not changed here."
-                ))
-            }
-            None => s.menu.edit = Some(index(s.opts[o].wanted)),
-        }
-    } else if act & BACK != 0 {
+    if act & BACK != 0 {
         close(s);
-        return;
     }
-    // The cursor's row stays in view.
-    let page = s.menu.page;
-    if page >= PAGES.len() {
-        return;
+}
+
+/// Turns to the page `step` from the one shown, the tabs picked.
+fn turn(s: &mut State, step: isize) {
+    s.menu.tab = (s.menu.tab as isize + step).rem_euclid(TABS.len() as isize) as usize;
+    s.menu.at = Line::Tabs;
+    s.menu.top = 0;
+    s.menu.note.clear();
+}
+
+/// The list moves only as far as it must to show the row picked.
+fn follow(s: &mut State) {
+    if let Line::Item(i) = s.menu.at {
+        let rows = page_items(s.menu.tab);
+        if let Some(at) = rows.iter().position(|&r| r == i) {
+            s.menu.top = s.menu.top.clamp((at + 1).saturating_sub(f1::ROWS), at).min(rows.len().saturating_sub(f1::ROWS));
+        }
     }
-    let at = s.menu.cursor[page];
-    let top = &mut s.menu.top[page];
-    if at < *top {
-        *top = at;
-    } else if at >= *top + VISIBLE {
-        *top = at + 1 - VISIBLE;
+}
+
+// --- The rows' values ---
+
+/// The option of the settings' state with `key`.
+fn opt_of(s: &State, key: &str) -> Option<usize> {
+    s.opts.iter().position(|o| o.def.key == key)
+}
+
+/// The choices of an on/off option: its off and its on, by place, if it
+/// has two values 0 and not 0.
+fn on_off(choices: &[larp_game::settings::Choice]) -> Option<(usize, usize)> {
+    if choices.len() != 2 {
+        return None;
+    }
+    let off = choices.iter().position(|c| c.value == 0.0)?;
+    Some((off, 1 - off))
+}
+
+/// The values a row steps through (`None`: the default), for an option of
+/// the settings file: a switch's off and on, else the default and each choice.
+fn opt_picks(s: &State, o: usize) -> Vec<Pick> {
+    let def = s.opts[o].def;
+    match on_off(def.choices) {
+        Some((off, on)) => vec![Some(off), Some(on)],
+        None => std::iter::once(None).chain((0..def.choices.len()).map(Some)).collect(),
+    }
+}
+
+/// Whether an on/off option is on now (its default is the layer's own: on
+/// where that says on or paused).
+fn opt_on(s: &State, o: usize) -> bool {
+    let opt = &s.opts[o];
+    if let Some((_, v)) = &opt.env {
+        return *v != 0.0;
+    }
+    match opt.wanted {
+        Some(i) => opt.def.choices[i].value != 0.0,
+        None => opt.def.target.layer_default().is_some_and(|t| t == "on" || t == "paused"),
+    }
+}
+
+/// Changes row `i` by `step` through its values, written at once.
+fn change(s: &mut State, i: usize, step: isize) {
+    let item = &items()[i];
+    let next = |at: Option<usize>, n: usize| match at {
+        Some(at) => (at as isize + step).rem_euclid(n as isize) as usize,
+        None if step > 0 => 0,
+        None => n - 1,
+    };
+    let note = match item.what {
+        What::Opt(key) => {
+            let Some(o) = opt_of(s, key) else { return };
+            if let (Some(var), Some(_)) = (s.opts[o].def.env, &s.opts[o].env) {
+                s.menu.note = format!("FIXED BY {var} IN THE ENVIRONMENT: NOT CHANGED HERE");
+                return;
+            }
+            let picks = opt_picks(s, o);
+            let at = match on_off(s.opts[o].def.choices) {
+                Some((off, on)) => Some(picks.iter().position(|&p| p == Some(if opt_on(s, o) { on } else { off })).unwrap_or(0)),
+                None if s.opts[o].custom.is_some() => None,
+                None => picks.iter().position(|&p| p == s.opts[o].wanted),
+            };
+            let to = picks[next(at, picks.len())];
+            let saved = set_opt(s, o, to);
+            let live = matches!(s.opts[o].when(s.live), When::Now | When::Reset);
+            saved_note(saved, live)
+        }
+        What::Player(p) => {
+            let v = &player::VALUES[p];
+            if s.player.env[p].is_some() {
+                s.menu.note = format!("FIXED BY {} IN THE ENVIRONMENT: NOT CHANGED HERE", v.env);
+                return;
+            }
+            let picks: Vec<Option<usize>> = if v.choices == ["off", "on"] {
+                vec![Some(0), Some(1)]
+            } else {
+                std::iter::once(None).chain((0..v.choices.len()).map(Some)).collect()
+            };
+            let now = s.player.picks[p];
+            let at = picks.iter().position(|&x| x == now).or_else(|| now.is_none().then_some(v.default));
+            let to = picks[next(at, picks.len())];
+            saved_note(player::set(s, p, to), true)
+        }
+        What::Switch(w) => {
+            let sw = SWITCHES[w];
+            let at = sw.values.iter().position(|(v, _)| v.eq_ignore_ascii_case(&s.menu.switches[w]));
+            let to = sw.values[next(at, sw.values.len())].0;
+            s.menu.switches[w] = to.to_owned();
+            match switches_write(sw.var, to) {
+                Ok(file) => {
+                    println!("settings       menu: {}={to} in {}, at the next start", sw.var, file.display());
+                    if crate::modules::lifecycle::can_restart() {
+                        "SAVED. APPLIES AT THE NEXT START".to_owned()
+                    } else {
+                        "SAVED. APPLIES WHEN LARP PLAY STARTS THE GAME".to_owned()
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("settings: the switches file not written ({e})");
+                    "COULD NOT SAVE THE SWITCHES FILE".to_owned()
+                }
+            }
+        }
+    };
+    s.menu.note = note;
+}
+
+fn saved_note(saved: Result<(), String>, live: bool) -> String {
+    match (saved, live) {
+        (Ok(()), true) => "SAVED. ON NOW".to_owned(),
+        (Ok(()), false) => "SAVED. APPLIES AT THE NEXT START".to_owned(),
+        (Err(_), _) => "COULD NOT SAVE THE SETTINGS FILE".to_owned(),
     }
 }
 
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
-pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+pub(super) fn set_opt(s: &mut State, o: usize, to: Pick) -> Result<(), String> {
     let opt = &mut s.opts[o];
     if opt.wanted == to && opt.custom.is_none() {
-        return;
+        return Ok(());
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
     opt.wanted = to;
@@ -233,7 +616,8 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     opt.custom = None;
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
+    let saved = save(&s.path, &s.file.text());
+    let said = match &saved {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
@@ -252,194 +636,433 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         }
         When::Start(why) => format!("at the next start ({why})"),
     };
-    println!(
-        "settings       menu: {} {} -> {}, {when}; {saved}",
-        def.key,
-        was,
-        opt.text(to)
-    );
+    println!("settings       menu: {} {} -> {}, {when}; {said}", def.key, was, opt.text(to));
+    saved.map_err(|e| e.to_string())
 }
 
-/// Words of `text` in lines of at most `width` characters.
-pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines = vec![String::new()];
-    for word in text.split_whitespace() {
-        let line = lines.last_mut().expect("one line at least");
-        if !line.is_empty() && line.len() + 1 + word.len() > width {
-            lines.push(word.to_owned());
-        } else {
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            line.push_str(word);
+// --- The switches file ---
+
+/// `%LOCALAPPDATA%\larp\larp-settings.txt`, which `larp play` reads at every
+/// start (`apps/larp` `play.rs`).
+fn switches_file() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|b| PathBuf::from(b).join("larp").join("larp-settings.txt"))
+}
+
+/// The file's `LARP_NAME=value` lines.
+fn switches_read() -> Vec<(String, String)> {
+    let text = switches_file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with(['#', ';']))
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim().to_owned(), v.trim().trim_matches(['"', '\'', '`']).trim().to_owned()))
+        .collect()
+}
+
+/// `var=value` in place of the file's line of `var` (each of them), or at
+/// its end; an empty value takes the variable away at the next start.
+fn switches_write(var: &str, value: &str) -> std::io::Result<PathBuf> {
+    let file = switches_file().ok_or_else(|| std::io::Error::other("no %LOCALAPPDATA%"))?;
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    let line = format!("{var}={value}");
+    let mut found = false;
+    let mut lines: Vec<String> = Vec::new();
+    for l in text.lines() {
+        let ours = !l.trim_start().starts_with(['#', ';']) && l.split_once('=').is_some_and(|(k, _)| k.trim() == var);
+        if !ours {
+            lines.push(l.to_owned());
+        } else if !found {
+            lines.push(line.clone());
+            found = true;
         }
     }
-    lines
-}
-
-pub(super) fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
-    Span {
-        column,
-        text: text.into(),
-        tone,
+    if !found {
+        lines.push(line);
     }
-}
-
-pub(super) fn row(band: Band, spans: Vec<Span>) -> Row {
-    Row { band, spans }
-}
-
-pub(super) fn rule() -> Row {
-    row(Band::Rule, Vec::new())
-}
-
-fn when_text(when: When) -> (&'static str, Tone) {
-    match when {
-        When::Now => ("now", Tone::Now),
-        When::Reset => ("now, resets", Tone::Now),
-        When::Start(_) => ("next start", Tone::Later),
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
     }
+    let mut out = lines.join("\r\n");
+    out.push_str("\r\n");
+    let new = file.with_extension("txt.new");
+    std::fs::write(&new, out)?;
+    std::fs::rename(&new, &file)?;
+    Ok(file)
 }
 
-/// The panel's title row, the page `page` marked among the pages' names.
-pub(super) fn title_row(page: usize) -> Row {
-    let mut title = vec![span(1, "Settings", Tone::Heading)];
-    let mut column = 40;
-    for (i, name) in PAGE_NAMES.iter().enumerate() {
-        let tone = if i == page { Tone::Value } else { Tone::Dim };
-        let text = if i == page {
-            format!("[{name}]")
-        } else {
-            format!(" {name} ")
-        };
-        let width = text.len() as u16 + 1;
-        title.push(span(column, text, tone));
-        column += width;
-    }
-    row(Band::Title, title)
-}
+// --- The buttons ---
 
-/// The panel for the menu as it stands, shown from the next present.
-fn show(s: &State) {
-    let page = s.menu.page;
-    if page == GAME_PAGE {
-        super::player::show(s);
+fn run(s: &mut State, action: Action, armed: Option<Armed>) {
+    if let Some(ask) = confirm_text(action)
+        && armed != Some(Armed::Action(action))
+    {
+        s.menu.armed = Some(Armed::Action(action));
+        s.menu.note = ask.to_owned();
         return;
     }
-    let list = on_page(s, page);
-    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let top = s.menu.top[page];
-    let mut rows = Vec::new();
-    rows.push(title_row(page));
-    let about_page = match PAGES[page] {
-        Page::Picture => "Read in the title's code.",
-        Page::Untested => "Read by the title; their effect on this host is not known.",
-        Page::Controls => "Mouse and keyboard; keys in bindings.ini beside the settings file.",
-    };
-    rows.push(row(
-        Band::Plain,
-        vec![
-            span(1, about_page, Tone::Dim),
-            span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
-        ],
-    ));
-    rows.push(rule());
-    for slot in 0..VISIBLE {
-        let Some(&o) = list.get(top + slot) else {
-            rows.push(row(Band::Plain, Vec::new()));
-            continue;
-        };
-        let opt = &s.opts[o];
-        let selected = top + slot == at;
-        let label_tone = if selected { Tone::Heading } else { Tone::Text };
-        let mut spans = vec![span(LABEL_AT, opt.def.label, label_tone)];
-        match (&opt.env, s.menu.edit.filter(|_| selected)) {
-            (Some((text, _)), _) => {
-                spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
-                spans.push(span(WHEN_AT, "environment", Tone::Fixed));
-            }
-            (None, Some(e)) => {
-                spans.push(span(
-                    VALUE_AT,
-                    format!("< {} >", opt.text(pick(e))),
-                    Tone::Value,
-                ));
-                let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
-            }
-            (None, None) => {
-                spans.push(span(VALUE_AT, opt.text(opt.wanted), Tone::Value));
-                let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
+    s.menu.note.clear();
+    match action {
+        Action::Save => {
+            s.menu.note = match save(&s.path, &s.file.text()) {
+                Ok(()) => "SAVED. APPLIES AT THE NEXT START".to_owned(),
+                Err(_) => "COULD NOT SAVE THE SETTINGS FILE".to_owned(),
+            };
+        }
+        Action::SaveRestart => {
+            let _ = save(&s.path, &s.file.text());
+            println!("settings       menu: saved, restarting");
+            match player::restart("settings menu: save and restart") {
+                Ok(()) => close(s),
+                Err(e) => s.menu.note = format!("SAVED, BUT THE RESTART FAILED: {}", e.to_ascii_uppercase()),
             }
         }
-        rows.push(row(
-            if selected {
-                Band::Selected
-            } else {
-                Band::Plain
-            },
-            spans,
-        ));
-    }
-    rows.push(rule());
-    let selected = list.get(at).map(|&o| &s.opts[o]);
-    let mut about = selected.map_or_else(Vec::new, |o| wrap(o.def.about, (COLUMNS - 2) as usize));
-    about.resize(ABOUT_ROWS, String::new());
-    for line in about.into_iter().take(ABOUT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
-    }
-    let (effect, effect_tone, state_line) = match selected {
-        Some(o) => match (&o.env, o.def.env) {
-            (Some((text, _)), Some(var)) => (
-                format!("Fixed by {var}={text} in the environment; the file's value is not used."),
-                Tone::Fixed,
-                String::new(),
-            ),
-            _ => {
-                let when = o.when(s.live);
-                let tone = if matches!(when, When::Now | When::Reset) {
-                    Tone::Now
-                } else {
-                    Tone::Later
-                };
-                let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
-                    format!("This run: {}.", o.text(o.running))
-                } else {
-                    super::ours_status(o.def.target)
-                };
-                (file::when(when), tone, running)
+        Action::SaveQuit => {
+            let _ = save(&s.path, &s.file.text());
+            println!("settings       menu: saved, closing the game");
+            crate::modules::lifecycle::end_title("settings menu: save and quit", Box::new(|| {}));
+            close(s);
+        }
+        Action::ClearShaders => {
+            let _ = save(&s.path, &s.file.text());
+            if let Err(e) = player::ask_clear() {
+                s.menu.note = format!("NOTHING CLEARED: {}", e.to_ascii_uppercase());
+                return;
             }
-        },
-        None => (String::new(), Tone::Dim, String::new()),
-    };
-    let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
-    effect.resize(EFFECT_ROWS, String::new());
-    for line in effect.into_iter().take(EFFECT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
+            println!("settings       menu: saved; the shader cache is cleared at the restart");
+            match player::restart("settings menu: clear shader cache") {
+                Ok(()) => close(s),
+                Err(e) => s.menu.note = format!("CLEARED AT THE NEXT START, BUT THE RESTART FAILED: {}", e.to_ascii_uppercase()),
+            }
+        }
+        Action::Reset => reset(s),
+        Action::Export => export(s),
+        Action::Import => {
+            let names = crate::save_share::share().map(|share| crate::save_share::exports(&share)).unwrap_or_default();
+            s.menu.picking = Some(Picking { names, at: 0, top: 0 });
+        }
+        Action::ZipLogs => zip_logs(s),
+        Action::Close => close(s),
     }
-    let line = s.menu.note.clone().unwrap_or(state_line);
-    rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
-    if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
-        let last = rows.len() - 1;
-        rows[last] = row(
-            Band::Plain,
-            vec![span(
-                1,
-                "No hooks for this build: the title's settings are not changed.",
-                Tone::Fixed,
-            )],
-        );
+}
+
+/// Every row of every page back to its default.
+fn reset(s: &mut State) {
+    let mut failed = false;
+    for o in 0..s.opts.len() {
+        if s.opts[o].env.is_none() {
+            failed |= set_opt(s, o, None).is_err();
+        }
     }
-    rows.push(rule());
-    let hints = if s.menu.edit.is_some() {
-        "Left/Right choose   A/Enter set   B/Esc cancel"
+    for p in 0..player::VALUES.len() {
+        failed |= player::set(s, p, None).is_err();
+    }
+    for (w, sw) in SWITCHES.iter().enumerate() {
+        if !s.menu.switches[w].is_empty() {
+            s.menu.switches[w].clear();
+            failed |= switches_write(sw.var, "").is_err();
+        }
+    }
+    println!("settings       menu: every option back to its default");
+    s.menu.note = if failed {
+        "COULD NOT SAVE THE SETTINGS FILE".to_owned()
     } else {
-        "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F1 hide"
+        "RESET. EVERY SETTING AT ITS DEFAULT; SOME APPLY AT THE NEXT START".to_owned()
     };
-    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel {
-        columns: COLUMNS,
+}
+
+fn export(s: &mut State) {
+    use crate::save_share;
+    let (Some(data), Some(share)) = (save_share::data(), save_share::share()) else {
+        s.menu.note = "SAVE FOLDERS NOT KNOWN IN THIS START".to_owned();
+        return;
+    };
+    let name = format!("save {}", save_share::stamp());
+    s.menu.note = match save_share::export(&data, &share, &name) {
+        Ok(to) => {
+            println!("save export    {}", to.display());
+            format!("EXPORTED TO SAVES: {}.ZIP", name.to_ascii_uppercase())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "NOTHING TO EXPORT: THE GAME HAS NOT SAVED YET".to_owned(),
+        Err(e) => {
+            tracing::warn!("save export: not written to {} ({e})", share.display());
+            "EXPORT FAILED: THE GAME FOLDER CANNOT BE WRITTEN".to_owned()
+        }
+    };
+}
+
+/// IMPORT SAVE's list: Up and Down pick, Enter twice imports and restarts,
+/// Esc or B goes back.
+fn pick_act(s: &mut State, act: u32, armed: Option<Armed>) {
+    if act & TOGGLE != 0 {
+        return;
+    }
+    let Some(p) = s.menu.picking.as_mut() else { return };
+    let lines = p.names.len() + 1;
+    let at = p.at.min(lines - 1);
+    if act & (UP | DOWN) != 0 {
+        p.at = if act & UP != 0 { (at + lines - 1) % lines } else { (at + 1) % lines };
+        let rows = f1::ROWS - usize::from(p.names.is_empty());
+        p.top = p.top.clamp((p.at + 1).saturating_sub(rows), p.at).min(lines.saturating_sub(rows));
+        s.menu.note.clear();
+    } else if act & BACK != 0 || (act & CONFIRM != 0 && at == p.names.len()) {
+        s.menu.picking = None;
+        s.menu.note.clear();
+    } else if act & CONFIRM != 0 {
+        if armed != Some(Armed::Import(at)) {
+            s.menu.armed = Some(Armed::Import(at));
+            s.menu.note = "ENTER AGAIN: IMPORT IT AND RESTART THE GAME".to_owned();
+            return;
+        }
+        let name = p.names[at].clone();
+        import(s, &name);
+    }
+}
+
+/// Stages the save `name` from `Saves` and restarts: it is put in place at
+/// the start (`crate::save_share::start`).
+fn import(s: &mut State, name: &str) {
+    use crate::save_share;
+    let (Some(data), Some(share)) = (save_share::data(), save_share::share()) else {
+        s.menu.note = "SAVE FOLDERS NOT KNOWN IN THIS START".to_owned();
+        return;
+    };
+    if let Err(e) = save_share::stage(&data, &share, name) {
+        tracing::warn!("save import: {name} not staged ({e})");
+        s.menu.note = if e.kind() == std::io::ErrorKind::NotFound {
+            "IMPORT FAILED: NO SAVE IN THAT ZIP".to_owned()
+        } else {
+            "IMPORT FAILED: THAT ZIP IS DAMAGED OR NOT A SAVE".to_owned()
+        };
+        return;
+    }
+    println!("save import    {name} staged: put in place at the restart");
+    let _ = save(&s.path, &s.file.text());
+    match player::restart("settings menu: import save") {
+        Ok(()) => close(s),
+        Err(_) => {
+            s.menu.picking = None;
+            s.menu.note = "IMPORTED, BUT THE RESTART FAILED: CLOSE THE GAME NOW".to_owned();
+        }
+    }
+}
+
+/// Zips the logs on a thread of its own (a long log takes a moment); the
+/// note says how it went when it is done.
+fn zip_logs(s: &mut State) {
+    let zipping = std::thread::Builder::new().name("larp: zip logs".to_owned()).spawn(|| {
+        use crate::log_zip;
+        let made = match log_zip::home() {
+            Some(home) => log_zip::make(&home, &log_zip::titles_in(&home), log_zip::current_log().as_deref()),
+            None => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no data folder")),
+        };
+        let note = match made {
+            Ok((_, names)) if names.is_empty() => "NO LOG FOUND: NOTHING WAS ZIPPED".to_owned(),
+            Ok((zip, names)) => {
+                println!("logs zip       {} ({})", zip.display(), names.join(", "));
+                log_zip::show(&zip);
+                "FILE EXPLORER OPENS WITH THE ZIP".to_owned()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "NO LOG FOUND: NOTHING WAS ZIPPED".to_owned(),
+            Err(e) => {
+                tracing::warn!("logs zip: not written ({e})");
+                let why = match e.kind() {
+                    std::io::ErrorKind::PermissionDenied => "ACCESS DENIED",
+                    std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => "DISK FULL",
+                    _ => "SEE THE LOG FILE",
+                };
+                format!("ZIP FAILED: {why}")
+            }
+        };
+        let mut guard = state();
+        if let Some(s) = guard.as_mut() {
+            s.menu.note = note;
+            redraw(s);
+        }
+    });
+    s.menu.note = match zipping {
+        Ok(_) => "ZIPPING THE LOGS, ONE MOMENT".to_owned(),
+        Err(_) => "ZIP FAILED: SEE THE LOG FILE".to_owned(),
+    };
+}
+
+// --- The box ---
+
+/// How the box closes, by what drives it.
+fn hint(s: &State) -> &'static str {
+    if std::env::var("LARP_MENU_PAD").is_ok_and(|v| v.trim() == "1") {
+        "F1/ESC OR L3+R3 OR B/CIRCLE CLOSES"
+    } else if s.menu.pad {
+        "F1/ESC OR B/CIRCLE CLOSES"
+    } else {
+        "F1 OR ESC CLOSES"
+    }
+}
+
+/// The colour of a value: on, off, the picture's main choices, the rest.
+fn value_colour(key: &str, shown: &str) -> Rgb {
+    let first = shown.split([' ', '(']).next().unwrap_or("");
+    match first {
+        "ON" | "2X" | "3X" | "4X" | "BOOST" => theme::MINT,
+        "OFF" | "NONE" => theme::MUTED,
+        _ if matches!(key, "resolution" | "upscaler" | "upscaler_mode" | "controls" | "LARP_ASPECT") => theme::CYAN,
+        _ => theme::TEXT,
+    }
+}
+
+/// Row `i` as it is drawn.
+fn row_of(s: &State, i: usize) -> Row {
+    let item = &items()[i];
+    let label = item.label.clone();
+    match item.what {
+        What::Opt(key) => {
+            let Some(o) = opt_of(s, key) else {
+                return Row::Line { text: label, colour: theme::MUTED, strong: false, action: false };
+            };
+            let opt = &s.opts[o];
+            let live = matches!(opt.when(s.live), When::Now | When::Reset);
+            let mut detail = None;
+            let toggle = on_off(opt.def.choices).map(|_| opt_on(s, o) != item.invert);
+            let value = match (&opt.env, toggle) {
+                (Some((text, _)), _) => {
+                    detail = opt.def.env.map(|var| format!("FIXED BY {var}={} IN THE ENVIRONMENT", text.to_ascii_uppercase()));
+                    text.to_ascii_uppercase()
+                }
+                (None, Some(on)) => (if on { "ON" } else { "OFF" }).to_owned(),
+                (None, None) => opt.text(opt.wanted).to_ascii_uppercase(),
+            };
+            if detail.is_none() {
+                let status = if !live && opt.wanted != opt.running {
+                    format!("THIS RUN: {}", opt.text(opt.running).to_ascii_uppercase())
+                } else if s.manager.is_none() && opt.def.target.in_block() {
+                    "NO HOOKS FOR THIS BUILD: THE GAME'S SETTINGS ARE NOT CHANGED".to_owned()
+                } else {
+                    super::ours_status(opt.def.target).to_ascii_uppercase()
+                };
+                detail = (!status.is_empty()).then_some(status);
+            }
+            let colour = if opt.env.is_some() { theme::AMBER } else { value_colour(key, &value) };
+            let place = match toggle {
+                Some(_) => None,
+                None => {
+                    let picks = opt_picks(s, o);
+                    picks.iter().position(|&p| p == opt.wanted && opt.custom.is_none()).map(|at| (at + 1, picks.len()))
+                }
+            };
+            Row::Setting { label, value, detail, colour, changed: !live && opt.wanted != opt.running, live, toggle, place }
+        }
+        What::Player(p) => {
+            let v = &player::VALUES[p];
+            let toggle = (v.choices == ["off", "on"]).then(|| s.player.value(p) != 0.0);
+            let value = match (&s.player.env[p], toggle) {
+                (Some((text, _)), _) => text.to_ascii_uppercase(),
+                (None, Some(on)) => (if on { "ON" } else { "OFF" }).to_owned(),
+                (None, None) => s.player.text(p, s.player.picks[p]).to_ascii_uppercase(),
+            };
+            let detail = s.player.env[p].as_ref().map(|(text, _)| format!("FIXED BY {}={} IN THE ENVIRONMENT", v.env, text.to_ascii_uppercase()));
+            let colour = if s.player.env[p].is_some() { theme::AMBER } else { value_colour(v.key, &value) };
+            let place = match toggle {
+                Some(_) => None,
+                None => s.player.picks[p].map_or(Some((1, v.choices.len() + 1)), |c| Some((c + 2, v.choices.len() + 1))),
+            };
+            Row::Setting { label, value, detail, colour, changed: false, live: true, toggle, place }
+        }
+        What::Switch(w) => {
+            let sw = SWITCHES[w];
+            let now = &s.menu.switches[w];
+            let at = sw.values.iter().position(|(v, _)| v.eq_ignore_ascii_case(now));
+            let value = at.map_or_else(|| now.to_ascii_uppercase(), |a| sw.values[a].1.to_owned());
+            let toggle = (sw.values.len() == 2).then(|| at == Some(1));
+            let running = std::env::var(sw.var).unwrap_or_default();
+            let changed = !running.trim().eq_ignore_ascii_case(now);
+            let detail = changed.then(|| {
+                let shown = sw.values.iter().find(|(v, _)| v.eq_ignore_ascii_case(running.trim())).map_or(running.trim().to_ascii_uppercase(), |x| x.1.to_owned());
+                format!("THIS RUN: {shown}")
+            });
+            let colour = value_colour(sw.var, &value);
+            let place = if toggle.is_some() { None } else { at.map(|a| (a + 1, sw.values.len())) };
+            Row::Setting { label, value, detail, colour, changed, live: false, toggle, place }
+        }
+    }
+}
+
+/// The box for the menu as it stands, shown from the next present.
+fn show(s: &State) {
+    let build = format!("larp {}", env!("CARGO_PKG_VERSION"));
+    let note_or = |default: &str| if s.menu.note.is_empty() { default.to_owned() } else { s.menu.note.clone() };
+    if let Some(p) = &s.menu.picking {
+        let lines = p.names.len() + 1;
+        let shown = f1::ROWS - usize::from(p.names.is_empty());
+        let rows: Vec<Row> = (p.top..(p.top + shown).min(lines))
+            .map(|l| match p.names.get(l) {
+                Some(name) => Row::Line {
+                    text: name.to_ascii_uppercase(),
+                    colour: if l == p.at { theme::CYAN } else { theme::TEXT },
+                    strong: l == p.at,
+                    action: false,
+                },
+                None => Row::Line { text: "BACK TO THE SETTINGS".to_owned(), colour: theme::PINK, strong: true, action: false },
+            })
+            .collect();
+        f1::show(View {
+            title: "IMPORT SAVE".to_owned(),
+            hint: if s.menu.pad { "ESC OR B/CIRCLE GOES BACK" } else { "ESC GOES BACK" }.to_owned(),
+            help: if s.menu.pad { "UP/DOWN PICK   ENTER OR A/CROSS TWICE TO IMPORT" } else { "UP/DOWN PICK  ENTER TWICE IMPORTS IT" }
+                .to_owned(),
+            lead: p.names.is_empty().then(|| "NONE YET: PUT A SAVE ZIP INTO SAVES IN THE GAME FOLDER".to_owned()),
+            picked: p.at.checked_sub(p.top).filter(|&i| i < rows.len()),
+            rows,
+            about: "THE SAVE ZIPS IN SAVES, IN THE GAME FOLDER, NEWEST FIRST. ENTER TWICE: THE GAME RESTARTS WITH THE SAVE PICKED. YOUR OLD SAVE IS ZIPPED INTO SAVES FIRST, SO IT IS KEPT."
+                .to_owned(),
+            note: note_or(&format!("{} IN SAVES", p.names.len())),
+            tabs: None,
+            scroll: (p.top, lines),
+            build,
+            link: LINK.to_owned(),
+        });
+        return;
+    }
+    let tab = s.menu.tab;
+    let list = page_items(tab);
+    let top = s.menu.top.min(list.len().saturating_sub(f1::ROWS));
+    let shown: Vec<Line> = list[top..(top + f1::ROWS).min(list.len())]
+        .iter()
+        .map(|&i| Line::Item(i))
+        .chain(page_actions(tab).into_iter().map(Line::Action))
+        .collect();
+    let rows: Vec<Row> = shown
+        .iter()
+        .map(|line| match *line {
+            Line::Item(i) => row_of(s, i),
+            Line::Action(a) => Row::Line { text: ACTIONS[a].1.to_owned(), colour: ACTIONS[a].3, strong: true, action: true },
+            Line::Tabs => unreachable!("the tabs are not a row"),
+        })
+        .collect();
+    let picked = shown.iter().position(|l| *l == s.menu.at);
+    let about = match s.menu.at {
+        Line::Tabs => "WHICH ROWS ARE SHOWN: LEFT AND RIGHT, Q AND E OR THE SHOULDER BUTTONS TURN THE PAGE. PICTURE, EFFECTS, FRAME GEN, DISPLAY, CONTROLS, TOOLS (SHADERS, SAVES, LOGS, RESET) AND ADVANCED.".to_owned(),
+        Line::Item(i) => items()[i].about.clone(),
+        Line::Action(a) => ACTIONS[a].2.to_owned(),
+    };
+    let help = if s.menu.pad {
+        "D-PAD/ARROWS PICK OR CHANGE   A/CROSS OR ENTER SELECTS"
+    } else {
+        "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT"
+    };
+    f1::show(View {
+        title: TITLE.to_owned(),
+        hint: hint(s).to_owned(),
+        help: help.to_owned(),
+        lead: list.is_empty().then(|| match TABS[tab].0 {
+            Tab::Tools => "THE TOOLS ARE THE BUTTONS BELOW".to_owned(),
+            _ => "NOTHING ON THIS PAGE".to_owned(),
+        }),
         rows,
+        picked,
+        about,
+        note: note_or("* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE"),
+        tabs: Some((TABS.iter().map(|(_, name)| (*name).to_owned()).collect(), tab, s.menu.at == Line::Tabs)),
+        scroll: (top, list.len()),
+        build,
+        link: LINK.to_owned(),
     });
 }

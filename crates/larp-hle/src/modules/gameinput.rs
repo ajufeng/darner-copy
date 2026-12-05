@@ -305,10 +305,9 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// the title gets pads at rest and no keys.
 fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<PadState>; PADS], Vec<KeyState>) {
     use crate::settings as menu;
-    // Virtual keys: F10 and F1, the arrows, Enter, Escape, Tab, Page Up,
-    // Page Down.
-    const KEYS: [(u8, u32); 11] = [
-        (0x79, menu::TOGGLE),
+    // Virtual keys: F1, the arrows, Enter, Escape, Tab, Page Up, Page
+    // Down, Q and E (the F1 menu's tabs).
+    const KEYS: [(u8, u32); 12] = [
         (0x70, menu::TOGGLE),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
@@ -319,6 +318,8 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
         (0x09, menu::NEXT_PAGE),
         (0x21, menu::PREV_PAGE),
         (0x22, menu::NEXT_PAGE),
+        (0x51, menu::PREV_PAGE),
+        (0x45, menu::NEXT_PAGE),
     ];
     const BUTTONS: [(u32, u32); 8] = [
         (UP, menu::UP),
@@ -334,8 +335,17 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
+    // L3+R3 together shows and hides the menu when LARP_MENU_PAD=1 (Darner's
+    // menu_pad.rs).
+    let chord = std::env::var("LARP_MENU_PAD").is_ok_and(|v| v.trim() == "1");
     for pad in pads.iter().flatten() {
-        held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
+        let from_pad = BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
+        if from_pad != 0 {
+            held |= from_pad | menu::PAD;
+        }
+        if chord && pad.buttons & (LEFT_STICK | RIGHT_STICK) == LEFT_STICK | RIGHT_STICK {
+            held |= menu::TOGGLE | menu::PAD;
+        }
         // The left stick as a d-pad.
         for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
             if on {

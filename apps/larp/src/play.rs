@@ -7,11 +7,11 @@
 //! the layer keeps its own.
 //!
 //! - The options are the environment variables the layer already reads for
-//!   the settings of its settings file (F10): `--res` `LARP_RESOLUTION`,
+//!   the settings of its settings file (F1): `--res` `LARP_RESOLUTION`,
 //!   `--dlss` `LARP_UPSCALER` and `LARP_UPSCALER_SCALE`, `--framegen`
 //!   `LARP_FRAME_GENERATION`, `--fg-type` `LARP_FRAME_GENERATOR`, `--reflex`
 //!   `LARP_REFLEX`, `--fps` `LARP_FRAME_RATE`, and `--series-s` the console
-//!   model. One given wins over the settings file for that run (F10 shows it
+//!   model. One given wins over the settings file for that run (F1 shows it
 //!   as set from outside); one not given leaves it to the settings file.
 //! - The switches file, `%LOCALAPPDATA%\larp\larp-settings.txt`: one
 //!   `LARP_NAME=value` a line, put into the environment at every start (an
@@ -293,7 +293,7 @@ fn prepare(o: &Play) -> Result<Ready> {
 /// What a new switches file says.
 const SWITCHES_TEMPLATE: &str = "\
 # Switches for every start of `larp play`: one LARP_NAME=value a line; an empty value takes the
-# variable away. The picture settings are in the settings file beside the saves (F10 in the game).
+# variable away. The picture settings are in the settings file beside the saves (F1 in the game).
 # Options on the command line win over these lines, --set NAME=VALUE over both.
 #
 # LARP_UPDATE_CHECK=0 turns off the check for a newer version at the start.

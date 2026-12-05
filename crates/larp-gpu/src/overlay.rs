@@ -1,5 +1,5 @@
-//! Panels of text the layer draws over the frame it presents: the settings
-//! menu (`larp_hle::settings`) in the middle, the performance panel
+//! Panels of text the layer draws over the frame it presents: the F1 menu
+//! (`larp_hle::settings`, drawn by [`f1`]) in the middle, the performance panel
 //! ([`perf`]) in the top left corner, and the pipelines' progress
 //! (`crate::pipeline`) in the middle of the top, each shown and hidden on
 //! its own.
@@ -14,6 +14,8 @@
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
 
+mod canvas;
+pub mod f1;
 mod font;
 pub mod notice;
 pub mod perf;
@@ -100,11 +102,19 @@ enum Place {
 
 const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
 
+/// What a place shows: a panel of text on the grid, or the F1 menu's box
+/// ([`f1`]).
+#[derive(Debug, Clone, PartialEq)]
+enum Content {
+    Grid(Panel),
+    Menu(Box<f1::View>),
+}
+
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
 struct Slot {
     shown: AtomicBool,
-    panel: Mutex<Option<(u64, Panel)>>,
+    panel: Mutex<Option<(u64, Content)>>,
 }
 
 static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
@@ -116,7 +126,8 @@ static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
 /// The panel's number.
-fn put(place: Place, panel: Panel) -> u64 {
+fn put(place: Place, panel: impl Into<Content>) -> u64 {
+    let panel = panel.into();
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
     *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
@@ -130,6 +141,12 @@ fn take_away(place: Place) {
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     SLOTS[place as usize].shown.store(false, Ordering::Release);
     SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
+}
+
+impl From<Panel> for Content {
+    fn from(panel: Panel) -> Content {
+        Content::Grid(panel)
+    }
 }
 
 /// Shows `panel` in the middle from the next present on, in place of the
@@ -512,20 +529,30 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
 }
 
 /// The panel to draw at `place`: its number, its picture and the look it
-/// was drawn with (`look_of` gives it, or none if the panel does not fit),
-/// unless it is the one numbered `drawn`. Drawn outside the place's lock,
-/// which [`show`] takes.
-fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look>) -> Option<(u64, Picture, Look)> {
-    let (number, panel) = {
+/// was drawn with (`look_of` gives it, or none if the panel does not fit;
+/// none for the F1 menu's box, which `menu_of` draws), unless it is the one
+/// numbered `drawn`. Drawn outside the place's lock, which [`show`] takes.
+fn picture(
+    place: Place,
+    drawn: u64,
+    look_of: impl FnOnce(&Panel) -> Option<Look>,
+    menu_of: impl FnOnce(&f1::View) -> Option<Picture>,
+) -> Option<(u64, Picture, Option<Look>)> {
+    let (number, content) = {
         let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
-        let (number, panel) = panel.as_ref()?;
+        let (number, content) = panel.as_ref()?;
         if *number == drawn {
             return None;
         }
-        (*number, panel.clone())
+        (*number, content.clone())
     };
-    let look = look_of(&panel)?;
-    Some((number, raster(&panel, look), look))
+    match content {
+        Content::Grid(panel) => {
+            let look = look_of(&panel)?;
+            Some((number, raster(&panel, look), Some(look)))
+        }
+        Content::Menu(view) => Some((number, menu_of(&view)?, None)),
+    }
 }
 
 pub(crate) use copy::record;
@@ -537,7 +564,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, scale, size};
+    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, f1, picture, scale, size};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -632,7 +659,8 @@ mod copy {
                 (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
             }
         };
-        if let Some((number, picture, look)) = picture(place, d.number, look_of) {
+        let menu_of = |view: &f1::View| f1::picture(view, width, height);
+        if let Some((number, picture, look)) = picture(place, d.number, look_of, menu_of) {
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
             let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
@@ -651,7 +679,10 @@ mod copy {
             unsafe { encode(&picture, texel, data, pitch as usize) };
             d.buffer = Some((resource, footprint));
             d.number = number;
-            d.inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
+            d.inset = match (place, look) {
+                (Place::Middle, _) | (_, None) => 0,
+                (_, Some(look)) => look.px(CORNER_INSET),
+            };
         }
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
