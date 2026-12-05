@@ -510,7 +510,7 @@ fn focus_lost() {
     release();
 }
 
-fn note_button(message: u32, wparam: WPARAM) {
+pub(crate) fn note_button(message: u32, wparam: WPARAM) {
     let (vk, held) = match message {
         wm::WM_LBUTTONDOWN => (1u8, true),
         wm::WM_LBUTTONUP => (1u8, false),

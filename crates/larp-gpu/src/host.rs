@@ -12623,6 +12623,13 @@ fn title_window() -> Option<HWND> {
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The window the swap chain shows the picture in, if there is one yet
+/// (the mouse over the layer's panels, `crate::overlay::cursor_client`).
+pub(crate) fn shown_window() -> Option<HWND> {
+    let hwnd = SHOWN_IN.load(Ordering::Acquire);
+    (hwnd != 0).then(|| HWND(hwnd as *mut _))
+}
+
 /// The DPI of the monitor the picture's window is on, and the height of the
 /// window's client area in that monitor's pixels: for the size of what the
 /// layer draws over the picture (`crate::overlay`). Asked as a thread that

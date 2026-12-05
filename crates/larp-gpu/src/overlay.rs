@@ -212,6 +212,70 @@ pub(crate) fn shown() -> bool {
     SHOWN.load(Ordering::Acquire)
 }
 
+// ---- The mouse over the panels (ported from Darner's darner-gpu/src/host/menu.rs,
+// `cursor_on` and `client_to_backbuffer`) ----
+
+/// The mouse in the window the picture is shown in, with one of this
+/// process's windows in front: its place in the window's client area and
+/// that area's size; none outside the area, or with another program's
+/// window in front.
+pub fn cursor_client() -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId};
+    let hwnd = crate::host::shown_window()?;
+    // SAFETY: plain queries of the foreground window, the cursor and our window.
+    unsafe {
+        let front = GetForegroundWindow();
+        if front.0.is_null() {
+            return None;
+        }
+        let mut process = 0;
+        GetWindowThreadProcessId(front, Some(&mut process));
+        if process != std::process::id() {
+            return None;
+        }
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() || !ScreenToClient(hwnd, &mut pt).as_bool() {
+            return None;
+        }
+        let mut rect = RECT::default();
+        GetClientRect(hwnd, &mut rect).ok()?;
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        (w > 0 && h > 0 && pt.x >= 0 && pt.y >= 0 && pt.x < w && pt.y < h).then_some((pt.x, pt.y, w, h))
+    }
+}
+
+/// A place `(cx, cy)` in a client area `client_w` x `client_h` as a place in
+/// the picture, `width` x `height`: the swap chain's buffers are stretched
+/// over the whole client area (the window itself is what is fitted to the
+/// screen with bars, `crate::fullscreen`), whatever the picture's size
+/// (`LARP_ASPECT`, the resolution).
+pub(crate) fn client_to_output((cx, cy, client_w, client_h): (i32, i32, i32, i32), (width, height): (u32, u32)) -> Option<(u32, u32)> {
+    if client_w <= 0 || client_h <= 0 || width == 0 || height == 0 {
+        return None;
+    }
+    if cx < 0 || cy < 0 || cx >= client_w || cy >= client_h {
+        return None;
+    }
+    let x = ((cx as u64 * u64::from(width)) / client_w as u64) as u32;
+    let y = ((cy as u64 * u64::from(height)) / client_h as u64) as u32;
+    Some((x.min(width - 1), y.min(height - 1)))
+}
+
+/// The window the picture is shown in, as a number; 0 before there is one.
+pub fn window() -> usize {
+    crate::host::shown_window().map_or(0, |hwnd| hwnd.0 as usize)
+}
+
+/// Whether the mouse pointer is shown: not while it is held to look around.
+pub(crate) fn cursor_showing() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo};
+    let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+    // SAFETY: a sized structure to fill.
+    unsafe { GetCursorInfo(&mut info).is_ok() && info.flags.0 & CURSOR_SHOWING.0 != 0 }
+}
+
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
 /// pixel of space on either side and below it.
 const CELL_W: u32 = 12;

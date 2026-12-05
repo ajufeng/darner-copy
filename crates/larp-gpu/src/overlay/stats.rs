@@ -26,8 +26,12 @@
 //! `render_stats`, `advice`, `render_advisor`) and specs.rs (the PC's lines).
 //! Not ported: rows of counters only Darner's renderer has (its submitting
 //! thread's stages, card ledger kinds, write watch), Reflex's latency, the
-//! DLSS preset, the memory's rated speed, the mouse's detail of a bar's part
-//! and the see-through mode.
+//! DLSS preset, the memory's rated speed and the see-through mode.
+//!
+//! The mouse, while its pointer shows (the F1 menu open, the title's menus
+//! with mouse and keyboard, a pad's play): the part of a bar under it is
+//! marked, and a line under the bar names it in full with its GB or
+//! milliseconds, as Darner's does (`bar_hover`, `hovered`).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -55,38 +59,59 @@ const PIECE_LEAST: u64 = 100 << 20;
 /// The short names of the joined small parts, and of what DXGI says is used
 /// past the layer's pools (the driver's own, what DLSS makes inside itself).
 const OTHER: &str = "OTH";
+const OTHER_FULL: &str = "SMALLER PARTS";
 const DRIVER: &str = "DRV";
+const DRIVER_FULL: &str = "DRIVER AND OTHERS";
 const DRIVER_COLOUR: Rgb = (125, 118, 145);
 /// The free space of the layer's heaps on the card.
-const FREE: (&str, Rgb) = ("FRE", (90, 140, 165));
+const FREE: (&str, &str, Rgb) = ("FRE", "FREE IN THE LAYER'S HEAPS", (90, 140, 165));
 
-/// The VRAM bar's short name and colour of a pool of the layer's
-/// (`crate::hostmem`).
-fn look(pool: Pool) -> (&'static str, Rgb) {
+/// The VRAM bar's short name, full name and colour of a pool of the
+/// layer's (`crate::hostmem`).
+fn look(pool: Pool) -> (&'static str, &'static str, Rgb) {
     match pool {
-        Pool::Streamed => ("STR", theme::CYAN),
-        Pool::Textures => ("TEX", (70, 160, 255)),
-        Pool::Copies => ("CPY", theme::AMBER),
-        Pool::FedHeap => ("FED", (255, 230, 100)),
-        Pool::Geometry => ("GEO", (200, 120, 255)),
-        Pool::RayTracing => ("BVH", theme::MINT),
-        Pool::Bind => ("BND", (200, 190, 160)),
-        Pool::FrameGen => ("FG", (150, 215, 60)),
-        Pool::Sharpen => ("SHP", (160, 240, 205)),
-        Pool::Upload => ("UPL", (255, 140, 70)),
-        Pool::ReadBack => ("RBK", (215, 165, 110)),
-        Pool::Diagnostics => ("DIA", theme::LABEL),
-        Pool::AliasPool => ("ALI", (235, 130, 180)),
+        Pool::Streamed => ("STR", "STREAMED TEXTURES", theme::CYAN),
+        Pool::Textures => ("TEX", "TEXTURES AND TARGETS", (70, 160, 255)),
+        Pool::Copies => ("CPY", "COPIES OF TITLE MEMORY", theme::AMBER),
+        Pool::FedHeap => ("FED", "GRAPHICS HEAP", (255, 230, 100)),
+        Pool::Geometry => ("GEO", "GEOMETRY", (200, 120, 255)),
+        Pool::RayTracing => ("BVH", "RAY TRACING", theme::MINT),
+        Pool::Bind => ("BND", "BINDING", (200, 190, 160)),
+        Pool::FrameGen => ("FG", "FRAME GENERATION", (150, 215, 60)),
+        Pool::Sharpen => ("SHP", "SHARPENING", (160, 240, 205)),
+        Pool::Upload => ("UPL", "UPLOAD", (255, 140, 70)),
+        Pool::ReadBack => ("RBK", "READ-BACK", (215, 165, 110)),
+        Pool::Diagnostics => ("DIA", "DIAGNOSTICS", theme::LABEL),
+        Pool::AliasPool => ("ALI", "ALIAS POOL", (235, 130, 180)),
     }
 }
 
-/// A part of a bar under the graphs: its short name, amount (bytes, or
+/// A part of a bar under the graphs: its short name, its full name (the
+/// line under the bar while the mouse is on it), amount (bytes, or
 /// microseconds) and colour.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Piece {
     name: &'static str,
+    full: &'static str,
     amount: u64,
     color: Rgb,
+}
+
+/// What a bar's amounts are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Unit {
+    Bytes,
+    Micros,
+}
+
+/// The line under a bar for the part the mouse is on: its full name, and
+/// its GB or its milliseconds.
+fn detail(piece: &Piece, unit: Unit) -> StatRow {
+    let value = match unit {
+        Unit::Bytes => format!("{:.2} GB", piece.amount as f64 / (1u64 << 30) as f64),
+        Unit::Micros => format!("{:.1} MS", piece.amount as f64 / 1e3),
+    };
+    StatRow::Metric { label: piece.full.to_owned(), value, color: piece.color, bold: true, small: true }
 }
 
 /// `all` largest first, those under `least` and those named [`OTHER`] joined
@@ -96,7 +121,7 @@ fn largest_first(all: Vec<Piece>, least: u64) -> Vec<Piece> {
     out.sort_by(|a, b| b.amount.cmp(&a.amount).then(a.name.cmp(b.name)));
     let amount: u64 = small.iter().map(|p| p.amount).sum();
     if amount > 0 {
-        out.push(Piece { name: OTHER, amount, color: theme::MUTED });
+        out.push(Piece { name: OTHER, full: OTHER_FULL, amount, color: theme::MUTED });
     }
     out
 }
@@ -111,16 +136,16 @@ fn vram_pieces(used: u64) -> Vec<Piece> {
         .largest(card)
         .into_iter()
         .map(|(pool, amount)| {
-            let (name, color) = look(pool);
-            Piece { name, amount, color }
+            let (name, full, color) = look(pool);
+            Piece { name, full, amount, color }
         })
         .collect();
     let free = a.free[card as usize];
     if free > 0 {
-        all.push(Piece { name: FREE.0, amount: free, color: FREE.1 });
+        all.push(Piece { name: FREE.0, full: FREE.1, amount: free, color: FREE.2 });
     }
     let sum: u64 = all.iter().map(|p| p.amount).sum();
-    all.push(Piece { name: DRIVER, amount: used.saturating_sub(sum), color: DRIVER_COLOUR });
+    all.push(Piece { name: DRIVER, full: DRIVER_FULL, amount: used.saturating_sub(sum), color: DRIVER_COLOUR });
     largest_first(all, PIECE_LEAST)
 }
 
@@ -155,12 +180,12 @@ const SMOOTH: f64 = 0.25;
 /// The parts of a frame's time the layer's frame line counts (`crate::host`):
 /// preparing submissions (less the copies), copying title memory, copying
 /// back, waiting for the card, and the rest of the frame outside submissions.
-const STAGES: [(&str, Rgb); TIMES] = [
-    ("PRP", theme::CYAN),
-    ("CPY", theme::PINK),
-    ("BCK", theme::AMBER),
-    ("GPW", (200, 120, 255)),
-    ("OUT", DRIVER_COLOUR),
+const STAGES: [(&str, &str, Rgb); TIMES] = [
+    ("PRP", "PREPARING SUBMISSIONS", theme::CYAN),
+    ("CPY", "COPYING TITLE MEMORY", theme::PINK),
+    ("BCK", "COPYING BACK", theme::AMBER),
+    ("GPW", "WAITING FOR THE CARD", (200, 120, 255)),
+    ("OUT", "OUTSIDE SUBMISSIONS", DRIVER_COLOUR),
 ];
 const TIMES: usize = 5;
 
@@ -214,7 +239,7 @@ fn smoothed(smooth: Option<[f64; TIMES]>, new: [f64; TIMES]) -> [f64; TIMES] {
 /// The FRAME bar's parts from smoothed samples `t`: largest first, the small
 /// ones at the end.
 fn time_pieces(t: &[f64; TIMES]) -> Vec<Piece> {
-    let all = STAGES.iter().zip(t).map(|(&(name, color), &us)| Piece { name, amount: us.round() as u64, color }).collect();
+    let all = STAGES.iter().zip(t).map(|(&(name, full, color), &us)| Piece { name, full, amount: us.round() as u64, color }).collect();
     largest_first(all, TIME_LEAST)
 }
 
@@ -273,7 +298,9 @@ pub fn toggle() {
     // not shown after.
     let mut held = state();
     let on = !shown().fetch_xor(true, Ordering::AcqRel);
-    made(&mut held).panel.frames = 0;
+    let panel = &mut made(&mut held).panel;
+    panel.frames = 0;
+    (panel.base, panel.hover) = (None, None);
     if !on {
         super::take_away(Place::Stats);
     }
@@ -302,11 +329,24 @@ pub(crate) fn frame() {
     let mut held = state();
     let s = made(&mut held);
     if shown().load(Ordering::Acquire) {
-        if let Some(view) = s.panel.frame() {
+        let p = &mut s.panel;
+        let fresh = p.frame();
+        let new = fresh.is_some();
+        if fresh.is_some() {
+            p.base = fresh;
+        }
+        // The bar's part under the mouse, checked at every present.
+        let hover = p.base.as_ref().and_then(|base| hover_now(base, p.hover));
+        if let Some(base) = &p.base
+            && (new || hover != p.hover)
+        {
+            p.hover = hover;
+            let view = View { below: hovered(&base.below, hover), ..base.clone() };
             super::put(Place::Stats, Content::Stats(Box::new(view)));
         }
     } else {
         s.panel.frames = 0;
+        (s.panel.base, s.panel.hover) = (None, None);
     }
     match s.advisor.frame() {
         Some(Some(lines)) => {
@@ -376,7 +416,8 @@ pub(super) enum StatRow {
     /// across `whole`, where a line marks `mark` (the budget, the time a
     /// frame may take), and whether what lies past the mark is too much (on a
     /// red ground).
-    Bar { name: &'static str, pieces: Vec<Piece>, whole: u64, mark: u64, over: bool },
+    /// `unit`: what its amounts are; `hover`: the part the mouse is on.
+    Bar { name: &'static str, unit: Unit, pieces: Vec<Piece>, whole: u64, mark: u64, over: bool, hover: Option<usize> },
 }
 
 fn metric(label: &str, value: String, color: Rgb) -> StatRow {
@@ -521,6 +562,10 @@ struct Panel {
     times: Option<[f64; TIMES]>,
     /// What making the last text took.
     cost: Duration,
+    /// The last view made, before the mouse's part is marked in it.
+    base: Option<View>,
+    /// The bar's part under the mouse in the view shown ([`bar_hover`]).
+    hover: Option<(usize, usize)>,
 }
 
 impl Panel {
@@ -535,6 +580,8 @@ impl Panel {
             history: vec![Vec::new(); GRAPHS],
             times: None,
             cost: Duration::ZERO,
+            base: None,
+            hover: None,
         }
     }
 
@@ -739,12 +786,20 @@ impl Panel {
             if let Some(f) = f {
                 let times = smoothed(self.times, time_samples(&f, ms));
                 self.times = Some(times);
-                below.push(StatRow::Bar { name: "FRAME", pieces: time_pieces(&times), whole: TARGET_US * 3 / 2, mark: TARGET_US, over: true });
+                below.push(StatRow::Bar {
+                    name: "FRAME",
+                    unit: Unit::Micros,
+                    pieces: time_pieces(&times),
+                    whole: TARGET_US * 3 / 2,
+                    mark: TARGET_US,
+                    over: true,
+                    hover: None,
+                });
             }
             if groups.is_some() {
                 let pieces = vram_pieces(used);
                 let whole = pieces.iter().map(|p| p.amount).sum::<u64>().max(budget).max(used);
-                below.push(StatRow::Bar { name: "VRAM", pieces, whole, mark: budget, over: false });
+                below.push(StatRow::Bar { name: "VRAM", unit: Unit::Bytes, pieces, whole, mark: budget, over: false, hover: None });
             }
         }
         View { rows, graphs: parts.graphs.then(|| self.history.clone()), below }
@@ -878,7 +933,7 @@ fn draw_row(c: &mut Canvas, row: &StatRow, y: u32, w: u32, pct: u32) {
             c.text_at(left, y as i32, text, face, theme::MUTED, shade, false);
         }
         StatRow::Divider => c.fill_rect(m.pad, y + m.divider_at, w - m.pad, y + m.divider_at + line, theme::DIVIDER),
-        StatRow::Bar { name, pieces, whole, mark, over } => {
+        StatRow::Bar { name, pieces, whole, mark, over, hover, .. } => {
             let (x0, x1) = (m.pad, w - m.pad);
             let whole = (*whole).max(1);
             let at_mark = x0 + ((*mark).min(whole) * u64::from(x1 - x0) / whole) as u32;
@@ -887,12 +942,16 @@ fn draw_row(c: &mut Canvas, row: &StatRow, y: u32, w: u32, pct: u32) {
                 c.fill_rect(at_mark, y, x1, y + m.graph, OVER_BG);
             }
             let face = Face::mono(text_px(9, pct), true);
-            for (piece, &(at, end)) in pieces.iter().zip(&spans(pieces, whole, x0, x1)) {
+            for (i, (piece, &(at, end))) in pieces.iter().zip(&spans(pieces, whole, x0, x1)).enumerate() {
                 // A line of the background between two parts.
                 let right = if end - at > 2 { end - line.max(1) } else { end };
                 c.fill_rect(at, y, right, y + m.graph, piece.color);
                 if c.text_width(piece.name, face) + 2 <= (right - at) as i32 {
                     c.text_at(at as i32 + 2, y as i32, piece.name, face, theme::BG, 0, false);
+                }
+                // Under the mouse: a light line along its foot.
+                if *hover == Some(i) {
+                    c.fill_rect(at, y + m.graph - 2 * line, right, y + m.graph, theme::TEXT);
                 }
             }
             if *mark > 0 && (*over || *mark < whole) {
@@ -987,6 +1046,74 @@ pub(super) fn picture(view: &View, width: u32, height: u32) -> Option<Picture> {
     let picture = render_stats(view, pct).map(|c| c.picture());
     DRAWING_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
     picture
+}
+
+/// The bar under the graphs and its part at `mouse`, given in the box's own
+/// pixels: which bar of `below`, counting bars only, and which part. `rows`,
+/// `graphs` and `below` as the box is laid out at `pct` percent.
+fn bar_hover(rows: &[StatRow], graphs: bool, below: &[StatRow], pct: u32, mouse: (u32, u32)) -> Option<(usize, usize)> {
+    let m = stats_measures(pct);
+    let places = stats_places(rows, graphs, below, pct);
+    let bars = below.iter().zip(&places.below).filter_map(|(row, &top)| match row {
+        StatRow::Bar { pieces, whole, .. } => Some((pieces, *whole, top)),
+        _ => None,
+    });
+    bars.enumerate().find_map(|(i, (pieces, whole, top))| {
+        if !(top..top + m.graph).contains(&mouse.1) {
+            return None;
+        }
+        let part = spans(pieces, whole, m.pad, m.width - m.pad).iter().position(|&(at, end)| (at..end).contains(&mouse.0))?;
+        Some((i, part))
+    })
+}
+
+/// `below` with the part `hover` (which bar, counting bars only, which
+/// part) marked and its line under its bar.
+fn hovered(below: &[StatRow], hover: Option<(usize, usize)>) -> Vec<StatRow> {
+    let mut out = Vec::with_capacity(below.len() + 1);
+    let mut bars = 0;
+    for row in below {
+        let mut row = row.clone();
+        let mut told = None;
+        if let StatRow::Bar { pieces, unit, hover: mark, .. } = &mut row {
+            if let Some((bar, part)) = hover
+                && bar == bars
+                && let Some(piece) = pieces.get(part)
+            {
+                *mark = Some(part);
+                told = Some(detail(piece, *unit));
+            }
+            bars += 1;
+        }
+        out.push(row);
+        out.extend(told);
+    }
+    out
+}
+
+/// The bar's part under the mouse in the panel `base` as it is placed now
+/// (`was`: the part marked in it, whose line under its bar makes the box
+/// taller): none while the pointer is hidden or off the box.
+fn hover_now(base: &View, was: Option<(usize, usize)>) -> Option<(usize, usize)> {
+    if !base.below.iter().any(|r| matches!(r, StatRow::Bar { .. })) || !super::cursor_showing() {
+        return None;
+    }
+    let (width, height) = output_size();
+    let below = hovered(&base.below, was);
+    let graphs = base.graphs.is_some();
+    let pct = fitting(width, height, |pct| (stats_measures(pct).width, stats_places(&base.rows, graphs, &below, pct).height))?;
+    let (w, h) = (stats_measures(pct).width, stats_places(&base.rows, graphs, &below, pct).height);
+    // Where `super::record` copies it: the left corner, unless the corner's
+    // panel (F9) is there.
+    let inset = margin(height);
+    let corner = super::SLOTS[Place::Corner as usize].shown.load(Ordering::Acquire);
+    let x = if corner { width.checked_sub(w + inset)? } else { inset };
+    let (mx, my) = super::client_to_output(super::cursor_client()?, (width, height))?;
+    let at = (mx.checked_sub(x)?, my.checked_sub(inset)?);
+    if at.0 >= w || at.1 >= h {
+        return None;
+    }
+    bar_hover(&base.rows, graphs, &below, pct, at)
 }
 
 // ---- the advisor ----
@@ -1303,7 +1430,7 @@ mod tests {
 
     #[test]
     fn the_vram_bar_goes_largest_first() {
-        let p = |name, amount| Piece { name, amount, color: theme::TEXT };
+        let p = |name, amount| Piece { name, full: name, amount, color: theme::TEXT };
         let out = largest_first(vec![p("A", 200 << 20), p("B", 10 << 20), p("C", 900 << 20)], PIECE_LEAST);
         assert_eq!(out.iter().map(|p| p.name).collect::<Vec<_>>(), ["C", "A", OTHER]);
     }

@@ -223,6 +223,13 @@ extern "system" fn window_proc(
     if crate::settings::player::window_message(hwnd, message) {
         return 0;
     }
+    // The F1 menu open: the pointer shown, and the mouse's buttons and wheel
+    // the menu's, not the title's (`crate::settings::window_message`). A
+    // button still counts as up or down for mouse and keyboard.
+    if let Some(answer) = crate::settings::window_message(message, wparam, lparam) {
+        super::gameinput::mnk::note_button(message, wparam);
+        return answer;
+    }
     // Mouse and keyboard (`gameinput::mnk`): the mouse's buttons, wheel and
     // raw motion, the focus, the hidden cursor.
     if let Some(answer) = super::gameinput::mnk::window_message(hwnd, message, wparam, lparam) {
