@@ -39,7 +39,7 @@ mod tls_watch;
 mod windows;
 
 pub use crash::{
-    crash_log, locate, log_crash, log_crashes_to, note_at_crash, note_title_output, report_crashes,
+    crash_log, crash_build, locate, log_crash, log_crashes_to, note_at_crash, note_title_output, report_crashes,
     report_unhandled,
 };
 pub use after::call_after;

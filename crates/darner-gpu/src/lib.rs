@@ -16,6 +16,8 @@
 //! `present` (swap chain).
 
 mod submitzones;
+// The build's name (`apps/darner` build.rs), for every place that shows it.
+pub mod build;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;

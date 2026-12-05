@@ -838,25 +838,39 @@ const DOWNLOAD_AT: &str = "https://fluxer.gg/tvbi7U5D";
 /// The newest release's tag, from the repository host's public API (no file is downloaded).
 const LATEST_RELEASE_API: &str = "https://git.gtahub.st/api/v1/repos/TrustNo1/Darner/releases/latest";
 
-/// The release tag a build name stands on: `v2026.12.02.01-3` (three commits
-/// after the tag) is `v2026.12.02.01`; a name that is no release tag (a
-/// commit, a test build) has none, and is never told to update.
-fn release_of(build: &str) -> Option<&str> {
-    let (tag, since) = build.split_once('-').unwrap_or((build, "0"));
-    if since.is_empty() || !since.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+/// The release tag a build name stands on, and whether it is a test build:
+/// `v2026.12.02.01-3` (three commits after the tag) is `v2026.12.02.01`;
+/// `v2026.12.05.01-test` (also `-test-3`) is a test build of
+/// `v2026.12.05.01`, the release it leads up to. A name that is no release
+/// tag (a commit) has none, and is never told to update.
+fn release_of(build: &str) -> Option<(&str, bool)> {
+    let mut parts = build.split('-');
+    let tag = parts.next()?;
+    let mut test = false;
+    for part in parts {
+        match part {
+            p if p.eq_ignore_ascii_case("test") && !test => test = true,
+            p if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {}
+            _ => return None,
+        }
     }
     let digits = tag.strip_prefix('v')?;
-    let parts: Vec<&str> = digits.split('.').collect();
-    (parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))).then_some(tag)
+    let fields: Vec<&str> = digits.split('.').collect();
+    (fields.len() == 4 && fields.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))).then_some((tag, test))
 }
 
 /// Whether `latest` (a release tag) is newer than the release `build` stands on.
-/// Tags are `vYYYY.MM.DD.NN` with fixed widths, so they compare as text.
+/// Tags are `vYYYY.MM.DD.NN` with fixed widths, so they compare as text. A
+/// test build is older than the release of its own tag and newer than every
+/// release before it: v2026.12.05.01-test is told of v2026.12.05.01 and
+/// later, never of v2026.12.04.01. Only a real release counts as `latest`.
 fn newer_release<'a>(build: &str, latest: &'a str) -> Option<&'a str> {
-    let ours = release_of(build)?;
-    let theirs = release_of(latest)?;
-    (theirs.len() == ours.len() && theirs > ours).then_some(theirs)
+    let (ours, test) = release_of(build)?;
+    let (theirs, theirs_test) = release_of(latest)?;
+    if theirs_test || theirs != latest || theirs.len() != ours.len() {
+        return None;
+    }
+    (theirs > ours || (test && theirs == ours)).then_some(theirs)
 }
 
 /// The `tag_name` of the API's release JSON.
@@ -883,7 +897,7 @@ fn check_for_update(off: bool) {
         let Ok(out) = curl.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output() else { return };
         let json = String::from_utf8_lossy(&out.stdout);
         let Some(newer) = tag_name(&json).and_then(|latest| newer_release(BUILD, latest)) else { return };
-        println!("A newer version is out: {newer} (this is {BUILD}). Get it from {DOWNLOAD_AT}");
+        println!("A newer version is out: {newer} (this is {}). Get it from {DOWNLOAD_AT}", darner_hle::build::label());
         let line = format!("NEW VERSION {newer} IS OUT: {}", DOWNLOAD_AT.trim_start_matches("https://").to_ascii_uppercase());
         darner_hle::start_notice::add(&[&line]);
     });
@@ -895,11 +909,17 @@ mod tests {
 
     #[test]
     fn release_names() {
-        assert_eq!(release_of("v2026.12.02.01"), Some("v2026.12.02.01"));
-        assert_eq!(release_of("v2026.12.02.01-3"), Some("v2026.12.02.01"));
+        assert_eq!(release_of("v2026.12.02.01"), Some(("v2026.12.02.01", false)));
+        assert_eq!(release_of("v2026.12.02.01-3"), Some(("v2026.12.02.01", false)));
+        assert_eq!(release_of("v2026.12.05.01-test"), Some(("v2026.12.05.01", true)));
         assert_eq!(release_of("1a2b3c4d"), None);
         assert_eq!(newer_release("v2026.12.02.01-3", "v2026.12.03.01"), Some("v2026.12.03.01"));
         assert_eq!(newer_release("v2026.12.03.01", "v2026.12.03.01"), None);
+        // The test build: not told of the release before it, told of its own and later.
+        assert_eq!(newer_release("v2026.12.05.01-test", "v2026.12.04.01"), None);
+        assert_eq!(newer_release("v2026.12.05.01-test", "v2026.12.05.01"), Some("v2026.12.05.01"));
+        assert_eq!(newer_release("v2026.12.05.01-test", "v2026.12.05.02"), Some("v2026.12.05.02"));
+        assert_eq!(newer_release("v2026.12.04.01", "v2026.12.05.01-test"), None);
         assert_eq!(tag_name(r#"{"id":1,"tag_name": "v2026.12.03.01","x":2}"#), Some("v2026.12.03.01"));
     }
 

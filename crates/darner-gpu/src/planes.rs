@@ -286,6 +286,9 @@ pub(crate) fn record(
     let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
     let target = host.rtv(0, Some(back), None);
+    // SAFETY: a live resource.
+    let of = unsafe { plane.GetDesc() };
+    let (x, y, w, h) = if blend { legacy_band((of.Width, of.Height), size) } else { (0, 0, size[0], size[1]) };
     // SAFETY: an open list; a slot of our heap; live resources and objects
     // (the pass's own live as long as the process).
     unsafe {
@@ -297,16 +300,53 @@ pub(crate) fn record(
         list.SetGraphicsRootDescriptorTable(0, gpu);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: size[0] as f32,
-            Height: size[1] as f32,
+            TopLeftX: x as f32,
+            TopLeftY: y as f32,
+            Width: w as f32,
+            Height: h as f32,
             MinDepth: 0.0,
             MaxDepth: 1.0,
         }]);
-        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
+        list.RSSetScissorRects(&[RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 }]);
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
         list.DrawInstanced(3, 1, 0, 0);
     }
     true
+}
+
+/// Where an interface plane of `plane`'s size goes on a picture of
+/// `picture`'s size, as `(x, y, width, height)`: all of it, unless the plane
+/// is 16:9 (the title's legacy interface, 3840x2160) and the picture of
+/// another shape (`DARNER_ASPECT` 21:9, 16:10 ...): then a centred 16:9 band,
+/// the full height on a wider picture, the full width on a narrower one, so
+/// the interface keeps its shape. Ported from Darner's compose.rs
+/// (`center_legacy_ui`).
+fn legacy_band((width, height): (u64, u32), picture: [u32; 2]) -> (u32, u32, u32, u32) {
+    let all = (0, 0, picture[0], picture[1]);
+    let [pw, ph] = picture;
+    if height == 0 || width * 9 != u64::from(height) * 16 || pw == 0 || ph == 0 {
+        return all;
+    }
+    let band = ((u64::from(ph) * 16 + 4) / 9) as u32;
+    if band < pw {
+        return ((pw - band) / 2, 0, band, ph);
+    }
+    let band = ((u64::from(pw) * 9 + 8) / 16) as u32;
+    if band < ph {
+        return (0, (ph - band) / 2, pw, band);
+    }
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::legacy_band;
+
+    #[test]
+    fn a_16_9_interface_keeps_its_shape() {
+        assert_eq!(legacy_band((3840, 2160), [2560, 1440]), (0, 0, 2560, 1440));
+        assert_eq!(legacy_band((3840, 2160), [3440, 1440]), (440, 0, 2560, 1440));
+        assert_eq!(legacy_band((3840, 2160), [2304, 1440]), (0, 72, 2304, 1296));
+        assert_eq!(legacy_band((2560, 1600), [3440, 1440]), (0, 0, 3440, 1440));
+    }
 }
