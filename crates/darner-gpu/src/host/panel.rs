@@ -1619,6 +1619,9 @@ struct Sample {
     /// The PC's memory shared with the card: in use and Windows' budget for it, in GB.
     shared: f64,
     shared_budget: f64,
+    /// Desktop memory below what its sticks are made for (XMP/EXPO off): (running, made for)
+    /// in MT/s ([`super::specs::ram_below_rating`]).
+    ram_slow: Option<(u32, u32)>,
 }
 
 /// At this share of its budget the memory shared with the card is called nearly full: on a
@@ -1702,6 +1705,10 @@ fn advice(s: &Sample) -> Vec<String> {
             help,
         );
     }
+    if let Some((running, made_for)) = s.ram_slow {
+        // The copies to and from the card run at the memory's speed (#suggestions: 2-3 fps).
+        add(tr_format("advisor.note.ram_below_xmp", &[&running, &made_for]), "advisor.help.enable_xmp");
+    }
     if s.windows_budget > 0.0 && s.vram >= s.windows_budget * 0.97 {
         add(
             tr_format(
@@ -1752,6 +1759,8 @@ impl Advisor {
     }
 
     pub(super) fn new() -> Advisor {
+        // Read (and logged) at the start, for the F2 note and for logs sent in.
+        let _ = super::specs::ram_below_rating();
         Advisor {
             since: Instant::now(),
             frames: 0,
@@ -1821,6 +1830,7 @@ impl Advisor {
             commit_left: Some(gb(pc_memory().2)),
             shared: gb(shared),
             shared_budget: gb(shared_budget),
+            ram_slow: super::specs::ram_below_rating(),
         };
         self.lines = advice(&sample);
         self.changed = true;
@@ -2431,6 +2441,11 @@ mod tests {
         assert!(copying[1].starts_with("LIMIT: YOUR CPU"), "{copying:?}");
         let waited = advice(&Sample { gpu_ms: 30.0, wait_ms: 15.0, ..base });
         assert!(waited[1].starts_with("LIMIT: YOUR GPU"), "{waited:?}");
+        let slow = advice(&Sample { gpu_ms: 20.0, ram_slow: Some((4800, 6000)), ..base });
+        assert!(slow[3].contains("RAM RUNS AT 4800 MT/S, ITS STICKS ARE MADE FOR 6000"), "{slow:?}");
+        assert!(slow[4].contains("XMP OR EXPO"), "{slow:?}");
+        // No longer than the box already shows (the frame generation help line).
+        assert!(slow[3..5].iter().all(|l| l.len() <= slow[2].len()), "{slow:?}");
         let busy = advice(&Sample { making: 40, dropped: 12.0, vram: 10.0, ..base });
         assert!(busy[1].starts_with("LIMIT: 40 SHADERS") && busy[3].starts_with("ALSO: YOUR GPU") && busy[5].starts_with("ALSO: WINDOWS VRAM BUDGET"), "{busy:?}");
         assert_eq!(busy.len(), ADVICE_LINES);
