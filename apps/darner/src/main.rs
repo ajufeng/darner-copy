@@ -816,9 +816,9 @@ fn main() -> Result<()> {
             play::explain_preload();
             // DARNER_PRELOAD_CONTROLS=1: the window's limit and pause arrive on stdin.
             preload_gate::start();
-            // Folders (the window passes the title's), or none (the configured ones): the whole
-            // title. One file given is part of it, and is not recorded below.
-            let whole_title = paths.iter().all(|p| p.is_dir());
+            // The whole title, as the window preloads it: none given (the configured folders), or
+            // each one the title's folder. A subfolder or a file is part of it: not recorded below.
+            let whole_title = paths.iter().all(|p| play::is_title_folder(p));
             translate::precompile(paths, jobs)?;
             let recorded = warm::used_pipelines_recorded()?;
             let used = preload_used(used, all, recorded);

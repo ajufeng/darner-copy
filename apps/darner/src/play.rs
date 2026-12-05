@@ -861,6 +861,21 @@ fn preload_record_mark(s: &BTreeMap<String, String>, home: &Path, program: &Path
     preload_mark_for(content_mark(s, home, program), home, program)
 }
 
+/// A folder `darner preload` was given is the whole title when it is the one the preload window
+/// gives it: the folder of the game's executable (where `prepare` finds [`GAME`]), or the
+/// configured `game_dir`. A subfolder is not: `translate::precompile` reads only what it is given.
+pub(crate) fn is_title_folder(folder: &Path) -> bool {
+    let configured = darner_core::Config::load().ok().and_then(|c| c.game_dir);
+    title_folder_in(folder, configured.as_deref())
+}
+
+fn title_folder_in(folder: &Path, configured: Option<&Path>) -> bool {
+    let canonical = |p: &Path| std::fs::canonicalize(p).ok();
+    folder.is_dir()
+        && (folder.join(GAME).is_file()
+            || configured.and_then(canonical).is_some_and(|c| canonical(folder) == Some(c)))
+}
+
 /// `path` without the verbatim prefix `fs::canonicalize` gives it on Windows:
 /// `\\?\C:\x` becomes `C:\x`, and a network share's `\\?\UNC\server\share\x`
 /// (or a mapped drive's) becomes `\\server\share\x`.
@@ -3470,6 +3485,50 @@ mod tests {
         assert!(!says_not_preloaded(&mark, true), "finished record");
         assert!(says_not_preloaded(&mark, false), "switch off: as on main");
         assert!(crate::preload_resume::path_for(&mark).exists(), "nothing was written or cleared");
+    }
+
+    #[test]
+    fn a_preload_from_a_shell_writes_the_mark_the_next_start_waits_for() {
+        // `record_preload` writes `preload_mark_for(content_mark(..))`, the mark `prepare` waits
+        // for too: with DARNER_WARM_SHARED the shared mark, with DARNER_PRELOAD_MARK_BY_PATH the
+        // path mark, with neither the exe's. Each way the window's mark is there afterwards.
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("darner.exe");
+        std::fs::write(&program, b"one build").unwrap();
+
+        let shared = shared_mark_in(dir.path(), "t", "card", 1);
+        assert_eq!(preload_mark_for(Some(shared.clone()), dir.path(), &program), Some(shared.clone()));
+        write_mark(&preload_mark_for(Some(shared.clone()), dir.path(), &program).unwrap());
+        assert!(window_mark(dir.path(), &program, Some(&shared)).is_none(), "shared on");
+        assert!(window_mark(dir.path(), &program, None).is_some(), "its own mark is a separate one");
+
+        let by_path = path_mark_in(dir.path(), "t", "card", 1, &program.to_string_lossy().to_lowercase());
+        assert_eq!(preload_mark_for(Some(by_path.clone()), dir.path(), &program), Some(by_path.clone()));
+        write_mark(&preload_mark_for(Some(by_path.clone()), dir.path(), &program).unwrap());
+        assert!(window_mark(dir.path(), &program, Some(&by_path)).is_none(), "by path");
+        assert!(window_mark(dir.path(), &program, None).is_some(), "the exe's mark is still a separate one");
+
+        assert_eq!(preload_mark_for(None, dir.path(), &program), mark_path(dir.path(), &program));
+        write_mark(&preload_mark_for(None, dir.path(), &program).unwrap());
+        assert!(window_mark(dir.path(), &program, None).is_none(), "both off");
+    }
+
+    #[test]
+    fn only_the_title_folder_is_the_whole_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let title = dir.path().join("game");
+        let sub = title.join("data");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(title.join(GAME), b"").unwrap();
+        let other = dir.path().join("configured");
+        std::fs::create_dir_all(&other).unwrap();
+
+        assert!(title_folder_in(&title, None), "the folder of the game's executable");
+        assert!(!title_folder_in(&sub, None), "a subfolder of it");
+        assert!(!title_folder_in(&title.join(GAME), None), "a file");
+        assert!(title_folder_in(&other, Some(&other)), "the configured game_dir");
+        assert!(title_folder_in(&other.join("."), Some(&other)), "the same folder written another way");
+        assert!(!title_folder_in(&other, Some(&title)), "another folder than the configured one");
     }
 
     #[test]
