@@ -60,6 +60,11 @@ pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Swap chain presents so far.
+pub(crate) fn presents() -> u64 {
+    PRESENTS.load(Ordering::Relaxed)
+}
+
 /// The frame line's figures of its last second, as f32 bits (NaN before
 /// the first): the card's busy share in percent, and the megabytes of title
 /// memory a frame copied.

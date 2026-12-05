@@ -21,12 +21,16 @@ clap.workspace = true
 walkdir.workspace = true
 larp-tracy.workspace = true
 tracing.workspace = true
-# `nv-profile` (NVIDIA's driver settings through nvapi64.dll) and `folders` (the fixed drives).
+# `nv-profile` (nvapi64.dll), `folders` (the fixed drives) and `play` (`src/play.rs`: the one-at-a-time lock, the console, the adapter's maker).
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
 ] }
+windows = { workspace = true, features = ["Win32_Graphics_Dxgi"] }
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,

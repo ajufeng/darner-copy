@@ -15,6 +15,7 @@
 //! on the recording threads.
 
 mod font;
+pub mod notice;
 pub mod perf;
 
 use std::sync::Mutex;
@@ -114,13 +115,15 @@ static SHOWN: AtomicBool = AtomicBool::new(false);
 static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
-fn put(place: Place, panel: Panel) {
+/// The panel's number.
+fn put(place: Place, panel: Panel) -> u64 {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
     *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     slot.shown.store(true, Ordering::Release);
     SHOWN.store(true, Ordering::Release);
+    number
 }
 
 fn take_away(place: Place) {
@@ -152,14 +155,30 @@ pub(crate) fn hide_corner() {
 }
 
 /// Shows `panel` in the middle of the top from the next present on, in
-/// place of the one shown there.
-pub(crate) fn show_at_top(panel: Panel) {
-    put(Place::Top, panel);
+/// place of the one shown there. The panel's number ([`hide_top_if`]).
+pub(crate) fn show_at_top(panel: Panel) -> u64 {
+    put(Place::Top, panel)
 }
 
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// Shows no panel at the top from the next present on if the one shown
+/// there is still panel `number` ([`show_at_top`]'s): another's (the
+/// pipelines' progress) stays.
+pub(crate) fn hide_top_if(number: u64) {
+    let slot = &SLOTS[Place::Top as usize];
+    let ours = slot.panel.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(n, _)| *n == number);
+    if ours {
+        take_away(Place::Top);
+    }
+}
+
+/// Whether a panel shows at the top.
+pub(crate) fn top_shown() -> bool {
+    SLOTS[Place::Top as usize].shown.load(Ordering::Acquire)
 }
 
 /// Whether a panel is to be drawn.
