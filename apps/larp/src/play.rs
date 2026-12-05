@@ -33,6 +33,10 @@
 //!   background, and a newer one than this build is said in the console and
 //!   at the top of the picture; nothing is downloaded. `LARP_UPDATE_CHECK=0`
 //!   turns it off.
+//! - The pipelines of earlier runs are made before the title starts, in
+//!   Darner's preload window with Play now and Quit (`preload.rs`); the
+//!   title is not held at its menu for them. `LARP_PRELOAD=0` leaves the
+//!   window out, `LARP_PRELOAD=1` shows it at every start.
 
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
@@ -159,6 +163,9 @@ fn home() -> Result<PathBuf> {
 /// `larp play`: one run at a time, the start prepared, the title run. An
 /// error of a start by double click stays on screen until Enter.
 pub(crate) fn start(o: &Play, bare: bool) -> Result<()> {
+    // The preload window before the title (`preload.rs`), in place of the
+    // layer's hold at the title's menu.
+    crate::preload::ask();
     let done = one_at_a_time().and_then(|()| prepare(o)).and_then(|ready| {
         crate::run::run(
             &ready.exe,
@@ -792,7 +799,7 @@ fn check_d3d12(here: &Path) -> Result<()> {
 
 /// This build's name (`build.rs`: `LARP_BUILD_NAME`, else the release tag it
 /// was built at with the commits since, `v2026.12.05.01-3`).
-const BUILD: &str = env!("LARP_BUILD");
+pub(crate) const BUILD: &str = env!("LARP_BUILD");
 /// Where new builds are posted: the exe is not attached to releases (the
 /// repository host's download quota), only announced there.
 const DOWNLOAD_AT: &str = "https://fluxer.gg/tvbi7U5D";

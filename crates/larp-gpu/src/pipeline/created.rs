@@ -478,6 +478,13 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
     (records, whole as u64)
 }
 
+/// The size of the list's file past its tag: 0 with no cache folder or no
+/// file.
+pub(crate) fn list_bytes() -> u64 {
+    let Some(dir) = super::blobs::dir() else { return 0 };
+    std::fs::metadata(dir.join(FILE)).map_or(0, |m| m.len().saturating_sub(TAG.len() as u64))
+}
+
 /// Every creation the file holds; empty with no cache
 /// folder or no file.
 pub(crate) fn list() -> Vec<Listed> {

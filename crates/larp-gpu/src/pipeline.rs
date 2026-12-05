@@ -957,6 +957,53 @@ pub fn wait_until_all_made() {
     make::wait_until_all_made();
 }
 
+/// `larp play`, before the title starts: the pipelines the title created in
+/// earlier runs are queued for the workers now, and the title is not held
+/// at its menu for them (`make::preload_listed`).
+pub fn preload_listed() {
+    make::preload_listed();
+}
+
+/// How far [`preload_listed`] is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Preloaded {
+    /// The list is read and every pipeline it names queued.
+    pub listed: bool,
+    /// Made (compiled, or found on disk) since the preload began.
+    pub made: u64,
+    /// Those made and those still queued.
+    pub of: u64,
+}
+
+impl Preloaded {
+    /// The list is queued and nothing is left to make.
+    pub fn done(&self) -> bool {
+        self.listed && self.made >= self.of
+    }
+}
+
+/// How far [`preload_listed`] is now (`make::preload_progress`).
+pub fn preload_progress() -> Preloaded {
+    let (listed, made, of) = make::preload_progress();
+    Preloaded { listed, made, of }
+}
+
+/// The title starts now, after `larp play`'s preload (`make::title_starts`).
+pub fn preload_title_starts() {
+    make::title_starts();
+}
+
+/// The cache's folder for pipelines (`use_pipeline_cache`), if one is set.
+pub fn pipeline_cache_dir() -> Option<std::path::PathBuf> {
+    blobs::dir().cloned()
+}
+
+/// The bytes of the list of the title's creations in earlier runs
+/// (`created::list_bytes`); 0 without one.
+pub fn listed_bytes() -> u64 {
+    created::list_bytes()
+}
+
 /// Before the host device is made (`blobs::prepare_host`).
 pub(crate) fn prepare_host() {
     blobs::prepare_host();
