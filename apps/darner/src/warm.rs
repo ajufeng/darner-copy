@@ -664,9 +664,16 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     // free up, in place of the stripes below.
     let queue = schedule::on().then(|| {
         let ms = schedule::recorded_ms(slow_text);
-        let known = schedule::slow_first(&mut all, |&n| ms.get(keys[n].as_str()).copied());
-        println!("DARNER_PRELOAD_SCHEDULE: {known} pipelines of known time first, longest first; chunks handed out as threads free up");
-        schedule::Queue::new(schedule::chunks(all.len(), known, schedule::SLOW_CHUNK, schedule::REST_CHUNK))
+        // Within the early ones and within the rest, as step 2 does: a step 3 stopped part-way
+        // (`DARNER_PRELOAD_SAVE_EVERY`) keeps the pipelines the game loads first.
+        let split = all.partition_point(|&n| early.contains(keys[n].as_str()));
+        let (head, tail) = all.split_at_mut(split);
+        let (a, b) = (
+            schedule::slow_first(head, |&n| ms.get(keys[n].as_str()).copied()),
+            schedule::slow_first(tail, |&n| ms.get(keys[n].as_str()).copied()),
+        );
+        println!("DARNER_PRELOAD_SCHEDULE: {a} early and {b} other pipelines of known time first, longest first; chunks handed out as threads free up");
+        schedule::Queue::new(schedule::chunks_in_two_runs(all.len(), split, a, b, schedule::SLOW_CHUNK, schedule::REST_CHUNK))
     });
     let threads = library_workers(jobs, all.len());
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());

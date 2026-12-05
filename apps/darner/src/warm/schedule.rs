@@ -68,6 +68,17 @@ pub fn chunks(len: usize, slow: usize, slow_chunk: usize, rest_chunk: usize) -> 
     out
 }
 
+/// As [`chunks`] for a list that is two runs, each ordered by [`slow_first`]: the first `split`
+/// places (the early pipelines) and the rest. `slow_head` and `slow_tail` are how many places
+/// each run starts with that have a recorded time. The chunks of the first run all come before
+/// the second's, so a step stopped part-way has the early ones. Covers every place once.
+pub fn chunks_in_two_runs(len: usize, split: usize, slow_head: usize, slow_tail: usize, slow_chunk: usize, rest_chunk: usize) -> Vec<Range<usize>> {
+    let split = split.min(len);
+    let mut out = chunks(split, slow_head, slow_chunk, rest_chunk);
+    out.extend(chunks(len - split, slow_tail, slow_chunk, rest_chunk).into_iter().map(|r| r.start + split..r.end + split));
+    out
+}
+
 /// Chunks handed out one by one, to whichever thread asks.
 pub struct Queue {
     chunks: Vec<Range<usize>>,
@@ -133,6 +144,26 @@ mod tests {
     fn slow_ones_are_in_small_chunks() {
         let all = chunks(100, 10, 4, 64);
         assert_eq!(all, [0..4, 4..8, 8..10, 10..74, 74..100]);
+    }
+
+    #[test]
+    fn two_runs_keep_the_early_ones_first_and_cover_every_place_once() {
+        for (len, split, a, b) in [(0, 0, 0, 0), (10, 0, 0, 3), (10, 10, 4, 0), (30, 12, 5, 7), (30, 12, 99, 99), (200, 150, 20, 10)] {
+            let all = chunks_in_two_runs(len, split, a, b, 4, 8);
+            let mut seen = vec![0u8; len];
+            for range in &all {
+                assert!(!range.is_empty());
+                // No chunk spans the boundary, and every early chunk comes before every other.
+                assert!(range.end <= split || range.start >= split, "{range:?} crosses {split}");
+                for i in range.clone() {
+                    seen[i] += 1;
+                }
+            }
+            assert!(seen.iter().all(|&n| n == 1), "len {len} split {split}");
+            assert!(all.windows(2).all(|w| w[0].end <= w[1].start), "{all:?}");
+        }
+        // The known-slow of the second run are in small chunks after the whole first run.
+        assert_eq!(chunks_in_two_runs(20, 6, 2, 3, 2, 8), [0..2, 2..6, 6..8, 8..9, 9..17, 17..20]);
     }
 
     #[test]
