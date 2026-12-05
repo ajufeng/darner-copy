@@ -566,6 +566,8 @@ mod window {
     /// # Safety
     /// `dc` is a device context to draw into.
     unsafe fn small(dc: HDC, at: [i32; 4], label: &str, on: bool, hot: bool) {
+        // SAFETY: `dc` is a device context to draw into (the caller's contract); the rectangle
+        // and the frame brush are made here and the brush is deleted before the block ends.
         unsafe {
             let r = rect(at);
             if on {

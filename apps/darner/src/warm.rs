@@ -274,20 +274,19 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let mut todo = all;
     for round in 1..=ROUNDS {
         let chunks: Vec<&[usize]> = todo.chunks(AT_ONCE).collect();
-        let (next, slots) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let next = AtomicUsize::new(0);
         let answered = Mutex::new(HashSet::<usize>::new());
         let threads = jobs.min(chunks.len());
         std::thread::scope(|s| {
             for _ in 0..threads {
                 s.spawn(|| {
-                    let slot = slots.fetch_add(1, Ordering::Relaxed);
-                    // Parked here while paused or over the preload's limit (off unless
-                    // DARNER_PRELOAD_CONTROLS=1): no chunk is taken and no child started, so
-                    // the silent-child watchdog has nothing to time.
-                    'chunks: while let Some(&chunk) = {
-                        crate::preload_gate::wait_turn(slot, threads);
-                        chunks.get(next.fetch_add(1, Ordering::Relaxed))
-                    } {
+                    // A permit per chunk (off unless DARNER_PRELOAD_CONTROLS=1), asked for before
+                    // the chunk is taken and held until its child processes, retries included,
+                    // are done: no chunk is taken and no child started while paused or over the
+                    // preload's limit, so the silent-child watchdog has nothing to time.
+                    'chunks: loop {
+                        let _turn = crate::preload_gate::wait_turn(threads);
+                        let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
                         let mut rest = chunk;
                         let mut failed_starts = 0;
                         while !rest.is_empty() {
@@ -641,12 +640,16 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
             alive.fetch_add(1, Ordering::AcqRel);
             spawn_library_worker(s, t, move || {
                 let _gone = WorkerGone(alive);
-                let each = |_: usize, came: Option<(f64, bool)>| {
+                let mut turn = None;
+                let mut each = |_: usize, came: Option<(f64, bool)>| {
                     let Some((_, there)) = came else {
-                        // Before the next pipeline (DARNER_PRELOAD_CONTROLS=1 only).
-                        crate::preload_gate::wait_turn(t, threads);
+                        // Before the next pipeline: its permit, held until it is made
+                        // (DARNER_PRELOAD_CONTROLS=1 only). Not a slot of this worker's: any
+                        // worker may take a free one, and all slices still get done.
+                        turn = Some(crate::preload_gate::wait_turn(threads));
                         return;
                     };
+                    turn = None;
                     made.fetch_add(usize::from(there), Ordering::Relaxed);
                     let n = count.fetch_add(1, Ordering::Relaxed) + 1;
                     throttle.line(n);
@@ -654,7 +657,7 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
                 match queue {
                     Some(queue) => {
                         while let Some(range) = queue.take() {
-                            known::make(dir, &all[range], &each);
+                            known::make(dir, &all[range], &mut each);
                         }
                     }
                     None => known::make(dir, &these, each),

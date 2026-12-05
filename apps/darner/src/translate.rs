@@ -524,24 +524,34 @@ mod scan_tests {
 /// One file at a time. A single worker cannot overlap another file here,
 /// so use the caller rather than spawning a thread and immediately joining it.
 fn for_sources<T: Sync>(jobs: &[T], threads: usize, work: impl Fn(&T) + Sync) {
+    for_sources_with(jobs, threads, crate::preload_gate::wait_turn, work)
+}
+
+/// [`for_sources`] with the preload's gate passed in (the tests pass their own): `turn(n)`
+/// returns the permit for one shader of a step of `n` workers.
+fn for_sources_with<'g, T: Sync>(
+    jobs: &[T],
+    threads: usize,
+    turn: impl Fn(usize) -> crate::preload_gate::Turn<'g> + Sync,
+    work: impl Fn(&T) + Sync,
+) {
     match threads.min(jobs.len()) {
         0 => (),
         1 => jobs.iter().for_each(|job| {
-            crate::preload_gate::wait_turn(0, 1);
+            let _turn = turn(1);
             work(job)
         }),
         n => {
-            let (next, slots) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..n {
                     s.spawn(|| {
-                        let slot = slots.fetch_add(1, Ordering::Relaxed);
-                        // Parked here while paused or over the preload's limit (off unless
-                        // DARNER_PRELOAD_CONTROLS=1), before a shader is taken.
-                        while let Some(job) = {
-                            crate::preload_gate::wait_turn(slot, n);
-                            jobs.get(next.fetch_add(1, Ordering::Relaxed))
-                        } {
+                        // A permit per shader (the gate is off unless DARNER_PRELOAD_CONTROLS=1):
+                        // taken before the shader is, so a worker that waits owns no work and
+                        // the others drain the queue; held while it is translated.
+                        loop {
+                            let _turn = turn(n);
+                            let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
                             work(job);
                         }
                     });
@@ -549,6 +559,31 @@ fn for_sources<T: Sync>(jobs: &[T], threads: usize, work: impl Fn(&T) + Sync) {
             });
         }
     }
+}
+
+#[test]
+fn a_limit_below_max_still_finishes_the_step() {
+    use crate::preload_gate::{Control, Gate};
+    use std::sync::Arc;
+    use std::time::Duration;
+    let gate = Arc::new(Gate::new());
+    gate.apply(Control::Limit(50));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let g = Arc::clone(&gate);
+    std::thread::spawn(move || {
+        let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let jobs: Vec<_> = (0..8).map(|_| AtomicUsize::new(0)).collect();
+        for_sources_with(&jobs, 4, |n| g.enter(n), |seen| {
+            most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(10));
+            now.fetch_sub(1, Ordering::SeqCst);
+            seen.fetch_add(1, Ordering::Relaxed);
+        });
+        let _ = tx.send((jobs.into_iter().all(|s| s.into_inner() == 1), most.into_inner()));
+    });
+    let (all_once, most) = rx.recv_timeout(Duration::from_secs(10)).expect("the step did not finish at 50 %");
+    assert!(all_once);
+    assert!(most <= 2, "{most} at once at 50 % of 4");
 }
 
 #[test]
