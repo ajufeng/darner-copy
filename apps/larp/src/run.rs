@@ -136,7 +136,7 @@ pub fn run(
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
-    // The settings menu's Game page: a staged save import put in place, the title's pause flags for Map key speed.
+    // The F1 menu's player options: a staged save import put in place, the title's pause flags for Map key speed.
     larp_hle::settings::player::start(&hash, image.base());
     // The output's shape and the interface laid out for it (`LARP_ASPECT`,
     // or the resolution option), before any title code runs.

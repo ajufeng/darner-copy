@@ -171,7 +171,7 @@ fn hook(hwnd: HWND) {
         // The title's top-level window: its logo as the window and taskbar
         // icon (`LARP_ICON`), a caption that follows the system's dark
         // or light theme (`LARP_DARK_TITLE`), and the English keyboard
-        // (the settings menu's Game page).
+        // (the F1 menu's CONTROLS page).
         if wm::GetParent(hwnd).is_null() {
             super::icon::start(hwnd);
             super::theme::apply(hwnd);
@@ -218,7 +218,7 @@ extern "system" fn window_proc(
     if message == wm::WM_SETTINGCHANGE && unsafe { wm::GetParent(hwnd) }.is_null() {
         super::theme::apply_for_setting(hwnd, lparam);
     }
-    // English keyboard (the settings menu's Game page): at the window's
+    // English keyboard (the F1 menu's CONTROLS page): at the window's
     // focus, and by our own message when it is changed.
     if crate::settings::player::window_message(hwnd, message) {
         return 0;

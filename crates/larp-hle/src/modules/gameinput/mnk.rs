@@ -11,7 +11,7 @@
 //! aims the camera 1:1 through the look hook (`crate::mousehook`); where
 //! that hook is not placed, and while the title's weapon wheel is up, the
 //! mouse moves the right stick instead. In the title's menus, on its map,
-//! with the settings menu (F10) open or the window in the background the
+//! with the settings menu (F1) open or the window in the background the
 //! mouse is let go; the keys keep working, and the wheel moves the d-pad
 //! up and down where `bindings.ini` binds it to nothing. In a vehicle's
 //! driver seat MoveUp and MoveDown also press the right and left triggers.
@@ -717,7 +717,7 @@ fn wheel() -> MutexGuard<'static, Wheel> {
 // ---------------------------------------------------------------------------
 // The poll: the stand-in pad.
 
-/// The settings menu (F10) takes this poll's input (`super::menu_input`).
+/// The settings menu (F1) takes this poll's input (`super::menu_input`).
 static MENU_TAKES: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn menu_takes(taken: bool) {

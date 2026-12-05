@@ -638,7 +638,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "controls",
         page: Page::Controls,
         label: "Controls",
-        about: "Mouse and keyboard: the keys of bindings.ini (beside this file) press the pad, the mouse aims 1:1 and is held in the window (released in menus, on the map and with F10). Gamepad: pads, and the keyboard's own stand-in pad.",
+        about: "Mouse and keyboard: the keys of bindings.ini (beside this file) press the pad, the mouse aims 1:1 and is held in the window (released in menus, on the map and with F1). Gamepad: pads, and the keyboard's own stand-in pad.",
         target: Target::Input(Input::Controls),
         choices: &[c("gamepad", 0.0), c("mouse and keyboard", 1.0)],
         when: When::Now,
