@@ -44,8 +44,8 @@ pub(super) struct Menu {
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; 2],
-    top: [usize; 2],
+    cursor: [usize; 3],
+    top: [usize; 3],
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default).
     edit: Option<usize>,
@@ -59,7 +59,7 @@ pub(super) struct Menu {
     note: Option<String>,
 }
 
-const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
+const PAGES: [Page; 3] = [Page::Picture, Page::Untested, Page::Controls];
 
 // --- Game page (ported from Darner's F1 menu: `super::player`) ---
 /// The page of the player's own rows and actions, after the title's
@@ -68,7 +68,7 @@ pub(super) const GAME_PAGE: usize = PAGES.len();
 /// Every page: the title's settings' and the Game page.
 const PAGE_COUNT: usize = PAGES.len() + 1;
 /// The pages' names in the title row.
-const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "Untested", "Game"];
+const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "Untested", "Controls", "Game"];
 
 /// Draws the menu again if it is open (a Game page action that finished on
 /// a thread of its own).
@@ -334,6 +334,7 @@ fn show(s: &State) {
     let about_page = match PAGES[page] {
         Page::Picture => "Read in the title's code.",
         Page::Untested => "Read by the title; their effect on this host is not known.",
+        Page::Controls => "Mouse and keyboard; keys in bindings.ini beside the settings file.",
     };
     rows.push(row(
         Band::Plain,

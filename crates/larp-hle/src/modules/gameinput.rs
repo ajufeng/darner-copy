@@ -30,6 +30,7 @@ mod pads;
 mod playstation;
 mod ps5_rumble;
 mod ps5_trigger;
+pub mod mnk;
 mod script;
 mod sdl;
 mod stadia;
@@ -343,7 +344,9 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
         }
     }
     let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
-    if menu::input(held, anything) {
+    let taken = menu::input(held, anything);
+    mnk::menu_takes(taken);
+    if taken {
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
     } else {
         (pads, keys)
@@ -671,7 +674,10 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
-        let events = self.state().poll(&self.devices, pads, keys);
+        // Mouse and keyboard's pad, outside the state's lock (it reads the
+        // title's state and the bindings file).
+        let mnk_pad = mnk::pad(&keys);
+        let events = self.state().poll(&self.devices, pads, keys, mnk_pad);
         stats::polled();
         self.deliver(events);
     }
@@ -717,13 +723,20 @@ impl State {
         devices: &[Device; DEVICES],
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        mnk_pad: Option<PadState>,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         let any_pad = pads.iter().any(Option::is_some);
         // Until a host pad has pressed something: with a pad in the user's
         // hands the keyboard is a keyboard.
-        let typed = if HOST_PAD_USED.load(Ordering::Relaxed) { PadState::default() } else { menu_key_speed(fallback(&keys)) };
+        // With mouse and keyboard on, `bindings.ini`'s pad (`mnk`) in place
+        // of the keyboard's own table, whether a host pad was used or not.
+        let typed = match mnk_pad {
+            Some(pad) => pad,
+            None if HOST_PAD_USED.load(Ordering::Relaxed) => PadState::default(),
+            None => menu_key_speed(fallback(&keys)),
+        };
         for (slot, pad) in pads.into_iter().enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick

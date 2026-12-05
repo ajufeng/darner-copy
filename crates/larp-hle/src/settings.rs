@@ -235,6 +235,26 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t == "1" || t.eq_ignore_ascii_case("on") || t.eq_ignore_ascii_case("all") => Some(1.0),
             _ => None,
         },
+        // One of the option's own values, by its text or its number (the
+        // sensitivity also any multiple from 0.05 to 10; `mnk` and
+        // `mouse_and_keyboard` name the second controls).
+        Target::Input(input) => {
+            let t = text.trim();
+            let number = t.trim_end_matches(['x', 'X']).parse::<f64>().ok();
+            s.choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(t) || number == Some(c.value))
+                .map(|c| c.value)
+                .or_else(|| match input {
+                    larp_game::settings::Input::MouseSensitivity => number.filter(|v| (0.05..=10.0).contains(v)),
+                    larp_game::settings::Input::Controls
+                        if t.eq_ignore_ascii_case("mnk") || t.eq_ignore_ascii_case("mouse_and_keyboard") =>
+                    {
+                        Some(1.0)
+                    }
+                    _ => None,
+                })
+        }
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -267,6 +287,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::DlssPreset => larp_gpu::dlss::ask_preset(value.map(|v| v as u32)),
         Target::MoviePause => larp_gpu::dlssfg::pause_in_movies(value.is_none_or(|v| v != 0.0)),
         Target::MfgUnlocker => larp_gpu::mfg::ask(value.is_some_and(|v| v != 0.0)),
+        Target::Input(input) => crate::modules::gameinput::mnk::set_option(input, value),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -285,6 +306,7 @@ fn ours_status(target: Target) -> String {
         Target::DlssPreset => larp_gpu::dlss::preset_status(),
         Target::MoviePause => String::new(),
         Target::MfgUnlocker => larp_gpu::mfg::status(),
+        Target::Input(input) => crate::modules::gameinput::mnk::status(input),
         Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -598,7 +620,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Startup(_)
             | Target::DlssPreset
             | Target::MoviePause
-            | Target::MfgUnlocker => None,
+            | Target::MfgUnlocker
+            | Target::Input(_) => None,
         }
     }
 }
@@ -628,7 +651,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Startup(_)
             | Target::DlssPreset
             | Target::MoviePause
-            | Target::MfgUnlocker => {}
+            | Target::MfgUnlocker
+            | Target::Input(_) => {}
         }
     }
 }
