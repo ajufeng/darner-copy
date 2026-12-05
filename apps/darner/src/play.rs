@@ -2380,6 +2380,59 @@ fn shared_mark_in(home: &Path, translator: &str, card: &str, driver: i64) -> Pat
     home.join("warmed").join(format!("shared-{}", &h.finalize().to_hex().as_str()[..16]))
 }
 
+/// `DARNER_PRELOAD_MARK_BY_PATH=1` in this start's settings (read as `shared_marks` reads
+/// its switch): the preload's "done" mark is by translator, card, driver and this
+/// darner.exe's path, not by its bytes.
+fn path_marks(s: &BTreeMap<String, String>) -> bool {
+    s.get("DARNER_PRELOAD_MARK_BY_PATH").is_some_and(|v| v == "1")
+}
+
+/// The file that says a preload finished for this translator, card and driver by the
+/// darner.exe at `program`: `<home>\warmed\path-<hash>`. The driver keeps the pipelines it
+/// made by program path (D3DSCache gives every exe path its own folder, also to byte-identical
+/// copies, and keeps it when a new build replaces the exe), so a new build at the same path
+/// finds them made and a copy elsewhere does not. `None`: no translator id.
+fn path_mark(home: &Path, program: &Path) -> Option<PathBuf> {
+    let id = darner_hle::modules::d3d12x::shader_translator_id()?;
+    let card = darner_shader::emit::host::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
+    let program = program.to_string_lossy().to_lowercase();
+    Some(path_mark_in(home, &id, &card, darner_shader::emit::host::adapter_driver(), &program))
+}
+
+/// `program`: the exe path in lower case, as `warm::program` puts it in the warm marks.
+fn path_mark_in(home: &Path, translator: &str, card: &str, driver: i64, program: &str) -> PathBuf {
+    let mut h = blake3::Hasher::new();
+    h.update(b"program-path");
+    h.update(translator.as_bytes());
+    h.update(&[0]);
+    h.update(card.as_bytes());
+    h.update(&[0]);
+    h.update(&driver.to_le_bytes());
+    h.update(program.as_bytes());
+    home.join("warmed").join(format!("path-{}", &h.finalize().to_hex().as_str()[..16]))
+}
+
+/// The mark by content, when one of the switches asks for it: `DARNER_WARM_SHARED=1` (by
+/// translator, card and driver: shared by every exe), else `DARNER_PRELOAD_MARK_BY_PATH=1` (by
+/// those and this exe's path, the key of the driver's own cache, so a new build in the same
+/// place skips the window). `None`: the mark is by this exe's bytes ([`mark_path`]).
+fn content_mark(s: &BTreeMap<String, String>, home: &Path, program: &Path) -> Option<PathBuf> {
+    if shared_marks(s) {
+        shared_mark(home)
+    } else if path_marks(s) {
+        path_mark(home, program)
+    } else {
+        None
+    }
+}
+
+/// The mark a finished preload writes, and so the one the window waits for, given
+/// [`content_mark`]'s answer: that, else the one by this exe's bytes. Whatever writes a "done"
+/// mark (the window's preload, or a `darner preload` that records one) takes it from here.
+fn preload_mark_for(by_content: Option<PathBuf>, home: &Path, program: &Path) -> Option<PathBuf> {
+    by_content.or_else(|| mark_path(home, program))
+}
+
 /// The mark the window waits for: the content mark (`by_content`) when there is
 /// one and it is not there yet, else this exe's ([`warmup_mark`]).
 fn window_mark(home: &Path, program: &Path, by_content: Option<&Path>) -> Option<PathBuf> {
@@ -2740,9 +2793,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let first_start = s.get("DARNER_FIRST_START_PRELOAD").is_none_or(|v| v != "0") && !relaunched();
     // `DARNER_WARM_SHARED=1`: the preload's "done" mark is by content (translator, card, driver), not by
     // this exe's bytes: the pipelines are in the host library, which any build of the same translator reads.
-    let by_content = shared_marks(&s).then(|| shared_mark(&home)).flatten();
+    let by_content = content_mark(&s, &home, &program);
     let warmup_mark = if restart || named_cache || !first_start { None } else { window_mark(&home, &program, by_content.as_deref()) };
-    let preload_mark = (!restart).then(|| by_content.clone().or_else(|| mark_path(&home, &program))).flatten();
+    let preload_mark = (!restart).then(|| preload_mark_for(by_content.clone(), &home, &program)).flatten();
     if let Some(mark) = &warmup_mark
         && says_not_preloaded(mark, crate::preload_resume::on())
     {
@@ -3292,6 +3345,69 @@ mod tests {
         assert_eq!(resumed_from_record(&shared), Some(Resume::Finished));
         assert!(window_mark(dir.path(), &one, Some(&shared)).is_none());
         assert!(window_mark(dir.path(), &two, Some(&shared)).is_none());
+    }
+
+    #[test]
+    fn path_preload_mark_is_by_translator_card_driver_and_path() {
+        let home = Path::new("h");
+        let a = path_mark_in(home, "t1", "card", 7, r"c:\a\darner.exe");
+        assert_eq!(a, path_mark_in(home, "t1", "card", 7, r"c:\a\darner.exe"));
+        assert_ne!(a, path_mark_in(home, "t2", "card", 7, r"c:\a\darner.exe"), "translator");
+        assert_ne!(a, path_mark_in(home, "t1", "card2", 7, r"c:\a\darner.exe"), "card");
+        assert_ne!(a, path_mark_in(home, "t1", "card", 8, r"c:\a\darner.exe"), "driver");
+        assert_ne!(a, path_mark_in(home, "t1", "card", 7, r"c:\b\darner.exe"), "path");
+        assert_ne!(a, shared_mark_in(home, "t1", "card", 7), "never the shared mark");
+        assert!(a.starts_with("h/warmed") || a.starts_with(r"h\warmed"));
+    }
+
+    /// A new build over the exe (same path, other bytes) finds the mark its
+    /// predecessor wrote; a byte-identical copy in another folder does not.
+    #[test]
+    fn path_mark_follows_the_exe_path_not_its_bytes() {
+        use std::os::windows::process::ExitStatusExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (here, there) = (dir.path().join("here"), dir.path().join("there"));
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        let (exe, copy) = (here.join("darner.exe"), there.join("darner.exe"));
+        std::fs::write(&exe, b"build one").unwrap();
+        std::fs::write(&copy, b"build one").unwrap();
+        let mark = |p: &Path| path_mark_in(dir.path(), "t", "card", 1, &p.to_string_lossy().to_lowercase());
+        // Off: the copy has the same bytes, so the same mark; a new build has another.
+        assert_eq!(window_mark(dir.path(), &exe, None), window_mark(dir.path(), &copy, None));
+        // On: one mark per path.
+        assert_ne!(mark(&exe), mark(&copy));
+        finish_preload(Ok(std::process::ExitStatus::from_raw(0)), Some(&mark(&exe)), 0.0);
+        std::fs::write(&exe, b"build two").unwrap();
+        assert!(window_mark(dir.path(), &exe, Some(&mark(&exe))).is_none(), "new build, same path: done");
+        assert_eq!(window_mark(dir.path(), &copy, Some(&mark(&copy))), Some(mark(&copy)), "copy elsewhere: not done");
+        // Off again: the new build's bytes have no mark.
+        assert!(window_mark(dir.path(), &exe, None).is_some());
+    }
+
+    #[test]
+    fn content_mark_picks_shared_then_path_then_nothing() {
+        let set = |k: &str| BTreeMap::from([(k.to_owned(), "1".to_owned())]);
+        let home = Path::new("h");
+        let exe = Path::new("darner.exe");
+        assert!(content_mark(&BTreeMap::new(), home, exe).is_none());
+        // The fall-back mark reads the exe: with no file there is none either way.
+        assert!(preload_mark_for(None, home, Path::new("no/such/darner.exe")).is_none());
+        let by = Some(PathBuf::from("h/warmed/x"));
+        assert_eq!(preload_mark_for(by.clone(), home, exe), by, "a content mark wins over the bytes");
+        // Both switches: the shared mark is the one (when it can be made, else the path one).
+        let both = BTreeMap::from([("DARNER_WARM_SHARED".to_owned(), "1".to_owned()), ("DARNER_PRELOAD_MARK_BY_PATH".to_owned(), "1".to_owned())]);
+        assert_eq!(content_mark(&both, home, exe), shared_mark(home));
+        assert_eq!(content_mark(&set("DARNER_PRELOAD_MARK_BY_PATH"), home, exe), path_mark(home, exe));
+    }
+
+    #[test]
+    fn path_marks_follow_the_setting() {
+        let on = BTreeMap::from([("DARNER_PRELOAD_MARK_BY_PATH".to_owned(), "1".to_owned())]);
+        let off = BTreeMap::from([("DARNER_PRELOAD_MARK_BY_PATH".to_owned(), "0".to_owned())]);
+        assert!(path_marks(&on));
+        assert!(!path_marks(&off));
+        assert!(!path_marks(&BTreeMap::new()));
     }
 
     #[test]
