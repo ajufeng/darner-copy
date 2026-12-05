@@ -1234,9 +1234,15 @@ fn next() -> Arc<Pending> {
 /// translation on the same threads, 2.06 times): 8 / 1.24 = 6.5 and
 /// 24 / 2.06 = 11.7 compiles' worth at once. Offline, 32 threads made the
 /// 83,579 listed pipelines anew in 253 s.
+///
+/// `LARP_PIPELINE_WORKERS=N` (1 to 32; the F1 menu's PRECOMPILE WORKERS,
+/// read at the start) takes the place of that count: fewer use less memory
+/// and processor beside the title, more make the preload's list sooner.
+/// Ported from Darner's `DARNER_PRELOAD_JOBS` row.
 fn worker_count() -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let workers = (logical * 3 / 4).clamp(2, 24);
+    let asked = std::env::var("LARP_PIPELINE_WORKERS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| (1..=32).contains(n));
+    let workers = asked.unwrap_or_else(|| (logical * 3 / 4).clamp(2, 24));
     tracing::info!(workers, "host pipeline workers: started");
     workers
 }

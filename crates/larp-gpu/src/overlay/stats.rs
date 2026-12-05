@@ -320,6 +320,71 @@ pub fn toggle_advisor() {
     }
 }
 
+/// The settings menu's STATS PANEL row: the panel shown or hidden, as F3
+/// does it.
+pub fn set_shown(on: bool) {
+    if shown().load(Ordering::Acquire) != on {
+        toggle();
+    }
+}
+
+/// Whether the panel is shown now (F3, `LARP_PANEL`, the settings menu).
+pub fn is_shown() -> bool {
+    shown().load(Ordering::Acquire)
+}
+
+/// The settings menu's advisor row: the advisor asked for or not, as F2
+/// does it (the first start's minute ends either way).
+pub fn set_advisor(on: bool) {
+    let mut held = state();
+    let advisor = &mut made(&mut held).advisor;
+    advisor_shown().store(on, Ordering::Release);
+    advisor.end_first();
+    advisor.frames = 0;
+    if !on {
+        super::take_away(Place::Advisor);
+    }
+}
+
+/// Whether the advisor is asked for now (F2, `LARP_ADVISOR`, the menu).
+pub fn advisor_on() -> bool {
+    advisor_shown().load(Ordering::Acquire)
+}
+
+/// The panel's parts' switches, in [`PART_SET`]'s bit order.
+const PART_VARS: [&str; 9] = [
+    "LARP_PANEL_FPS",
+    "LARP_PANEL_GAME",
+    "LARP_PANEL_PICTURE",
+    "LARP_PANEL_GPU",
+    "LARP_PANEL_MEMORY",
+    "LARP_PANEL_CPU",
+    "LARP_PANEL_SPECS",
+    "LARP_PANEL_COST",
+    "LARP_PANEL_GRAPHS",
+];
+/// The parts the settings menu set in this run (a bit each), and of them
+/// the ones it shows: they win over the environment's `LARP_PANEL_<PART>`.
+static PART_SET: AtomicU32 = AtomicU32::new(0);
+static PART_ON: AtomicU32 = AtomicU32::new(0);
+
+/// The settings menu's STATS rows: the part of `var` (`LARP_PANEL_FPS` ...)
+/// shown or hidden from the panel's next text. False for a name that is no
+/// part's.
+pub fn set_part(var: &str, on: bool) -> bool {
+    let Some(i) = PART_VARS.iter().position(|v| *v == var) else {
+        return false;
+    };
+    let bit = 1u32 << i;
+    if on {
+        PART_ON.fetch_or(bit, Ordering::AcqRel);
+    } else {
+        PART_ON.fetch_and(!bit, Ordering::AcqRel);
+    }
+    PART_SET.fetch_or(bit, Ordering::AcqRel);
+    true
+}
+
 /// One of the title's frames reached the host's present (on either path).
 pub(crate) fn frame() {
     let panel = shown().load(Ordering::Acquire);
@@ -372,10 +437,18 @@ struct Parts {
 }
 
 fn parts() -> Parts {
-    let on = |var: &str, default: bool| match std::env::var(var).as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => default,
+    let (set, shown) = (PART_SET.load(Ordering::Acquire), PART_ON.load(Ordering::Acquire));
+    let on = |var: &str, default: bool| {
+        if let Some(i) = PART_VARS.iter().position(|v| *v == var)
+            && set & (1 << i) != 0
+        {
+            return shown & (1 << i) != 0;
+        }
+        match std::env::var(var).as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => default,
+        }
     };
     Parts {
         fps: on("LARP_PANEL_FPS", true),

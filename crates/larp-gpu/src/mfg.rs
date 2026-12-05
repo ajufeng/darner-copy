@@ -15,6 +15,12 @@
 //! else `MFGUnlocker.dll` beside the program. It is not fetched here.
 //! Ported from Darner's apps/darner/src/play.rs (`load_mfg`, `older_rtx`)
 //! and darner-gpu/src/streamline.rs (`load_mod`, `rtx_generation`).
+//!
+//! `LARP_FORCE_MFG_RTX40=1` (the F1 menu's FORCE MFG ON RTX 40, read at the
+//! start): the mod is loaded on a GeForce RTX 40 too (and asked for even
+//! with `mfg_unlocker` off), so NGX may offer 3x and 4x there; the frame
+//! count stays what NGX offers (`crate::dlssfg`). Ported from Darner's
+//! `DARNER_FORCE_MFG_RTX40` (apps/darner/src/play.rs `force_mfg`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -60,14 +66,17 @@ fn said(text: String) {
 /// Before the host device is made: loads the mod if it was asked for and
 /// unlocks something on this card (module notes).
 pub(crate) fn before_device() {
-    if DECIDED.swap(true, Relaxed) || !ASKED.load(Relaxed) {
+    let forced = forced_rtx40();
+    if DECIDED.swap(true, Relaxed) || !(ASKED.load(Relaxed) || forced) {
         return;
     }
     let Some(card) = first_adapter_name() else {
         said("Not loaded: the card's name could not be read.".to_owned());
         return;
     };
-    if !older_rtx(&card) {
+    if forced && geforce_rtx40(&card) {
+        tracing::info!(card, "MFG Unlocker: forced on a GeForce RTX 40 (LARP_FORCE_MFG_RTX40=1)");
+    } else if !older_rtx(&card) {
         tracing::info!(card, "MFG Unlocker: on in the settings, not loaded: not a GeForce RTX 20 or 30 card");
         said(format!("Not loaded: {card} is not a GeForce RTX 20 or 30 card."));
         return;
@@ -131,6 +140,16 @@ fn first_adapter_name() -> Option<String> {
         let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         Some(String::from_utf16_lossy(&desc.Description[..len]))
     }
+}
+
+/// `LARP_FORCE_MFG_RTX40=1`: the mod on a GeForce RTX 40 too.
+fn forced_rtx40() -> bool {
+    std::env::var("LARP_FORCE_MFG_RTX40").is_ok_and(|v| matches!(v.trim(), "1" | "on"))
+}
+
+/// A GeForce RTX of the 40 series (not a workstation card).
+fn geforce_rtx40(name: &str) -> bool {
+    rtx_generation(name).is_some_and(|(series, workstation)| !workstation && series == 40)
 }
 
 /// A GeForce RTX of the 20 or 30 series ("NVIDIA GeForce RTX 3080", "... RTX

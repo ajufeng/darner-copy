@@ -9,7 +9,11 @@
 //! - Map key speed (`map_key_speed`, `LARP_KEY_STICK_MENU`): how far the
 //!   keyboard's stand-in pad pushes the sticks while the title is paused, on
 //!   a start screen or in a menu, so WASD moves a map's or menu's selection
-//!   slower (`crate::modules::gameinput`); in play the keys stay full.
+//!   slower (`crate::modules::gameinput`); in play the keys stay full;
+//! - Mouse capture (`mouse_capture`, `LARP_MOUSE_CAPTURE`): with a pad, the
+//!   mouse pointer is held in the game window and hidden while the title
+//!   plays (`crate::modules::gameinput::mnk`); mouse and keyboard always
+//!   holds it.
 //!
 //! Clear shader cache asks the next start to delete the translated shaders
 //! and the pipelines before they are opened ([`at_start`]). A restart ends
@@ -47,8 +51,9 @@ pub(super) struct Value {
 
 pub(super) const IME: usize = 0;
 pub(super) const KEY_SPEED: usize = 1;
+pub(super) const MOUSE_CAPTURE: usize = 2;
 
-pub(super) const VALUES: [Value; 2] = [
+pub(super) const VALUES: [Value; 3] = [
     Value {
         key: "english_keyboard",
         label: "English keyboard",
@@ -67,6 +72,15 @@ pub(super) const VALUES: [Value; 2] = [
         env: "LARP_KEY_STICK_MENU",
         choices: &["0.25", "0.4", "0.5", "0.75", "1"],
         default: 2,
+        effect: "Takes effect at once.",
+    },
+    Value {
+        key: "mouse_capture",
+        label: "Mouse capture",
+        about: "On: while you play with a pad, the mouse pointer stays in the game window and is hidden (let go in                 the title's menus, on its map, with F1 and in the background). Mouse and keyboard always holds it.",
+        env: "LARP_MOUSE_CAPTURE",
+        choices: &["off", "on"],
+        default: 0,
         effect: "Takes effect at once.",
     },
 ];
@@ -204,6 +218,8 @@ pub(super) fn default_text() -> String {
 static IME_ON: AtomicBool = AtomicBool::new(false);
 /// English keyboard changed the game window (a later off gives it back).
 static IME_TAKEN: AtomicBool = AtomicBool::new(false);
+/// Mouse capture is on.
+static MOUSE_CAPTURE_ON: AtomicBool = AtomicBool::new(false);
 /// Map key speed, as f32 bits (0: not loaded, [`DEFAULT_KEY_SPEED`]).
 static KEY_SPEED_BITS: AtomicU32 = AtomicU32::new(0);
 const DEFAULT_KEY_SPEED: f32 = 0.5;
@@ -225,8 +241,15 @@ fn apply(i: usize, v: f32) {
             }
         }
         KEY_SPEED => KEY_SPEED_BITS.store(v.clamp(0.1, 1.0).to_bits(), Ordering::Relaxed),
+        MOUSE_CAPTURE => MOUSE_CAPTURE_ON.store(v != 0.0, Ordering::Relaxed),
         _ => {}
     }
+}
+
+/// Mouse capture: the pointer held in the game window while a pad plays
+/// (`crate::modules::gameinput::mnk`).
+pub fn mouse_capture() -> bool {
+    MOUSE_CAPTURE_ON.load(Ordering::Relaxed)
 }
 
 /// Our window message that applies English keyboard on the window's
