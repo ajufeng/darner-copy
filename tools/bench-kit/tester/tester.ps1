@@ -344,6 +344,10 @@ $notice = @'
    launchers, overlays, recording or streaming software), don't game, stream or download meanwhile,
    and don't touch the mouse, keyboard or controller until it says Done. Other programs change the
    numbers; the tester measures them and marks a run DISTURBED when they used too much.
+ - It takes a long time, from under an hour to a few hours depending on the PC: it builds Darner
+   (twice for a pull request), then runs the game 4 times (main, PR, main, PR; 2 runs of main when
+   no PR is waiting). The first run of each build loads and translates all the shaders, so it is
+   a warm-up and is not counted; the second run of each build is the one compared.
  - It builds only pull requests a staff member checked and marked safe to test.
  - At the end it shows the result and asks before sending it, with the run's logs (user name, PC name
    and home folder blanked), to the Darner team.
@@ -380,7 +384,7 @@ do {
     Build-Darner $repo 'main'
     if ($prTree) { Build-Darner $prTree "PR #$($work.Number)" }
     $kit = Set-Kit $cfg $repo $prTree
-    Say 'Benchmarking: do not use the mouse, keyboard or controller until it says done (4 runs, about 20 minutes).' Yellow
+    Say "Benchmarking: $($(if ($work) { 4 } else { 2 })) runs. The first run of each build loads the shaders (a warm-up, not counted). Do not use the mouse, keyboard or controller until it says Done." Yellow
     $sides = if ($work) { 'main', 'pr', 'main', 'pr' } else { 'main', 'main' }
     $runs = @($sides | ForEach-Object { Say "-- run: $_" Cyan; Invoke-Bench $kit $_ })
     $files = Write-Result $cfg $work $mainSha $runs $repo $prTree

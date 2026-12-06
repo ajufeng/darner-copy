@@ -20,8 +20,9 @@ Darner team. Mulder adds every score to the results post on the Darner server.
 
 - Close everything else first: browser, Discord/Fluxer, game launchers, overlays, and recording or streaming software.
 - Don't game, stream or download meanwhile. Don't touch the mouse, keyboard or controller until it says **Done**.
-- Each pull request takes about 20 minutes plus the builds (the first build is the longest), so it's best left
-  unattended.
+- It takes a long time: from under an hour to a few hours, depending on the PC. It builds Darner (twice for a pull
+  request; the first build is the longest), then runs the game 4 times: main, PR, main, PR. The first run of each
+  build loads and translates all the shaders, so it is a warm-up and is not counted. Leave it unattended.
 - The tester measures what other programs use during each run: CPU, GPU and RAM, as numbers only. A run where they
   used a lot is marked **DISTURBED**, and its numbers count less.
 
