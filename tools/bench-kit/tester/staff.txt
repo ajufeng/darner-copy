@@ -1,0 +1,4 @@
+# gtahub logins whose "testcall-ok <commit hash>" lets the tester build a pull request.
+# Read from main, never from the pull request being tested. Staff edit this list.
+TrustNo1
+Jesper-A

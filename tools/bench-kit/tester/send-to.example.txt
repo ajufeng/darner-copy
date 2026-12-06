@@ -1,0 +1,2 @@
+# Where the tester sends results. The address is not kept in the repository (it carries a token): staff hand out
+# the tester with this file filled in. One line starting with https:// is read.
