@@ -42,6 +42,9 @@ Sending happens only after you say yes. Two files go to a staff-only channel:
   - the Darner build version;
   - the settings;
   - GPU and driver, CPU and core count, RAM, and Windows version;
+  - for the title's drive and the work folder's drive: type (NVMe, SSD or hard disk), model, Windows' health status, free
+    space, and the speed from a few-second read test (title drive) and write test (work folder). It runs just before run
+    1;
   - per run: fps and frame times for each part of the route, memory, and what other programs used.
 - **The logs** (`darner-test-*-logs.zip`): Darner's logs from those runs, with your Windows user name, PC name and
   home folder blanked out.

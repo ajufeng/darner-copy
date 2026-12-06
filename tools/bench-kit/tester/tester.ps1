@@ -221,6 +221,66 @@ function Get-Hardware {
     }
 }
 
+# Drive check (Jesper, 2026-12-06): type, connection, Windows' health status, and a short unbuffered speed test, for the
+# drive with the title (read) and the drive with the work folder and shader cache (write). Model names only, no serials.
+function Get-DriveInfo([string]$path) {
+    try {
+        $letter = ([IO.Path]::GetPathRoot((Resolve-Path -LiteralPath $path).ProviderPath)).Substring(0, 1)
+        $part = Get-Partition -DriveLetter $letter -ErrorAction Stop
+        $pd = Get-PhysicalDisk | Where-Object { $_.DeviceId -eq "$($part.DiskNumber)" } | Select-Object -First 1
+        $vol = Get-Volume -DriveLetter $letter -ErrorAction Stop
+        [ordered]@{
+            media = "$($pd.MediaType)"; bus = "$($pd.BusType)"; health = "$($pd.HealthStatus)"; model = "$($pd.FriendlyName)"
+            free_gb = [Math]::Round($vol.SizeRemaining / 1GB, 0); size_gb = [Math]::Round($vol.Size / 1GB, 0)
+        }
+    } catch { [ordered]@{ media = 'unknown' } }
+}
+# FILE_FLAG_NO_BUFFERING: Windows' file cache can't inflate the numbers. Sequential, 4 MB blocks, up to 1 GB each way.
+$noBuf = [IO.FileOptions]0x20000000
+function Measure-Read([string]$file, [long]$limit = 1GB) {
+    $fs = $null
+    try {
+        $fs = New-Object IO.FileStream($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite, [int]4096, [IO.FileOptions]($noBuf -bor [IO.FileOptions]::SequentialScan))
+        $buf = New-Object byte[] (4MB); $total = 0L
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while ($total -lt $limit) { $n = $fs.Read($buf, 0, $buf.Length); if ($n -le 0) { break }; $total += $n }
+        $sw.Stop()
+        if ($total -lt 64MB) { return $null }
+        [Math]::Round($total / 1MB / $sw.Elapsed.TotalSeconds, 0)
+    } catch { $null } finally { if ($fs) { $fs.Dispose() } }
+}
+function Measure-Write([string]$dir, [long]$size = 1GB) {
+    $f = Join-Path $dir ('darner-drive-test-' + [guid]::NewGuid().ToString('N') + '.tmp'); $fs = $null
+    try {
+        $fs = New-Object IO.FileStream($f, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None, [int]4096, [IO.FileOptions]($noBuf -bor [IO.FileOptions]::WriteThrough))
+        $buf = New-Object byte[] (4MB); (New-Object Random 1).NextBytes($buf); $total = 0L
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while ($total -lt $size) { $fs.Write($buf, 0, $buf.Length); $total += $buf.Length }
+        $fs.Flush(); $sw.Stop()
+        [Math]::Round($total / 1MB / $sw.Elapsed.TotalSeconds, 0)
+    } catch { $null } finally { if ($fs) { $fs.Dispose() }; Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue }
+}
+function Get-Drives($cfg) {
+    Say 'Checking the drives (a few seconds)...' Cyan
+    $gameDir = Split-Path -Parent $cfg.GameExe
+    $game = Get-DriveInfo $gameDir
+    $big = Get-ChildItem -LiteralPath $gameDir -Recurse -File -Filter '*.rpf' -ErrorAction SilentlyContinue | Sort-Object Length -Descending | Select-Object -First 1
+    $game['read_mb_s'] = if ($big) { Measure-Read $big.FullName } else { $null }
+    $work = Get-DriveInfo $cfg.Home
+    $work['write_mb_s'] = if ($work.free_gb -ge 5) { Measure-Write $cfg.Home } else { $null }
+    foreach ($d in @(@('title', $game), @('work folder', $work))) {
+        $i = $d[1]
+        if ($i.health -and $i.health -ne 'Healthy') { Say "Note: Windows reports the $($d[0]) drive as '$($i.health)'. Back up your files; results from this PC may be slower." Yellow }
+        if ($i.media -eq 'HDD') { Say "Note: the $($d[0]) drive is a hard disk. Darner streams a lot from disk, so expect stutter; an SSD helps a lot." Yellow }
+    }
+    [ordered]@{ title = $game; work = $work }
+}
+function Format-Drive($d, [string]$what) {
+    if (-not $d) { return 'unknown' }
+    $speed = if ($d.read_mb_s) { "read $($d.read_mb_s) MB/s" } elseif ($d.write_mb_s) { "write $($d.write_mb_s) MB/s" } else { "$what not measured" }
+    "$($d.media) $($d.bus), $($d.health), $speed, $($d.free_gb) GB free"
+}
+
 # Blanks what could identify the person in a log: the Windows user name, the PC name, the home folder.
 function Hide-Personal([string]$text) {
     foreach ($s in @($env:USERPROFILE, $env:USERNAME, $env:COMPUTERNAME) | Where-Object { $_ -and $_.Length -ge 3 } | Sort-Object Length -Descending) {
@@ -240,7 +300,7 @@ function Write-Result($cfg, $shipped, $runs) {
         main = [ordered]@{ commit = $shipped.Commit; build = $shipped.Version }
         pr = $null
         settings = [ordered]@{ resolution = '1440'; dlss = 'off'; frame_gen = 0; route = 'cam-city'; save = 'bench-base'; note = 'ray tracing and other F1 menu choices as saved on this PC' }
-        hardware = Get-Hardware
+        hardware = $(($h = Get-Hardware); $h['drives'] = $script:drives; $h)
         runs = @($runs | ForEach-Object -Begin { $i = 0 } -Process {
             $i++; [ordered]@{ n = $i; side = 'main'; exit = $_.Exit; compared = ($i -eq $runs.Count); score = $_.Report; background = $_.Background; parts = @($_.Rows | ForEach-Object { & $keep $_ }) } })
     }
@@ -290,6 +350,10 @@ function Show-Result($files) {
     Say "Tested: Darner $($r.main.build)"
     Say ("GPU: " + (($r.hardware.gpus | ForEach-Object { "$($_.name) (driver $($_.driver))" }) -join ', '))
     Say "CPU: $($r.hardware.cpu), $($r.hardware.cores) cores; RAM: $($r.hardware.ram_gb) GB; $($r.hardware.windows)"
+    if ($r.hardware.drives) {
+        Say "Title drive: $(Format-Drive $r.hardware.drives.title 'read')"
+        Say "Work drive:  $(Format-Drive $r.hardware.drives.work 'write')"
+    }
     foreach ($run in $r.runs) {
         $sc = $run.score
         $fps = if ($sc) { "fps median $($sc.fps_median), 1% low $($sc.fps_low_1pct), p99 $($sc.ft_p99_ms) ms" } else { 'no numbers (run failed)' }
@@ -336,6 +400,7 @@ if (-not (Test-Path -LiteralPath (Get-Live $cfg))) {
     if (-not (Test-Path -LiteralPath (Get-Live $cfg))) { Stop-Tester 'the title''s save folder still does not exist; play until the world has loaded, then try again.' }
 }
 $null = Read-Host 'Close everything else now, then press Enter to start (about 20 to 60 minutes; hands off until it says Done)'
+$script:drives = Get-Drives $cfg
 $runs = @(1, 2 | ForEach-Object { Say $(if ($_ -eq 1) { '-- run 1 of 2: warm-up (loads the shaders, not counted)' } else { '-- run 2 of 2: the measured run' }) Cyan; Invoke-Bench $kit 'main' })
 $files = Write-Result $cfg $shipped $runs
 Show-Result $files
