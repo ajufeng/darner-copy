@@ -3,7 +3,7 @@
 # build that comes with it (the current release, built with the benchmark route in it) on this PC and sends the numbers.
 #
 # What it does:
-#   1. first time only: asks for the title's own executable and a work folder; checks Python (offers to install it);
+#   1. first time only: asks for the title's own executable and a work folder; gets a private Python into tools\python;
 #   2. copies the bench kit and the shipped build into the work folder;
 #   3. runs the bench kit twice from the kit's shipped save: the first run loads and translates all the shaders (a
 #      warm-up, not counted), the second is the one measured;
@@ -46,35 +46,54 @@ function Get-Config {
     return $c
 }
 
-function Find-Python {
-    foreach ($p in 'python', 'py') {
-        $cmd = Get-Command $p -ErrorAction SilentlyContinue
-        # The Microsoft Store stub (WindowsApps\python.exe) only opens the Store; it doesn't count.
-        if ($cmd -and $cmd.Source -notmatch 'WindowsApps') { return $p }
+# A private Python in tools\python next to this file (Jesper, 2026-12-06): python.org's embeddable build, nothing
+# installed into Windows; deleting the tester folder removes it. Its ._pth file is removed so it behaves like a normal
+# Python (the script's own folder on sys.path, Lib\site-packages for numpy and pillow).
+$pyVersion = '3.12.8'
+$pyDir = Join-Path $here 'tools\python'
+function Install-Python {
+    $exe = Join-Path $pyDir 'python.exe'
+    if (Test-Path -LiteralPath $exe) { return $exe }
+    if ($DryRun) { Say "Dry run: Python $pyVersion would be downloaded into $pyDir (about 11 MB)." Yellow; return $null }
+    Say "Getting a private Python $pyVersion for the bench kit (once, about 11 MB, into $pyDir; nothing is installed into Windows)..." Cyan
+    try {
+        $null = New-Item -ItemType Directory -Force -Path $pyDir
+        $zip = Join-Path $pyDir 'python-embed.zip'
+        Invoke-WebRequest -UseBasicParsing -Uri "https://www.python.org/ftp/python/$pyVersion/python-$pyVersion-embed-amd64.zip" -OutFile $zip
+        Expand-Archive -LiteralPath $zip -DestinationPath $pyDir -Force
+        Remove-Item -LiteralPath $zip
+        Get-ChildItem -LiteralPath $pyDir -Filter '*._pth' | Remove-Item
+        $getPip = Join-Path $pyDir 'get-pip.py'
+        Invoke-WebRequest -UseBasicParsing -Uri 'https://bootstrap.pypa.io/get-pip.py' -OutFile $getPip
+        & $exe $getPip --no-warn-script-location --quiet | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'pip did not install' }
+        Remove-Item -LiteralPath $getPip
+        return $exe
+    } catch {
+        # Fallback: a Python already on this PC that has numpy and pillow.
+        Say "The private Python could not be set up ($_). Looking for a Python already on this PC..." Yellow
+        Remove-Item -LiteralPath $pyDir -Recurse -Force -ErrorAction SilentlyContinue
+        foreach ($c in 'py', 'python') {
+            if (-not (Get-Command $c -ErrorAction SilentlyContinue)) { continue }
+            $p = (& $c -c 'import sys, numpy, PIL; print(sys.executable)' 2>$null | Select-Object -Last 1)
+            if ($LASTEXITCODE -eq 0 -and $p -and (Test-Path -LiteralPath "$p".Trim())) { return "$p".Trim() }
+        }
+        Stop-Tester 'no Python: the download failed and no Python with numpy and pillow is on this PC. Check the internet connection and run again.'
     }
-    return $null
 }
 
 function Test-Tools($cfg) {
     if (-not (Test-Path -LiteralPath (Join-Path $here 'darner\darner.exe'))) { Stop-Tester 'the tester zip is incomplete (darner\darner.exe is missing): unzip the whole zip again.' }
     if (-not (Test-Path -LiteralPath (Join-Path $here 'kit\tools\bench.ps1'))) { Stop-Tester 'the tester zip is incomplete (kit\ is missing): unzip the whole zip again.' }
     if (-not (Test-Path -LiteralPath $cfg.GameExe)) { Stop-Tester "the title's executable is gone: $($cfg.GameExe) (run again after fixing it, or delete $cfgFile)" }
-    $py = Find-Python
-    if (-not $py) {
-        Say 'Python 3 is needed once, for the bench kit''s route and report.' Yellow
-        if ((Get-Command winget -ErrorAction SilentlyContinue) -and (Ask-YesNo 'Install Python 3 now with winget (Windows'' own installer)?')) {
-            & winget install --id Python.Python.3.12 -e --scope user --accept-package-agreements --accept-source-agreements
-            $env:Path = [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + [Environment]::GetEnvironmentVariable('Path', 'Machine')
-            $py = Find-Python
-        }
-        if (-not $py) { Stop-Tester 'Python 3 is missing: install it from https://www.python.org/downloads/ (tick "Add python.exe to PATH"), then double-click again.' }
-    }
-    & $py -c 'import numpy' 2>$null
-    if ($LASTEXITCODE -ne 0 -and -not $DryRun) {
-        Say 'Installing numpy and pillow for Python (once)...' Cyan
-        & $py -m pip install --user --quiet numpy pillow
-        & $py -c 'import numpy' 2>$null
-        if ($LASTEXITCODE -ne 0) { Stop-Tester 'numpy did not install: run "python -m pip install numpy pillow" once, then double-click again.' }
+    $py = Install-Python
+    if (-not $py) { return $null }
+    & $py -c 'import numpy, PIL' 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        Say 'Adding numpy and pillow to the private Python (once)...' Cyan
+        & $py -m pip install --quiet --no-warn-script-location numpy pillow | Out-Host
+        & $py -c 'import numpy, PIL' 2>$null
+        if ($LASTEXITCODE -ne 0) { Stop-Tester 'numpy and pillow did not install into the private Python (see the messages above).' }
     }
     return $py
 }

@@ -10,8 +10,9 @@ different PCs.
 ## Before you start
 
 - You need the title (your own copy) and a PC that runs Darner.
-- **Python 3** is needed once. If it is missing, the tester offers to install it (with winget, Windows' own installer),
-  then adds `numpy` and `pillow` to it.
+- **Python** is fetched by the tester the first time (about 11 MB from python.org, plus `numpy` and `pillow`). It goes
+  into `tools\python` next to `Darner Tester.cmd`, not into Windows: delete the tester folder and it is gone. Keep the
+  folder if you want to test again later.
 - Free disk space: about 10 GB for the shader cache and the results.
 
 ## While it runs
