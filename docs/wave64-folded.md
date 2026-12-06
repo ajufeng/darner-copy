@@ -191,9 +191,9 @@ of that program classified the hair tiles wrongly. Two faults, both general:
 
 Tests: `a_compare_reading_the_sgpr_it_writes_reads_the_consoles_value`,
 `a_wave_or_after_lanes_left_takes_only_the_lanes_that_stayed`, and
-`the_hair_tile_classifier_ors_each_half_tile_and_picks_the_first_lane` (the program's own code,
-its memory accesses swapped for values made from the thread's place, through the translation's
-own folding). In game (HE2): the beard whole with everything folded, no trails on the arm.
+`a_tile_classifier_ors_each_half_tile_and_picks_the_first_lane` (a classifier written for the
+test with the same pattern: lanes leave, each half-tile's OR over the console wave, the first
+lane picked; through the translation's own folding). In game (HE2): the beard whole with everything folded, no trails on the arm.
 Title: 175 programs folded (173 before), the same 25,781 translated.
 
 

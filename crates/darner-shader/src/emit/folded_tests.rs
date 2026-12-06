@@ -54,6 +54,47 @@ impl Code {
         self.a.words.push(u32::from(dst) << 24 | u32::from(data) << 8 | u32::from(addr));
     }
 
+    /// VOP2 `name v<d>, v<s0>, v<s1>` with DPP8: lane i of each 8 reads `s0` of lane `sel[i]`.
+    fn vop2_dpp8(&mut self, name: &str, d: u8, s0: u8, s1: u8, sel: [u32; 8]) {
+        self.a.words.push(op(Encoding::Vop2, name) << 25 | u32::from(d) << 17 | u32::from(s1) << 9 | 0xE9);
+        let lanes = sel.iter().enumerate().fold(0, |m, (i, &l)| m | l << (3 * i));
+        self.a.words.push(lanes << 8 | u32::from(s0));
+    }
+
+    /// VOP2 `name v<d>, v<s0>, v<s1>` with DPP16 control `ctrl` (e.g. 0x140, `row_mirror`),
+    /// `bound_ctrl:1`, every row and bank.
+    fn vop2_dpp16(&mut self, name: &str, d: u8, s0: u8, s1: u8, ctrl: u32) {
+        self.a.words.push(op(Encoding::Vop2, name) << 25 | u32::from(d) << 17 | u32::from(s1) << 9 | 0xFA);
+        self.a.words.push(0xF << 28 | 0xF << 24 | 1 << 19 | ctrl << 8 | u32::from(s0));
+    }
+
+    /// VOPC `name` with SDWA: `v<s0>` selected by `sel` (4: `WORD_0`) against the whole
+    /// dword of `s<s1>`.
+    fn vopc_sdwa(&mut self, name: &str, s0: u8, sel: u32, s1: u8) {
+        self.a.words.push(0b011_1110 << 25 | op(Encoding::Vopc, name) << 17 | u32::from(s1) << 9 | 0xF9);
+        self.a.words.push(1 << 31 | 6 << 24 | sel << 16 | u32::from(s0));
+    }
+
+    /// The OR of `v<src>` over the whole console wave, the lanes outside EXEC giving 0: EXEC
+    /// saved in `s[saved:saved+1]` and set to every lane, DPP8 butterflies within each 8
+    /// lanes, `row_mirror` across each 16, `v_permlanex16_b32` across each 32, then the read
+    /// of lane 32 (the upper half's OR, into `s<upper>`) and, ORed with it, of lane 0 (the
+    /// wave's, into `s<all>`); EXEC restored. Uses v8 and v9.
+    fn wave_or(&mut self, src: u8, saved: u8, upper: u8, all: u8) {
+        self.a.sop1("s_or_saveexec_b64", saved, int(-1));
+        self.a.vop3("v_cndmask_b32", 8, 0, &[int(0), vgpr(src), sgpr(saved)]);
+        self.vop2_dpp8("v_or_b32", 8, 8, 8, [1, 0, 3, 2, 5, 4, 7, 6]);
+        self.vop2_dpp8("v_or_b32", 8, 8, 8, [2, 3, 0, 1, 6, 7, 4, 5]);
+        self.vop2_dpp8("v_or_b32", 8, 8, 8, [4, 5, 6, 7, 0, 1, 2, 3]);
+        self.vop2_dpp16("v_or_b32", 8, 8, 8, 0x140);
+        self.a.vop3("v_permlanex16_b32", 9, 0, &[vgpr(8), int(0), int(0)]);
+        self.vop2("v_or_b32", 8, vgpr(9), 8);
+        self.a.vop3("v_readlane_b32", upper, 0, &[vgpr(8), int(32)]);
+        self.vop2("v_or_b32", 8, sgpr(upper), 8);
+        self.a.vop3("v_readlane_b32", all, 0, &[vgpr(8), int(0)]);
+        self.a.sop1("s_mov_b64", EXEC, sgpr(saved));
+    }
+
     fn label(&mut self, name: &'static str) {
         self.labels.insert(name, self.a.words.len());
     }
@@ -767,7 +808,7 @@ fn a_mask_with_lanes_outside_exec_is_read_as_the_consoles_number() {
 }
 
 /// A compare into an SGPR pair that reads the pair's low dword (`v_cmp_eq_u32 s[16:17],
-/// s16, v0`, as the title's `CS_HairTileClassify` picks its first lane) and one that
+/// s16, v0`, as a program picking its first lane can write) and one that
 /// reads the high dword: each half compares with the console's value, not with what the
 /// other half's copy wrote.
 #[test]
@@ -806,31 +847,18 @@ fn a_compare_reading_the_sgpr_it_writes_reads_the_consoles_value() {
     }
 }
 
-/// The wave OR of `CS_HairTileClassify` (its own words): lanes leave by a `v_cmpx`, the whole
-/// wave comes back (`s_or_saveexec_b64 s[0:1], -1`), the lanes that left give 0
-/// (`v_cndmask_b32 v2, 0, v1, s[0:1]`), then `dpp8`, `row_mirror`, `v_permlanex16_b32` and
-/// the reads of lanes 32 and 0 take the OR over the console wave.
+/// A wave OR after lanes left: lanes leave by a `v_cmpx`, the whole wave comes back
+/// (`s_or_saveexec_b64`), the lanes that left give 0 (`v_cndmask_b32` on the saved EXEC),
+/// then `dpp8`, `row_mirror`, `v_permlanex16_b32` and the reads of lanes 32 and 0 take the
+/// OR over the console wave ([`Code::wave_or`]).
 #[test]
 fn a_wave_or_after_lanes_left_takes_only_the_lanes_that_stayed() {
     let mut c = Code::default();
     c.a.vop3("v_lshlrev_b32", 1, 0, &[vgpr(0), int(1)]); // v1 = 1 << (t & 31)
     c.vop2("v_lshlrev_b32", 5, int(3), 0); // 8 t
     c.vopc("v_cmpx_gt_u32", sgpr(0), 0); // lanes t < s0 stay
-    c.a.words.extend_from_slice(&[
-        0xBE80_25C1, // s_or_saveexec_b64 s[0:1], -1
-        0xD501_0002, 0x0002_0280, // v_cndmask_b32 v2, 0, v1, s[0:1]
-        0x3804_04E9, 0xDE54_C102, // v_or_b32 v2, v2, v2 dpp8:[1,0,3,2,5,4,7,6]
-        0x3804_04E9, 0x9360_1202, // dpp8:[2,2,0,0,6,6,4,4]
-        0x3804_04E9, 0x0009_2402, // dpp8:[4,4,4,4,0,0,0,0]
-        0x3804_04FA, 0xFF09_4002, // v_or_b32 v2, v2, v2 row_mirror bound_ctrl:1
-        0xD778_0003, 0x0201_0102, // v_permlanex16_b32 v3, v2, 0, 0
-        0x3804_0503, // v_or_b32 v2, v3, v2
-        0xD760_0004, 0x0001_4102, // v_readlane_b32 s4, v2, 32
-        0x3804_0404, // v_or_b32 v2, s4, v2
-        0xD760_0005, 0x0001_0102, // v_readlane_b32 s5, v2, 0
-        0xBEFE_0400, // s_mov_b64 exec, s[0:1]
-        0xBEFE_04C1, // s_mov_b64 exec, -1
-    ]);
+    c.wave_or(1, 12, 4, 5);
+    c.a.sop1("s_mov_b64", EXEC, int(-1));
     for (k, s) in [4u8, 5].into_iter().enumerate() {
         c.a.vop1("v_mov_b32", 4, sgpr(s));
         c.store(4, 5, 4 * k as u32);
@@ -844,184 +872,101 @@ fn a_wave_or_after_lanes_left_takes_only_the_lanes_that_stayed() {
     }
 }
 
-/// The title's `CS_HairTileClassify` (`bfad8c6743ac5977`, 0x1c..0x20c), its own words with each
-/// memory access swapped for an instruction of the same length that makes its value from the
-/// thread's place: an 8 x 8 group, lanes out of bounds or without hair leave, each half-tile
-/// (x < 4, x >= 4) gets the OR of its lanes' classes, and the first lane left is picked.
+/// A tile classifier written for this test: an 8 x 8 group (x in v0, y in v1), lanes out of
+/// bounds (x >= s0 or y >= s1) leave by `s_and_saveexec_b64`, lanes whose column has no bit
+/// in s2 leave by a `v_cmpx`, each lane's class is `1 << ((x + 2 y) & 15)`, each half-tile
+/// (x < 4, x >= 4) gets the OR of its lanes' classes over the console wave, and the first
+/// lane left is picked (`s_ff1_i32_b64` of EXEC against `v_mbcnt`). Through the translation's
+/// own folding, on a host of 32-lane waves.
 #[test]
-fn the_hair_tile_classifier_ors_each_half_tile_and_picks_the_first_lane() {
-    let console: &[(usize, &[u32])] = &[
-        (0x01c, &[0xBE90_0305]), // s_mov_b32 s16, s5
-        (0x020, &[0xBE91_0380]), // s_mov_b32 s17, 0
-        (0x024, &[0xD746_0005, 0x0405_0607]), // v_lshl_add_u32 v5, s7, 3, v1
-        (0x02c, &[0xF408_0008, 0xFA00_0040]), // s_load_dwordx4 s[0:3], s[16:17], 0x000040
-        (0x034, &[0xBF8C_C07F]), // s_waitcnt lgkmcnt(0)
-        (0x038, &[0xF428_0000, 0xFA00_0000]), // s_buffer_load_dwordx4 s[0:3], s[0:3], null
-        (0x040, &[0xBF8C_C07F]), // s_waitcnt lgkmcnt(0)
-        (0x044, &[0x8F03_8306]), // s_lshl_b32 s3, s6, 3
-        (0x048, &[0x4A08_0003]), // v_add_nc_u32 v4, s3, v0
-        (0x04c, &[0x7D88_0800]), // v_cmp_gt_u32 vcc, s0, v4
-        (0x050, &[0xD4C4_0000, 0x0002_0A01]), // v_cmp_gt_u32 s[0:1], s1, v5
-        (0x058, &[0x8780_006A]), // s_and_b64 s[0:1], vcc, s[0:1]
-        (0x05c, &[0xBE80_2400]), // s_and_saveexec_b64 s[0:1], s[0:1]
-        (0x060, &[0xBF88_0091]), // s_cbranch_execz label_02A8
-        (0x064, &[0xF40C_0208, 0xFA00_0000]), // s_load_dwordx8 s[8:15], s[16:17], null
-        (0x06c, &[0xBF8C_C07F]), // s_waitcnt lgkmcnt(0)
-        (0x070, &[0xF000_1308, 0x0002_0404]), // image_load v[4:5], v[4:5], s[8:15] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm
-        (0x078, &[0xBF8C_3F70]), // s_waitcnt vmcnt(0)
-        (0x07c, &[0x7DEA_0880]), // v_cmpx_ne_u64 exec, 0, v[4:5]
-        (0x080, &[0xBF88_0089]), // s_cbranch_execz label_02A8
-        (0x084, &[0xBE85_0380]), // s_mov_b32 s5, 0
-        (0x088, &[0xD54E_0001, 0x026E_0905]), // v_alignbit_b32 v1, v5, v4, 27
-        (0x090, &[0xF408_0202, 0xFA00_02A0]), // s_load_dwordx4 s[8:11], s[4:5], 0x0002a0
-        (0x098, &[0xF408_0302, 0xFA00_0240]), // s_load_dwordx4 s[12:15], s[4:5], 0x000240
-        (0x0a0, &[0xBE80_0380]), // s_mov_b32 s0, 0
-        (0x0a4, &[0x3602_02FF, 0x0000_1FFF]), // v_and_b32 v1, lit(0x00001fff), v1
-        (0x0ac, &[0xBF8C_C07F]), // s_waitcnt lgkmcnt(0)
-        (0x0b0, &[0xE030_2058, 0x8002_0401]), // buffer_load_dword v4, v1, s[8:11], 0 idxen offset:88
-        (0x0b8, &[0xE030_208C, 0x8002_0501]), // buffer_load_dword v5, v1, s[8:11], 0 idxen offset:140
-        (0x0c0, &[0xE030_2138, 0x8002_0101]), // buffer_load_dword v1, v1, s[8:11], 0 idxen offset:312
-        (0x0c8, &[0xBF8C_3F72]), // s_waitcnt vmcnt(2)
-        (0x0cc, &[0xE030_2004, 0x8003_0404]), // buffer_load_dword v4, v4, s[12:15], 0 idxen offset:4
-        (0x0d4, &[0xBF8C_3F72]), // s_waitcnt vmcnt(2)
-        (0x0d8, &[0x7E0A_2505]), // v_cvt_f32_ubyte1 v5, v5
-        (0x0dc, &[0xBF8C_3F71]), // s_waitcnt vmcnt(1)
-        (0x0e0, &[0x7D8A_00F9, 0x8604_8001]), // v_cmp_ne_u32 s[0:1], v1, s0 src0_sel:WORD_0
-        (0x0e8, &[0x0E0A_0AFF, 0x3B80_8081]), // v_mul_legacy_f32 v5, lit(0x3b808081), v5
-        (0x0f0, &[0xD501_0007, 0x0001_0280]), // v_cndmask_b32 v7, 0, 1, s[0:1]
-        (0x0f8, &[0x7C0A_0A80]), // v_cmp_lg_f32 vcc, 0, v5
-        (0x0fc, &[0xD501_0005, 0x01A9_0880]), // v_cndmask_b32 v5, 0, 4, vcc
-        (0x104, &[0xBF8C_3F70]), // s_waitcnt vmcnt(0)
-        (0x108, &[0x7D8A_0880]), // v_cmp_ne_u32 vcc, 0, v4
-        (0x10c, &[0xD501_0004, 0x01A9_0480]), // v_cndmask_b32 v4, 0, 2, vcc
-        (0x114, &[0x7D88_0084]), // v_cmp_gt_u32 vcc, 4, v0
-        (0x118, &[0xD772_0001, 0x0416_0F04]), // v_or3_b32 v1, v4, v7, v5
-        (0x120, &[0xD76F_0000, 0x0205_0301]), // v_lshl_or_b32 v0, v1, 1, 1
-        (0x128, &[0x0202_0080]), // v_cndmask_b32 v1, 0, v0, vcc
-        (0x12c, &[0xD501_0000, 0x01A9_0100]), // v_cndmask_b32 v0, v0, 0, vcc
-        (0x134, &[0xBE80_25C1]), // s_or_saveexec_b64 s[0:1], -1
-        (0x138, &[0xD501_0002, 0x0002_0280]), // v_cndmask_b32 v2, 0, v1, s[0:1]
-        (0x140, &[0x3804_04E9, 0xDE54_C102]), // v_or_b32 v2, v2, v2 dpp8:[1,0,3,2,5,4,7,6]
-        (0x148, &[0x3804_04E9, 0x9360_1202]), // v_or_b32 v2, v2, v2 dpp8:[2,2,0,0,6,6,4,4]
-        (0x150, &[0x3804_04E9, 0x0009_2402]), // v_or_b32 v2, v2, v2 dpp8:[4,4,4,4,0,0,0,0]
-        (0x158, &[0x3804_04FA, 0xFF09_4002]), // v_or_b32 v2, v2, v2 row_mirror bound_ctrl:1
-        (0x160, &[0xD778_0003, 0x0201_0102]), // v_permlanex16_b32 v3, v2, 0, 0
-        (0x168, &[0x3804_0503]), // v_or_b32 v2, v3, v2
-        (0x16c, &[0xD760_0004, 0x0001_4102]), // v_readlane_b32 s4, v2, 32
-        (0x174, &[0x3804_0404]), // v_or_b32 v2, s4, v2
-        (0x178, &[0xD760_0005, 0x0001_0102]), // v_readlane_b32 s5, v2, 0
-        (0x180, &[0xBEFE_0400]), // s_mov_b64 exec, s[0:1]
-        (0x184, &[0xBE80_25C1]), // s_or_saveexec_b64 s[0:1], -1
-        (0x188, &[0xD501_0002, 0x0002_0080]), // v_cndmask_b32 v2, 0, v0, s[0:1]
-        (0x190, &[0x3804_04E9, 0xDE54_C102]), // v_or_b32 v2, v2, v2 dpp8:[1,0,3,2,5,4,7,6]
-        (0x198, &[0x3804_04E9, 0x9360_1202]), // v_or_b32 v2, v2, v2 dpp8:[2,2,0,0,6,6,4,4]
-        (0x1a0, &[0x3804_04E9, 0x0009_2402]), // v_or_b32 v2, v2, v2 dpp8:[4,4,4,4,0,0,0,0]
-        (0x1a8, &[0x3804_04FA, 0xFF09_4002]), // v_or_b32 v2, v2, v2 row_mirror bound_ctrl:1
-        (0x1b0, &[0xD778_0003, 0x0201_0102]), // v_permlanex16_b32 v3, v2, 0, 0
-        (0x1b8, &[0x3804_0503]), // v_or_b32 v2, v3, v2
-        (0x1bc, &[0xD760_0004, 0x0001_4102]), // v_readlane_b32 s4, v2, 32
-        (0x1c4, &[0x3804_0404]), // v_or_b32 v2, s4, v2
-        (0x1c8, &[0xD760_0004, 0x0001_0102]), // v_readlane_b32 s4, v2, 0
-        (0x1d0, &[0xBEFE_0400]), // s_mov_b64 exec, s[0:1]
-        (0x1d4, &[0x8800_0504]), // s_or_b32 s0, s4, s5
-        (0x1d8, &[0x7E00_0280]), // v_mov_b32 v0, 0
-        (0x1dc, &[0xD4C2_006A, 0x0001_0000]), // v_cmp_eq_u32 vcc, s0, 0
-        (0x1e4, &[0xBF87_0009]), // s_cbranch_vccnz label_020C
-        (0x1e8, &[0xD765_0000, 0x0001_00C1]), // v_mbcnt_lo_u32_b32 v0, -1, 0
-        (0x1f0, &[0xBE80_147E]), // s_ff1_i32_b64 s0, exec
-        (0x1f4, &[0xD766_0000, 0x0002_00C1]), // v_mbcnt_hi_u32_b32 v0, -1, v0
-        (0x1fc, &[0xD482_0000, 0x0002_0000]), // v_cmp_eq_i32 s[0:1], s0, v0
-        (0x204, &[0xD501_0000, 0x0001_8280]), // v_cndmask_b32 v0, 0, -1, s[0:1]
-    ];
-    let mut body: Vec<u32> = Vec::new();
-    for &(off, ws) in console {
-        let mut r = Asm::default();
-        match off {
-            // v5 = 7 - y: the bound s1 > v5 keeps the lower rows
-            0x024 => r.vop3("v_xor_b32", 5, 0, &[int(7), vgpr(1)]),
-            // the constants' and descriptors' loads: s0..s3 are the root constants, s[8:11] the UAV
-            0x02c | 0x038 | 0x064 | 0x090 | 0x098 => r.words.extend([0xBE94_03FF, 0]), // s_mov_b32 s20, lit(0)
-            0x044 => r.sop1("s_mov_b32", 3, int(0)),
-            // the hair image: bit x of s2 (with v5 = 0 after it)
-            0x070 => r.vop3("v_bfe_u32", 4, 0, &[sgpr(2), vgpr(4), int(1)]),
-            0x078 => r.vop1("v_mov_b32", 5, int(0)),
-            // the material: x odd (2), bit 1 of x (1), x != 0 (4)
-            0x0b0 => r.vop3("v_bfe_u32", 4, 0, &[vgpr(0), int(0), int(1)]),
-            0x0b8 => r.vop3("v_lshlrev_b32", 5, 0, &[int(8), vgpr(0)]),
-            0x0c0 => r.vop3("v_bfe_u32", 1, 0, &[vgpr(0), int(1), int(1)]),
-            0x0cc => r.vop3("v_add_nc_u32", 4, 0, &[int(0), vgpr(4)]),
-            _ => r.words.extend_from_slice(ws),
-        }
-        assert_eq!(r.words.len(), ws.len(), "the swap at {off:#x} keeps the length");
-        body.extend(r.words);
-    }
-    // 0x20c: every lane stores v0 (the pick) and s4, s5 (the half-tiles' ORs) at 16 x its lane
+fn a_tile_classifier_ors_each_half_tile_and_picks_the_first_lane() {
     let mut c = Code::default();
-    c.a.words = body;
+    c.a.vop3("v_lshl_add_u32", 6, 0, &[vgpr(1), int(3), vgpr(0)]); // console lane 8 y + x
+    c.vop2("v_lshlrev_b32", 7, int(4), 6); // 16 x the lane
+    c.a.vop1("v_mov_b32", 11, int(0)); // the pick, 0 unless picked
+    c.vopc("v_cmp_gt_u32", sgpr(0), 0); // vcc = s0 > x
+    c.a.vop3("v_cmp_gt_u32", 12, 0, &[sgpr(1), vgpr(1)]); // s[12:13] = s1 > y
+    c.a.sop2("s_and_b64", 12, sgpr(VCC), sgpr(12));
+    c.a.sop1("s_and_saveexec_b64", 16, sgpr(12));
+    c.branch("s_cbranch_execz", "end");
+    c.a.vop3("v_bfe_u32", 2, 0, &[sgpr(2), vgpr(0), int(1)]); // bit x of s2
+    c.vopc("v_cmpx_ne_u32", int(0), 2);
+    c.branch("s_cbranch_execz", "end");
+    c.a.vop3("v_lshl_add_u32", 3, 0, &[vgpr(1), int(1), vgpr(0)]); // x + 2 y
+    c.vop2("v_and_b32", 3, int(15), 3);
+    c.a.vop3("v_lshlrev_b32", 3, 0, &[vgpr(3), int(1)]); // the class
+    c.vopc("v_cmp_gt_u32", int(4), 0); // vcc = x < 4
+    c.vop2("v_cndmask_b32", 4, int(0), 3); // the class for x < 4
+    c.a.vop3("v_cndmask_b32", 5, 0, &[vgpr(3), int(0), sgpr(VCC)]); // for x >= 4
+    c.wave_or(4, 18, 26, 20);
+    c.wave_or(5, 18, 27, 21);
+    c.a.sop1("s_ff1_i32_b64", 22, sgpr(EXEC));
+    c.a.vop3("v_mbcnt_lo_u32_b32", 10, 0, &[int(-1), int(0)]);
+    c.a.vop3("v_mbcnt_hi_u32_b32", 10, 0, &[int(-1), vgpr(10)]);
+    c.a.vop3("v_cmp_eq_u32", 24, 0, &[sgpr(22), vgpr(10)]);
+    c.a.vop3("v_cndmask_b32", 11, 0, &[int(0), int(-1), sgpr(24)]);
+    // every lane stores the pick and s20, s21 (the half-tiles' ORs) at 16 x its lane
     c.a.sop1("s_mov_b64", EXEC, int(-1));
-    c.a.vop3("v_mbcnt_lo_u32_b32", 6, 0, &[int(-1), int(0)]);
-    c.a.vop3("v_mbcnt_hi_u32_b32", 6, 0, &[int(-1), vgpr(6)]);
-    c.vop2("v_lshlrev_b32", 7, int(4), 6);
-    c.store(0, 7, 0);
-    for (k, s) in [4u8, 5].into_iter().enumerate() {
-        c.a.vop1("v_mov_b32", 3, sgpr(s));
-        c.store(3, 7, 4 + 4 * k as u32);
+    c.store(11, 7, 0);
+    for (k, s) in [20u8, 21].into_iter().enumerate() {
+        c.a.vop1("v_mov_b32", 12, sgpr(s));
+        c.store(12, 7, 4 + 4 * k as u32);
     }
-    // the branches to 0x2a8 (no lane left) land on the end
-    while 0x1c + 4 * c.a.words.len() < 0x2a8 {
-        c.a.words.push(0xBF80_0000); // s_nop 0
-    }
-    assert_eq!(0x1c + 4 * c.a.words.len(), 0x2a8);
+    c.label("end");
     let mut n = native(&c.words(), 64, 0);
-    // (the body starts after `native`'s 3 words: its branches are relative, the end is too)
     if let StageIo::Cs(cs) = &mut n.io {
         cs.threads = [8, 8, 1];
         cs.rsrc2 |= 1 << 11; // thread ids x and y
     }
     let shader = folded_as_translated(&n);
-    for (s0, s1, s2) in [(8u32, 8u32, 0xFFu32), (8, 8, 0xAA), (3, 8, 0xFF), (8, 5, 0xF0), (8, 3, 0x81), (8, 8, 0x10), (8, 2, 0x0C), (0, 8, 0xFF)] {
+    let cases = [
+        (8u32, 8u32, 0xFFu32),
+        (8, 8, 0xAA),
+        (3, 8, 0xFF),
+        (8, 5, 0xF0),
+        (8, 3, 0x81),
+        (8, 8, 0x10),
+        (8, 2, 0x0C),
+        (6, 7, 0x3C),
+        (0, 8, 0xFF),
+        (8, 8, 0x00),
+    ];
+    for (s0, s1, s2) in cases {
         let Some(out) = run(&shader, &[s0, s1, s2], 64 * 4) else { return };
         let alive = |l: u32| {
             let (x, y) = (l % 8, l / 8);
-            x < s0 && 7 - y < s1 && s2 >> x & 1 == 1
+            x < s0 && y < s1 && s2 >> x & 1 == 1
         };
-        let value = |x: u32| ((x & 1) << 1 | (x >> 1 & 1) | u32::from(x != 0) << 2) << 1 | 1;
-        let s5 = (0..64).filter(|&l| alive(l) && l % 8 < 4).fold(0, |m, l| m | value(l % 8));
-        let s4 = (0..64).filter(|&l| alive(l) && l % 8 >= 4).fold(0, |m, l| m | value(l % 8));
+        let class = |l: u32| 1u32 << ((l % 8 + 2 * (l / 8)) & 15);
+        let lo = (0..64).filter(|&l| alive(l) && l % 8 < 4).fold(0, |m, l| m | class(l));
+        let hi = (0..64).filter(|&l| alive(l) && l % 8 >= 4).fold(0, |m, l| m | class(l));
         let first = (0..64).find(|&l| alive(l));
-        let pick = |l: u32| match () {
-            _ if !alive(l) => l % 8,
-            _ if s4 | s5 != 0 && Some(l) == first => u32::MAX,
-            _ => 0,
-        };
-        let any = (0..64).any(alive);
         check(
             &out,
             64,
             4,
             |t, j| match j {
-                _ if !any => 0,
-                0 => pick(t as u32),
-                1 => s4,
-                2 => s5,
+                _ if first.is_none() => 0,
+                0 => if Some(t as u32) == first { u32::MAX } else { 0 },
+                1 => lo,
+                2 => hi,
                 _ => 0,
             },
-            &["pick", "OR of x >= 4 (s4)", "OR of x < 4 (s5)", ""],
+            &["pick", "OR of x < 4 (s20)", "OR of x >= 4 (s21)", ""],
         );
     }
 }
 
-
-/// An SDWA compare into EXEC (`v_cmpx_lt_u32 exec, v4, s20 src0_sel:WORD_0`, the title's
-/// `CS_UpdateProjDecalTrailMeshIndices`): each half keeps its own lanes whose low half-word is
-/// below the constant, as the console's 64-lane EXEC.
+/// An SDWA compare into EXEC (`v_cmpx_lt_u32 exec, v6, s21 src0_sel:WORD_0`): each half
+/// keeps its own lanes whose low half-word is below the constant, as the console's 64-lane
+/// EXEC.
 #[test]
 fn an_sdwa_compare_into_exec_keeps_each_halfs_lanes() {
     let mut c = Code::default();
     c.vop2("v_lshlrev_b32", 5, int(3), 0); // 8 t
-    c.a.vop3("v_or_b32", 4, 0, &[Src::Lit(0xABCD_0000), vgpr(0)]); // t, with a high half-word
-    c.a.sop1("s_mov_b32", 20, sgpr(0));
-    c.a.words.extend_from_slice(&[0x7DA2_28F9, 0x8604_0004]); // v_cmpx_lt_u32 exec, v4, s20 src0_sel:WORD_0
+    c.a.vop3("v_or_b32", 6, 0, &[Src::Lit(0xABCD_0000), vgpr(0)]); // t, with a high half-word
+    c.a.sop1("s_mov_b32", 21, sgpr(0));
+    c.vopc_sdwa("v_cmpx_lt_u32", 6, 4, 21); // v_cmpx_lt_u32 exec, v6, s21 src0_sel:WORD_0
     c.a.sop1("s_mov_b64", 12, sgpr(EXEC));
     c.a.sop1("s_mov_b64", EXEC, int(-1));
     c.a.vop1("v_mov_b32", 3, sgpr(12));
@@ -1036,25 +981,25 @@ fn an_sdwa_compare_into_exec_keeps_each_halfs_lanes() {
     }
 }
 
-/// `v_permlanex16_b32 v3, v2, -1, -1` with OP_SEL 0b1001 (fetch-inactive, and the result's
-/// bit, which selects nothing in a 32-bit operation; the title's `CS_Tree_BatchCull`): each lane
-/// takes lane 15 of the other row of 16 in its half of the console wave.
+/// `v_permlanex16_b32 v4, v2, -1, -1` with OP_SEL 0b1001 (fetch-inactive, and the result's
+/// bit, which selects nothing in a 32-bit operation): each lane takes lane 15 of the other
+/// row of 16 in its half of the console wave.
 #[test]
 fn a_permlanex16_with_the_results_op_sel_reads_the_other_row() {
     let mut c = Code::default();
     c.vop2("v_lshlrev_b32", 5, int(2), 0); // 4 t
     c.a.vop3("v_mul_u32_u24", 2, 0, &[vgpr(0), int(7)]);
     c.vop2("v_add_nc_u32", 2, int(1), 2); // 7 t + 1
-    c.a.words.extend_from_slice(&[0xD778_4803, 0x0305_8302]); // v_permlanex16_b32 v3, v2, -1, -1 fi:1
-    c.store(3, 5, 0);
+    c.a.vop3("v_permlanex16_b32", 4, 0b1001 << 3, &[vgpr(2), int(-1), int(-1)]); // op_sel in bits 14:11
+    c.store(4, 5, 0);
     let shader = folded_as_translated(&native(&c.words(), 64, 0));
     let Some(out) = run(&shader, &[], 64) else { return };
     check(&out, 64, 1, |t, _| ((t as u32) & !15 ^ 16 | 15) * 7 + 1, &["permlanex16"]);
 }
 
-/// A folded program whose own LDS fills the host's 32 KiB (`CS_CollectTriangles_Meshlets`: 8,192
-/// dwords, 1,024 threads) in a group of several host waves: no dword is left for the wave counter
-/// (`ticket`), which a group in one dimension does without. The module validates (no more than
+/// A folded program whose own LDS fills the host's 32 KiB (8,192 dwords) in a
+/// group of several host waves: no dword is left for the wave counter (`ticket`), which a group
+/// in one dimension does without. The module validates (no more than
 /// 32 KiB of group-shared memory), and each thread has its console lane and its LDS.
 #[test]
 fn a_folded_program_using_all_32_kib_of_lds_fits_without_the_wave_counter() {
