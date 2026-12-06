@@ -26,11 +26,20 @@ function Stop-Tester([string]$why) { Say "STOPPED: $why" Red; Say 'Nothing more 
 function Ask-YesNo([string]$q) { do { $a = (Read-Host "$q [y/n]").Trim().ToLower() } while ($a -notin 'y', 'n', 'yes', 'no'); return $a.StartsWith('y') }
 
 # ---- 1. set-up -------------------------------------------------------------------------------------------------------
+# True when the path is Darner (or another translator) rather than the title: the bench kit starts the title through the
+# freshly built darner.exe, so it needs the title's own executable (the owner's first real run, 2026-12-06, gave darner.exe).
+function Test-NotTitle([string]$exe) { [IO.Path]::GetFileName("$exe") -match '^(darner|victory|larp|xcl).*\.exe$' }
+
 function Get-Config {
-    if ((Test-Path -LiteralPath $cfgFile) -and -not $Setup) { return Get-Content -Raw -LiteralPath $cfgFile | ConvertFrom-Json }
+    if ((Test-Path -LiteralPath $cfgFile) -and -not $Setup) {
+        $saved = Get-Content -Raw -LiteralPath $cfgFile | ConvertFrom-Json
+        if (-not (Test-NotTitle $saved.GameExe)) { return $saved }
+        Say "The saved executable is Darner itself ($($saved.GameExe)), not the title's own .exe: asking again." Yellow
+    }
     Say 'First run: two questions, asked once (saved in %LOCALAPPDATA%\darner-tester\tester.json).' Cyan
     do {
-        $exe = (Read-Host "Full path of the title's executable (the .exe you play with Darner)").Trim('" ')
+        $exe = (Read-Host "Full path of the title's own executable (the game's .exe that Darner starts, not darner.exe)").Trim('" ')
+        if ($exe -and (Test-NotTitle $exe)) { Say 'That is Darner itself. Give the title''s own .exe from the game folder, the one Darner starts.' Yellow; $exe = '' }
     } while (-not ($exe -and (Test-Path -LiteralPath $exe -PathType Leaf)))
     $default = 'C:\darner-tester'
     $home2 = (Read-Host "Work folder for the builds, caches and results, about 30 GB (Enter = $default)").Trim('" ')
@@ -79,7 +88,9 @@ function Get-Json([string]$path) { Invoke-RestMethod -Uri "$api$path" -Headers @
 # The staff logins whose "testcall-ok <hash>" counts: staff.txt from main (not this copy), so a pull request cannot add itself.
 function Get-Staff([string]$repo) {
     $f = Join-Path $repo 'tools\bench-kit\tester\staff.txt'
-    if (-not (Test-Path -LiteralPath $f)) { Stop-Tester "no staff list at $f" }
+    # Until the tester is on main: the copy handed out with it by staff (a pull request cannot change that copy).
+    if (-not (Test-Path -LiteralPath $f)) { $f = Join-Path $here 'staff.txt' }
+    if (-not (Test-Path -LiteralPath $f)) { Stop-Tester 'no staff list (tools\bench-kit\tester\staff.txt on main, or next to tester.ps1)' }
     @(Get-Content -LiteralPath $f | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
 }
 
@@ -349,7 +360,12 @@ do {
     $repo = Update-Trees $cfg
     $mainSha = (& git -C $repo rev-parse HEAD).Trim()
     $work = if ($Main) { $null } else { Find-Work $cfg (Get-Staff $repo) }
-    if (-not $work -and -not $Main) { Say 'No pull request is waiting for a test (none marked testcall-ok that this PC has not tested). Nothing to do.' Green; break }
+    if (-not $work -and -not $Main) {
+        Say 'No pull request is waiting for a test (none marked testcall-ok that this PC has not tested).' Green
+        if ($Pr -or $Loop) { Say 'Nothing to do.' Green; break }
+        # A plain double-click still gives a useful number: main on this PC.
+        Say 'Measuring main on this PC instead (two runs).' Green
+    }
     Say $(if ($work) { "Next: PR #$($work.Number) '$($work.Title)' at $($work.Sha.Substring(0,9)), against main $($mainSha.Substring(0,9))" } else { "Next: main $($mainSha.Substring(0,9)) alone" }) Green
     if ($DryRun) { Say 'Dry run: nothing built or started.' Yellow; break }
     if (-not (Test-Path -LiteralPath (Get-Live $cfg))) {
@@ -380,6 +396,6 @@ do {
             $cfg | ConvertTo-Json | Set-Content -LiteralPath $cfgFile -Encoding utf8
         }
     }
-    if ($Pr -or $Main) { break }
+    if ($Pr -or $Main -or -not $work) { break }
 } while ($Loop)
 Say 'Done.' Green
