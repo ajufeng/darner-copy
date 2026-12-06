@@ -9,8 +9,15 @@
 #      warm-up, not counted), the second is the one measured;
 #   4. writes a result file (hardware + numbers, nothing that identifies the person or the PC), shows it, and asks
 #      before sending it.
-# Options: -Setup (ask the first-run questions again), -DryRun (checks only).
-param([switch]$Setup, [switch]$DryRun)
+#
+# Pull-request mode (Jesper's design, owner's OK, 2026-12-06): at the start it asks what to test. "A pull request"
+# compares a staff-approved pull request ("testcall-ok <commit>" by staff on gtahub) with main: it downloads what a
+# build needs into tools\ next to this file after the user agrees (a private Rust, Microsoft's C++ compiler and
+# Windows SDK as plain files, the two source zips from gtahub; no Git, nothing installed into Windows), builds both,
+# runs main and the pull request twice each, and the board shows the difference.
+# Options: -Setup (ask the first-run questions again), -DryRun (checks only), -Release (test the release, no menu),
+# -Pr <number> (test that pull request, no menu).
+param([switch]$Setup, [switch]$DryRun, [switch]$Release, [int]$Pr = 0)
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $cfgFile = Join-Path $env:LOCALAPPDATA 'darner-tester\tester.json'
@@ -124,6 +131,178 @@ function Set-Kit($cfg) {
     return $kit
 }
 
+# ---- 3. pull-request mode -------------------------------------------------------------------------------------------
+$api = 'https://git.gtahub.st/api/v1/repos/TrustNo1/Darner'
+# Staff logins whose "testcall-ok <commit>" counts. Part of the zip staff hand out; a pull request can't change it.
+$staffLogins = @('TrustNo1', 'Jesper-A')
+$toolsDir = Join-Path $here 'tools'
+
+# Piped through ForEach-Object so a JSON array comes out as its items (PowerShell 5.1 returns it as one object[]).
+function Get-Json([string]$path) { Invoke-RestMethod -UseBasicParsing -Uri "$api$path" -Headers @{ Accept = 'application/json' } -TimeoutSec 60 | ForEach-Object { $_ } }
+
+function Select-Mode {
+    if ($Pr) { return 'pr' }
+    if ($Release) { return 'release' }
+    Say ''
+    Say 'What do you want to test?' Cyan
+    Say '  1 = the Darner release in this zip: about 20 to 60 minutes, nothing more to download.'
+    Say '  2 = a pull request against main (only ones staff approved for testing): builds Darner twice on this PC.'
+    Say '      The first time it downloads build tools (about 3 GB) into the tools folder next to Darner Tester.cmd;'
+    Say '      that first round can take 1 to 2 hours. Delete the tools folder later to remove them.'
+    do { $a = (Read-Host 'Type 1 or 2').Trim() } while ($a -notin '1', '2')
+    if ($a -eq '1') { 'release' } else { 'pr' }
+}
+
+# True when a staff login wrote "testcall-ok" with at least the first 7 characters of $sha (comment or review).
+function Test-Marked([int]$n, [string]$sha) {
+    $texts = @()
+    foreach ($c in @(Get-Json "/issues/$n/comments?limit=50")) { if ($staffLogins -contains $c.user.login) { $texts += $c.body } }
+    foreach ($r in @(Get-Json "/pulls/$n/reviews?limit=50")) { if ($staffLogins -contains $r.user.login) { $texts += $r.body } }
+    foreach ($t in $texts) {
+        if ("$t" -notmatch 'testcall-ok') { continue }
+        foreach ($m in [regex]::Matches("$t", '\b[0-9a-f]{7,40}\b')) { if ($sha.StartsWith($m.Value)) { return $true } }
+    }
+    return $false
+}
+
+function Get-Done($cfg) { $f = Join-Path $cfg.Home 'tested.txt'; if (Test-Path -LiteralPath $f) { @(Get-Content -LiteralPath $f) } else { @() } }
+
+# The pull requests waiting for a test: open, current commit marked testcall-ok by staff, not yet tested on this PC.
+function Find-Work($cfg) {
+    $done = Get-Done $cfg
+    $pulls = if ($Pr) { @(Get-Json "/pulls/$Pr") } else { @(Get-Json '/pulls?state=open&limit=50') }
+    $ok = @()
+    foreach ($p in ($pulls | Sort-Object number)) {
+        if ($p.state -ne 'open') { if ($Pr) { Say "PR #$Pr is not open." Yellow }; continue }
+        $sha = $p.head.sha
+        if ($done -contains $sha) { if ($Pr) { Say "PR #$Pr at $($sha.Substring(0,9)) was already tested on this PC." Yellow }; continue }
+        if (Test-Marked $p.number $sha) { $ok += [pscustomobject]@{ Number = $p.number; Title = $p.title; Sha = $sha } }
+        elseif ($Pr) { Say "PR #$Pr's current commit $($sha.Substring(0,9)) has no staff testcall-ok yet." Yellow }
+    }
+    if (-not $ok.Count) { return $null }
+    if ($ok.Count -eq 1 -or $Pr) { return $ok[0] }
+    Say 'Pull requests waiting for a test:' Cyan
+    foreach ($w in $ok) { Say ("  #{0}  {1}" -f $w.Number, $w.Title) }
+    do { $a = (Read-Host "Which one? (number, Enter = #$($ok[0].Number))").Trim().TrimStart('#') } while ($a -and -not ($ok | Where-Object { "$($_.Number)" -eq $a }))
+    if (-not $a) { return $ok[0] }
+    return ($ok | Where-Object { "$($_.Number)" -eq $a } | Select-Object -First 1)
+}
+
+function Get-Free([string]$path) { try { [Math]::Floor((Get-Volume -DriveLetter ([IO.Path]::GetPathRoot((Resolve-Path -LiteralPath $path).ProviderPath)).Substring(0, 1)).SizeRemaining / 1GB) } catch { 999 } }
+
+# An existing Visual Studio / Build Tools C++ install, if any (then nothing of Microsoft's is downloaded).
+function Test-SystemMsvc {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (-not (Test-Path -LiteralPath $vswhere)) { return $false }
+    $p = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+    return [bool]"$p".Trim()
+}
+
+# Asks once what will be downloaded; returns $false when the user says no.
+function Confirm-Tools([bool]$needMsvc) {
+    $rust = Join-Path $toolsDir 'rust\cargo\bin\cargo.exe'
+    $msvcEnv = Join-Path $toolsDir 'msvc\msvc-env.json'
+    $list = @()
+    if (-not (Test-Path -LiteralPath $rust)) { $list += '  - Rust (the Darner build''s language), about 600 MB, from static.rust-lang.org' }
+    if ($needMsvc -and -not (Test-Path -LiteralPath $msvcEnv)) {
+        $lic = & $script:py (Join-Path $here 'portable_msvc.py') (Join-Path $toolsDir 'msvc') --license 2>$null | Select-Object -Last 1
+        $list += '  - Microsoft''s C++ compiler and Windows SDK as plain files, about 1.5 GB, from Microsoft''s Visual Studio servers.'
+        $list += "    Microsoft's licence for them: $lic"
+    }
+    if (-not $list.Count) { return $true }
+    Say ''
+    Say "To build Darner, the tester downloads into $toolsDir :" Cyan
+    $list | ForEach-Object { Say $_ }
+    Say '  Nothing is installed into Windows and no settings change. Delete the tools folder to remove it all.' Cyan
+    if ((Get-Free $here) -lt 8) { Stop-Tester "not enough free space next to the tester (about 8 GB needed for the tools)." }
+    return (Ask-YesNo 'Download them now? (yes also means you accept the licences above)')
+}
+
+function Install-Rust {
+    $rh = Join-Path $toolsDir 'rust'
+    $env:RUSTUP_HOME = Join-Path $rh 'rustup'; $env:CARGO_HOME = Join-Path $rh 'cargo'
+    $cargo = Join-Path $env:CARGO_HOME 'bin\cargo.exe'
+    if (Test-Path -LiteralPath $cargo) { return $cargo }
+    Say 'Getting a private Rust (once)...' Cyan
+    $null = New-Item -ItemType Directory -Force -Path $rh
+    $init = Join-Path $rh 'rustup-init.exe'
+    Invoke-WebRequest -UseBasicParsing -Uri 'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe' -OutFile $init
+    & $init -y --no-modify-path --profile minimal --default-toolchain none | Out-Host
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $cargo)) { Stop-Tester 'Rust did not install into the tools folder (see the messages above).' }
+    Remove-Item -LiteralPath $init
+    return $cargo
+}
+
+# Puts the portable compiler into this process's PATH/INCLUDE/LIB (only for the builds this tester starts).
+function Use-PortableMsvc {
+    $dir = Join-Path $toolsDir 'msvc'
+    $f = Join-Path $dir 'msvc-env.json'
+    if (-not (Test-Path -LiteralPath $f)) {
+        Say 'Getting Microsoft''s C++ compiler and Windows SDK (once, about 1.5 GB; this takes a while)...' Cyan
+        & $script:py (Join-Path $here 'portable_msvc.py') $dir --accept | Out-Host
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $f)) { Stop-Tester 'the C++ compiler download did not finish (see the messages above); run again to retry.' }
+    }
+    $e = Get-Content -Raw -LiteralPath $f | ConvertFrom-Json
+    foreach ($k in 'VCINSTALLDIR', 'VCToolsInstallDir', 'WindowsSdkDir', 'WindowsSDKVersion') { Set-Item "env:$k" $e.$k }
+    $env:VSCMD_ARG_TGT_ARCH = 'x64'; $env:VSCMD_ARG_HOST_ARCH = 'x64'
+    $env:PATH = (@($e.PATH) -join ';') + ';' + $env:PATH
+    $env:INCLUDE = @($e.INCLUDE) -join ';'
+    $env:LIB = @($e.LIB) -join ';'
+}
+
+# One commit's source from gtahub as a zip (no Git needed), unpacked into $dir. Returns the source folder.
+function Get-Source([string]$sha, [string]$dir) {
+    $mark = Join-Path $dir 'commit.txt'
+    if ((Test-Path -LiteralPath $mark) -and (Get-Content -LiteralPath $mark -First 1) -eq $sha) { return (Join-Path $dir 'src') }
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+    $null = New-Item -ItemType Directory -Force -Path $dir
+    $zip = Join-Path $dir 'src.zip'
+    Say "Downloading the source at $($sha.Substring(0,9)) from gtahub..." Cyan
+    Invoke-WebRequest -UseBasicParsing -Uri "$api/archive/$sha.zip" -OutFile $zip
+    $tmp = Join-Path $dir 'x'
+    Expand-Archive -LiteralPath $zip -DestinationPath $tmp
+    $top = @(Get-ChildItem -LiteralPath $tmp -Directory) | Select-Object -First 1
+    Move-Item -LiteralPath $top.FullName -Destination (Join-Path $dir 'src')
+    Remove-Item -LiteralPath $zip, $tmp -Recurse -Force
+    Set-Content -LiteralPath $mark -Value $sha
+    return (Join-Path $dir 'src')
+}
+
+# Builds darner.exe (bench-remote) from $src into $layer\target\release; skipped when $layer already holds that commit.
+function Build-Darner([string]$cargo, [string]$src, [string]$sha, [string]$name, [string]$layer) {
+    $rel = Join-Path $layer 'target\release'
+    $mark = Join-Path $rel 'build.txt'
+    if ((Test-Path -LiteralPath $mark) -and ((Get-Content -LiteralPath $mark -First 1) -split ' ')[1] -eq $sha -and (Test-Path -LiteralPath (Join-Path $rel 'darner.exe'))) {
+        Say "$name at $($sha.Substring(0,9)) is already built." Green; return
+    }
+    Say "Building $name (the first build takes a long time; later ones reuse most of it)..." Cyan
+    $env:CARGO_TARGET_DIR = Join-Path $script:cfg.Home 'build'
+    $env:DARNER_BUILD_NAME = $name
+    Push-Location $src
+    try {
+        $tc = (Select-String -LiteralPath 'rust-toolchain.toml' -Pattern 'channel\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+        & (Join-Path (Split-Path $cargo) 'rustup.exe') toolchain install $tc --profile minimal --no-self-update | Out-Host
+        & $cargo build --release --locked -p darner --features bench-remote | Out-Host
+        if ($LASTEXITCODE -ne 0) { Stop-Tester "the build of $name failed (the messages above say why)." }
+    } finally { Pop-Location; Remove-Item env:DARNER_BUILD_NAME -ErrorAction SilentlyContinue }
+    $null = New-Item -ItemType Directory -Force -Path $rel
+    Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'release\darner.exe') -Destination $rel -Force
+    Set-Content -LiteralPath $mark -Value "$name $sha"
+}
+
+# Kit (from main's own source, without the tester) and config for a main-vs-PR round.
+function Set-PrKit($cfg, [string]$mainSrc) {
+    $kit = Join-Path $cfg.Home 'kit-pr'
+    & robocopy (Join-Path $mainSrc 'tools\bench-kit') $kit /E /NFL /NDL /NJH /NJS /NP /XD tester | Out-Null
+    if ($LASTEXITCODE -ge 8) { Stop-Tester 'could not copy the bench kit' }
+    [ordered]@{
+        GameExe = $cfg.GameExe; LayerDir = (Join-Path $cfg.Home 'layer-main'); CacheDir = (Join-Path $cfg.Home 'cache-main'); Python = $script:py
+        ResultsDir = 'results'; SaveBackupDir = 'save-backups'; Res = '1440'; Dlss = 'off'; FrameGen = 0; LayerSettings = @()
+        AltLayerDir = (Join-Path $cfg.Home 'layer-pr'); AltCacheDir = (Join-Path $cfg.Home 'cache-pr')
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $kit 'kit-config.json') -Encoding utf8
+    return $kit
+}
+
 # ---- 4. runs ---------------------------------------------------------------------------------------------------------
 function Get-Live($cfg) { [IO.Path]::Combine($env:LOCALAPPDATA, 'darner\data\7952987A\saves') }
 
@@ -164,6 +343,7 @@ function Invoke-Bench([string]$kit, [string]$side) {
     $csv = Join-Path $kit 'results\results2.csv'
     $before = if (Test-Path -LiteralPath $csv) { @(Get-Content -LiteralPath $csv).Count } else { 0 }
     $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $kit 'tools\bench.ps1'), '-Restart')
+    if ($side -eq 'pr') { $a += @('-Build', 'new') }
     $bgFile = Join-Path $kit 'results\background.csv'; $bgStop = "$bgFile.stop"
     Remove-Item -LiteralPath $bgFile, $bgStop -ErrorAction SilentlyContinue
     $ours = @([IO.Path]::GetFileNameWithoutExtension($script:cfg.GameExe), 'darner')
@@ -309,20 +489,22 @@ function Get-UsedGpu($runs) {
     return $used
 }
 
-function Write-Result($cfg, $shipped, $runs) {
+# $main: @{ Commit; Version } of the main/release build. $work: the pull request (Number, Title, Sha, Build) or $null.
+function Write-Result($cfg, $main, $runs, $work = $null) {
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $dir = Join-Path $cfg.Home 'results'
     $null = New-Item -ItemType Directory -Force -Path $dir
-    $name = "darner-test-$($shipped.Version)-$stamp"
+    $name = if ($work) { "darner-test-pr$($work.Number)-$($work.Sha.Substring(0,9))-$stamp" } else { "darner-test-$($main.Version)-$stamp" }
     $keep = { param($r) $o = [ordered]@{}; foreach ($p in $r.PSObject.Properties) { if ($p.Name -notin 'record', 'build', 'cache', 'time') { $o[$p.Name] = $p.Value } }; $o }
     $result = [ordered]@{
-        kind = 'darner-bench-result'; version = 1; tester = 2; tested_at_utc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-        main = [ordered]@{ commit = $shipped.Commit; build = $shipped.Version }
-        pr = $null
+        kind = 'darner-bench-result'; version = 1; tester = 3; tested_at_utc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        main = [ordered]@{ commit = $main.Commit; build = $main.Version }
+        pr = $(if ($work) { [ordered]@{ number = $work.Number; title = $work.Title; commit = $work.Sha; build = $work.Build } } else { $null })
         settings = [ordered]@{ resolution = '1440'; dlss = 'off'; frame_gen = 0; route = 'cam-city'; save = 'bench-base'; note = 'ray tracing and other F1 menu choices as saved on this PC' }
         hardware = $(($h = Get-Hardware); $h['gpu_used'] = (Get-UsedGpu $runs); $h['drives'] = $script:drives; $h)
         runs = @($runs | ForEach-Object -Begin { $i = 0 } -Process {
-            $i++; [ordered]@{ n = $i; side = 'main'; exit = $_.Exit; compared = ($i -eq $runs.Count); score = $_.Report; background = $_.Background; parts = @($_.Rows | ForEach-Object { & $keep $_ }) } })
+            # Counted: the second run of each build (release: run 2; pull request: runs 3 and 4 of main, PR, main, PR).
+            $i++; [ordered]@{ n = $i; side = $_.Side; exit = $_.Exit; compared = ($i -gt ($runs.Count / 2)); score = $_.Report; background = $_.Background; parts = @($_.Rows | ForEach-Object { & $keep $_ }) } })
     }
     $json = Join-Path $dir "$name.json"
     $result | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $json -Encoding utf8
@@ -332,7 +514,7 @@ function Write-Result($cfg, $shipped, $runs) {
     $k = 0
     foreach ($run in $runs) { $k++; foreach ($l in $run.Logs) {
         $t = Hide-Personal ([IO.File]::ReadAllText($l))
-        [IO.File]::WriteAllText((Join-Path $tmp ("run{0}-{1}" -f $k, (Split-Path $l -Leaf))), $t)
+        [IO.File]::WriteAllText((Join-Path $tmp ("run{0}-{1}-{2}" -f $k, $run.Side, (Split-Path $l -Leaf))), $t)
     } }
     $zip = Join-Path $dir "$name-logs.zip"
     if (@(Get-ChildItem -LiteralPath $tmp).Count) { Compress-Archive -Path (Join-Path $tmp '*') -DestinationPath $zip -Force } else { $zip = '' }
@@ -367,7 +549,7 @@ function Show-Result($files) {
     $r = Get-Content -Raw -LiteralPath $json | ConvertFrom-Json
     Say ''
     Say '==== Result ====' Green
-    Say "Tested: Darner $($r.main.build)"
+    if ($r.pr) { Say "Tested: pull request #$($r.pr.number) '$($r.pr.title)' against main ($($r.main.build))" } else { Say "Tested: Darner $($r.main.build)" }
     $shown = @($r.hardware.gpus | Where-Object { -not $r.hardware.gpu_used -or $_.name -eq $r.hardware.gpu_used })
     if (-not $shown.Count) { $shown = @($r.hardware.gpus) }
     Say ("GPU: " + (($shown | ForEach-Object { "$($_.name) (driver $($_.driver))" }) -join ', '))
@@ -382,7 +564,15 @@ function Show-Result($files) {
         $sc = $run.score
         $fps = if ($sc) { "fps median $($sc.fps_median), 1% low $($sc.fps_low_1pct), p99 $($sc.ft_p99_ms) ms" } else { 'no numbers (run failed)' }
         $bgt = if ($run.background) { "  other programs: CPU $($run.background.other_cpu_pct.avg)%, GPU $($run.background.other_gpu_pct.avg)%" + $(if ($run.background.disturbed) { '  DISTURBED' } else { '' }) } else { '' }
-        Say ("run {0} {1} {2}{3}" -f $run.n, $(if ($run.compared) { '(counted)' } else { '(warm-up, shaders)' }), $fps, $bgt)
+        Say ("run {0} {1} {2} {3}{4}" -f $run.n, $(if ($run.side -eq 'pr') { 'PR  ' } else { 'main' }), $(if ($run.compared) { '(counted)' } else { '(warm-up, shaders)' }), $fps, $bgt)
+    }
+    if ($r.pr) {
+        $m = @($r.runs | Where-Object { $_.compared -and $_.side -eq 'main' })[0].score; $p = @($r.runs | Where-Object { $_.compared -and $_.side -eq 'pr' })[0].score
+        if ($m -and $p -and $m.fps_median) {
+            $d = 100 * ($p.fps_median - $m.fps_median) / $m.fps_median
+            $v = if ($d -ge 2) { 'FASTER' } elseif ($d -le -2) { 'SLOWER' } else { 'NO CHANGE' }
+            Say ("Pull request vs main: {0} ({1:+0.0;-0.0} %, fps {2} -> {3})" -f $v, $d, $m.fps_median, $p.fps_median) Green
+        }
     }
     Say ''
     Say "Result: $json" Cyan
@@ -414,19 +604,56 @@ $script:cfg = $cfg
 $script:py = Test-Tools $cfg
 $shipped = Get-Shipped
 if (Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($cfg.GameExe)) -ErrorAction SilentlyContinue) { Stop-Tester 'the title is running: close it first.' }
-Say "Darner build to test: $($shipped.Version)" Green
-if ($DryRun) { Say 'Dry run: everything is in place; nothing started.' Yellow; exit 0 }
-$kit = Set-Kit $cfg
+$mode = Select-Mode
+$work = $null
+if ($mode -eq 'pr') {
+    Say 'Looking for pull requests staff approved for testing...' Cyan
+    $work = Find-Work $cfg
+    if (-not $work) { Say 'No pull request is waiting for a test right now (none with a staff testcall-ok that this PC has not tested). Testing the release instead.' Yellow; $mode = 'release' }
+}
+if ($mode -eq 'pr') {
+    $mainSha = (Get-Json '/branches/main').commit.id
+    Say "Next: PR #$($work.Number) '$($work.Title)' at $($work.Sha.Substring(0,9)), against main $($mainSha.Substring(0,9))" Green
+    $needMsvc = -not (Test-SystemMsvc)
+    if ($DryRun) { Say "Dry run: nothing downloaded or built. C++ compiler: $(if ($needMsvc) { 'would be downloaded' } else { 'already on this PC' })." Yellow; exit 0 }
+    if ((Get-Free $cfg.Home) -lt 25) { Stop-Tester "the work folder's drive needs about 25 GB free for two builds and their shader caches." }
+    if (-not (Confirm-Tools $needMsvc)) { Stop-Tester 'the build tools were not downloaded, so a pull request can''t be built. Run again and choose 1 to test the release.' }
+    $cargo = Install-Rust
+    if ($needMsvc) { Use-PortableMsvc }
+    $mainSrc = Get-Source $mainSha (Join-Path $cfg.Home 'src-main')
+    $prSrc = Get-Source $work.Sha (Join-Path $cfg.Home 'src-pr')
+    $mainName = "main-$($mainSha.Substring(0,9))"; $work | Add-Member -NotePropertyName Build -NotePropertyValue "pr$($work.Number)-$($work.Sha.Substring(0,9))" -Force
+    Build-Darner $cargo $mainSrc $mainSha $mainName (Join-Path $cfg.Home 'layer-main')
+    Build-Darner $cargo $prSrc $work.Sha $work.Build (Join-Path $cfg.Home 'layer-pr')
+    $main = [pscustomobject]@{ Version = $mainName; Commit = $mainSha }
+    $kit = Set-PrKit $cfg $mainSrc
+    $sides = 'main', 'pr', 'main', 'pr'
+} else {
+    Say "Darner build to test: $($shipped.Version)" Green
+    if ($DryRun) { Say 'Dry run: everything is in place; nothing started.' Yellow; exit 0 }
+    $main = $shipped
+    $kit = Set-Kit $cfg
+    $sides = 'main', 'main'
+}
 if (-not (Test-Path -LiteralPath (Get-Live $cfg))) {
+    $first = Set-Kit $cfg
     Say 'The title has never run through Darner on this PC. Starting it once: wait until you are in the world, then close it.' Yellow
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $kit 'tools\play.ps1') -RamGB 0
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $first 'tools\play.ps1') -RamGB 0
     $null = Read-Host 'Press Enter once you have closed the title'
     if (-not (Test-Path -LiteralPath (Get-Live $cfg))) { Stop-Tester 'the title''s save folder still does not exist; play until the world has loaded, then try again.' }
 }
-$null = Read-Host 'Close everything else now, then press Enter to start (about 20 to 60 minutes; hands off until it says Done)'
+$long = if ($work) { 'about 40 to 120 minutes: 4 runs' } else { 'about 20 to 60 minutes' }
+$null = Read-Host "Close everything else now, then press Enter to start ($long; hands off until it says Done)"
 $script:drives = Get-Drives $cfg
-$runs = @(1, 2 | ForEach-Object { Say $(if ($_ -eq 1) { '-- run 1 of 2: warm-up (loads the shaders, not counted)' } else { '-- run 2 of 2: the measured run' }) Cyan; Invoke-Bench $kit 'main' })
-$files = Write-Result $cfg $shipped $runs
+$n = 0
+$runs = @($sides | ForEach-Object {
+    $n++
+    $what = if ($_ -eq 'pr') { "PR #$($work.Number)" } elseif ($work) { 'main' } else { 'the release' }
+    Say ("-- run {0} of {1}: {2}, {3}" -f $n, $sides.Count, $what, $(if ($n -le $sides.Count / 2) { 'warm-up (loads the shaders, not counted)' } else { 'the measured run' })) Cyan
+    Invoke-Bench $kit $_
+})
+$files = Write-Result $cfg $main $runs $work
+if ($work) { Add-Content -LiteralPath (Join-Path $cfg.Home 'tested.txt') -Value $work.Sha }
 Show-Result $files
 if (Ask-YesNo 'Send this result and the logs to the Darner team?') {
     if (Send-Result $files) { Say 'Sent. Thank you: Mulder adds your score to #benchmark-results.' Green } else { Say 'Not sent; the files are kept above.' Yellow }

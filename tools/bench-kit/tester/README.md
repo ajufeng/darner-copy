@@ -7,6 +7,26 @@ different PCs.
 
 **For testing only.** The Darner build in the zip is not meant for playing: play with your normal Darner release.
 
+## Two ways to test
+
+At the start the tester asks what to test:
+
+1. **The Darner release in the zip** (the usual choice): about 20 to 60 minutes, nothing more to download.
+2. **A pull request against main**: only pull requests that staff approved for testing (a `testcall-ok` comment
+   from staff with the pull request's current commit). The tester builds main and the pull request on your PC and
+   runs each twice, so the board can say whether the change made Darner faster or slower. If none is waiting, it
+   tests the release instead.
+   - **The first time**, it lists what it needs and asks before downloading anything:
+     - a private Rust, about 600 MB, from static.rust-lang.org;
+     - Microsoft's C++ compiler and Windows SDK as plain files, about 1.5 GB, from Microsoft's Visual Studio
+       servers. This is skipped if Visual Studio's C++ tools are already on the PC. Saying yes also accepts
+       Microsoft's licence; the tester shows the link first.
+     Both go into `tools\` next to `Darner Tester.cmd`. Nothing is installed into Windows and no settings change:
+     delete the `tools` folder to remove them, or keep it for the next pull request.
+   - The source comes as zips from gtahub; no Git needed.
+   - It needs about 25 GB free in the work folder, for two builds and their shader caches.
+   - The first round can take 1 to 2 hours, mostly building. Later rounds reuse most of the build.
+
 ## Before you start
 
 - You need the title (your own copy) and a PC that runs Darner.
@@ -65,5 +85,7 @@ Your PC's name, your user name and your folder paths are not sent. Both files al
 - **`send-to.txt`** holds the webhook address. It isn't in the repository because it carries a token
   (`send-to.example.txt` shows the format). If the address is abused, make a new webhook and hand out a new zip.
   Without the file the tester still runs; it just keeps the results on the PC.
-- **Pull requests:** to compare one with main, contributors use the bench kit itself (`tools\bench-kit\README.md`),
-  not this tester.
+- **Pull requests:** the tester's option 2 builds and compares any pull request whose current commit has a
+  `testcall-ok <commit>` comment or review from a login in `$staffLogins` (`tester.ps1`: TrustNo1, Jesper-A).
+  `portable_msvc.py` gets Microsoft's compiler without the Visual Studio installer. Contributors can still use the
+  bench kit itself (`tools\bench-kit\README.md`).
