@@ -163,18 +163,32 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The user owns no durables: their licences are not valid.
+/// Whether the player owns the add-on (durable) with this Store ID: the one
+/// place that decides it, so a real check can be added here later without
+/// touching the store table.
+///
+/// Today nothing on the PC can show ownership. The add-on data comes with
+/// every copy of the title, the console's licence belongs to its account,
+/// and there is no service to ask. So no durable is owned, and nothing is
+/// unlocked until a check exists that tells a buyer from everyone else
+/// (staff, 2026-12-06: a hard-coded list or a marker file anyone can make
+/// would unlock paid add-ons for all players).
+fn owns_durable(store_id: &str) -> bool {
+    let _ = store_id;
+    false
+}
+
+/// A durable's licence is valid only when [`owns_durable`] says so.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "durable not owned"
-    );
-    license_for(false, block)
+    let id = text(store_id).map(|s| s.to_string()).unwrap_or_default();
+    let owned = owns_durable(&id);
+    tracing::debug!(store_id = id.as_str(), owned, "durable licence");
+    license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
@@ -570,6 +584,14 @@ mod tests {
     #[test]
     fn the_store_table_has_room_after_its_last_method() {
         crate::modules::xgameruntime::assert_room(&super::VTABLE, 84);
+    }
+
+    /// No add-on counts as owned until a real ownership check exists.
+    #[test]
+    fn no_durable_is_owned_without_a_real_check() {
+        for id in ["", "9DUMMY", "9ZZZZZZZZZZZ"] {
+            assert!(!owns_durable(id), "{id}");
+        }
     }
 
     fn block() -> AsyncBlock {
