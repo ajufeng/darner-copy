@@ -39,6 +39,9 @@ mod round16;
 #[path = "lower/amd.rs"]
 pub(super) mod amd;
 mod memory;
+/// larp's typed buffer tests (normalized quotients, d16 data of integer views).
+#[cfg(test)]
+mod buffer_tests;
 pub(super) mod pair;
 
 mod minmax;
@@ -246,10 +249,10 @@ fn lower_with(parts: &Parts, counted: bool, knee: Option<f32>, plan: rayquery::P
 }
 
 const TWO_PI: f32 = std::f32::consts::TAU;
-/// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 /// The size of a page of title memory: each has its own copy (`shader.rs` `SLOT_MEMORY`).
 const MEMORY_PAGE_BYTES: u32 = 1 << 16;
 
+/// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
 
 /// `DARNER_MESH_COUNTS=exact` (off by default): a mesh program whose thread 0 requests the
