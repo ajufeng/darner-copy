@@ -106,19 +106,6 @@ function Set-Kit($cfg) {
 }
 
 # ---- 4. runs ---------------------------------------------------------------------------------------------------------
-# The kit copy outside the repository (the kit refuses to run inside it), configured for this round.
-function Set-Kit($cfg, [string]$repo, [string]$prTree) {
-    $kit = Join-Path $cfg.Home 'kit'
-    & robocopy (Join-Path $repo 'tools\bench-kit') $kit /E /NFL /NDL /NJH /NJS /NP /XD tester | Out-Null
-    if ($LASTEXITCODE -ge 8) { Stop-Tester 'could not copy the bench kit' }
-    [ordered]@{
-        GameExe = $cfg.GameExe; LayerDir = $repo; CacheDir = (Join-Path $cfg.Home 'cache-main'); Python = $script:py
-        ResultsDir = 'results'; SaveBackupDir = 'save-backups'; Res = '1440'; Dlss = 'off'; FrameGen = 0; LayerSettings = @()
-        AltLayerDir = $(if ($prTree) { $prTree } else { '' }); AltCacheDir = $(if ($prTree) { Join-Path $cfg.Home 'cache-pr' } else { '' })
-    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $kit 'kit-config.json') -Encoding utf8
-    return $kit
-}
-
 function Get-Live($cfg) { [IO.Path]::Combine($env:LOCALAPPDATA, 'darner\data\7952987A\saves') }
 
 # Background load while a run goes: every 5 s, CPU and GPU use and RAM of everything EXCEPT the title and Darner.
