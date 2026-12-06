@@ -1797,7 +1797,7 @@ fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader
     };
     // A lane that an EXEC branch takes elsewhere per lane (`v_cmpx`, then `s_cbranch_execz` to
     // the end) is gone for the rest of the host's program; a console wave that sets EXEC to
-    // every lane again (`s_or_saveexec_b64 s[0:1], -1` before a wave OR, `CS_HairTileClassify`)
+    // every lane again (`s_or_saveexec_b64 s[0:1], -1` before a wave OR, as a tile classifier does)
     // runs it on and reads it (`v_readlane_b32 s4, v2, 0`): such a program takes its EXEC
     // branches wave-wide. So does one whose lanes would decide them on conditions over both
     // halves' compares too large to follow.

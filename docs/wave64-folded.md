@@ -173,8 +173,8 @@ text.
 ## Fixes from the beard (2026-11-28)
 
 The boat man's beard and the interviewer's curly hair came out in rectangular patches with
-folding on, whole with it off. Leaving `CS_HairTileClassify` (`bfad8c6743ac5977`) out of
-folding (`DARNER_WAVE_FOLDED_SKIP=CS_HairTileClassify`) made the beard whole: the folded form
+folding on, whole with it off. Leaving the hair tile classifier (a compute program) out of
+folding (by naming it in `DARNER_WAVE_FOLDED_SKIP`) made the beard whole: the folded form
 of that program classified the hair tiles wrongly. Two faults, both general:
 
 - **A copy writing what the other copy reads.** `v_cmp_eq_i32 s[0:1], s0, v0` (the pick of the
