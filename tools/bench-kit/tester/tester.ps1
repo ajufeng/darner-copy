@@ -273,7 +273,16 @@ function Get-Drives($cfg) {
         if ($i.health -and $i.health -ne 'Healthy') { Say "Note: Windows reports the $($d[0]) drive as '$($i.health)'. Back up your files; results from this PC may be slower." Yellow }
         if ($i.media -eq 'HDD') { Say "Note: the $($d[0]) drive is a hard disk. Darner streams a lot from disk, so expect stutter; an SSD helps a lot." Yellow }
     }
-    [ordered]@{ title = $game; work = $work }
+    # Page file(s) (arcane/Carlton, 2026-12-06): which drive, size and peak use since boot; drive letters only.
+    $tl = ([IO.Path]::GetPathRoot($gameDir)).Substring(0, 1).ToUpper()
+    $pf = @(Get-CimInstance Win32_PageFileUsage -ErrorAction SilentlyContinue | ForEach-Object {
+        $l = "$($_.Name)".Substring(0, 1).ToUpper()
+        $info = Get-DriveInfo "$($l):\"
+        [ordered]@{ drive_is = $(if ($l -eq $tl) { 'title drive' } else { 'other drive' }); media = $info.media; bus = $info.bus
+            size_mb = [int]$_.AllocatedBaseSize; peak_mb = [int]$_.PeakUsage }
+    })
+    if (-not $pf.Count) { Say 'Note: this PC has no page file. Darner needs a lot of memory; Windows may close it when RAM runs out.' Yellow }
+    [ordered]@{ title = $game; work = $work; pagefile = $pf }
 }
 function Format-Drive($d, [string]$what) {
     if (-not $d) { return 'unknown' }
@@ -366,6 +375,8 @@ function Show-Result($files) {
     if ($r.hardware.drives) {
         Say "Title drive: $(Format-Drive $r.hardware.drives.title 'read')"
         Say "Work drive:  $(Format-Drive $r.hardware.drives.work 'write')"
+        $pfs = @($r.hardware.drives.pagefile)
+        Say ("Page file:   " + $(if ($pfs.Count -and $pfs[0]) { ($pfs | ForEach-Object { "$($_.media) $($_.bus) ($($_.drive_is)), $($_.size_mb) MB, peak use $($_.peak_mb) MB" }) -join '; ' } else { 'none' }))
     }
     foreach ($run in $r.runs) {
         $sc = $run.score
