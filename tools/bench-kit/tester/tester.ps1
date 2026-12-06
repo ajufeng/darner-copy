@@ -289,6 +289,17 @@ function Hide-Personal([string]$text) {
     return $text
 }
 
+# The card Darner actually ran on (owner, 2026-12-06: PCs with several GPUs listed them all). Darner logs it at start:
+# "darner_gpu::host: host device on ... adapter=NVIDIA GeForce RTX 5070 own_memory_mb=...". The last run's line wins.
+function Get-UsedGpu($runs) {
+    $used = $null
+    foreach ($run in $runs) { foreach ($l in $run.Logs) {
+        $m = Select-String -LiteralPath $l -Pattern 'darner_gpu::host:.*\badapter=(.+?)\s+own_memory_mb=' -ErrorAction SilentlyContinue | Select-Object -Last 1
+        if ($m) { $used = $m.Matches[0].Groups[1].Value.Trim() }
+    } }
+    return $used
+}
+
 function Write-Result($cfg, $shipped, $runs) {
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $dir = Join-Path $cfg.Home 'results'
@@ -300,7 +311,7 @@ function Write-Result($cfg, $shipped, $runs) {
         main = [ordered]@{ commit = $shipped.Commit; build = $shipped.Version }
         pr = $null
         settings = [ordered]@{ resolution = '1440'; dlss = 'off'; frame_gen = 0; route = 'cam-city'; save = 'bench-base'; note = 'ray tracing and other F1 menu choices as saved on this PC' }
-        hardware = $(($h = Get-Hardware); $h['drives'] = $script:drives; $h)
+        hardware = $(($h = Get-Hardware); $h['gpu_used'] = (Get-UsedGpu $runs); $h['drives'] = $script:drives; $h)
         runs = @($runs | ForEach-Object -Begin { $i = 0 } -Process {
             $i++; [ordered]@{ n = $i; side = 'main'; exit = $_.Exit; compared = ($i -eq $runs.Count); score = $_.Report; background = $_.Background; parts = @($_.Rows | ForEach-Object { & $keep $_ }) } })
     }
@@ -348,7 +359,9 @@ function Show-Result($files) {
     Say ''
     Say '==== Result ====' Green
     Say "Tested: Darner $($r.main.build)"
-    Say ("GPU: " + (($r.hardware.gpus | ForEach-Object { "$($_.name) (driver $($_.driver))" }) -join ', '))
+    $shown = @($r.hardware.gpus | Where-Object { -not $r.hardware.gpu_used -or $_.name -eq $r.hardware.gpu_used })
+    if (-not $shown.Count) { $shown = @($r.hardware.gpus) }
+    Say ("GPU: " + (($shown | ForEach-Object { "$($_.name) (driver $($_.driver))" }) -join ', '))
     Say "CPU: $($r.hardware.cpu), $($r.hardware.cores) cores; RAM: $($r.hardware.ram_gb) GB; $($r.hardware.windows)"
     if ($r.hardware.drives) {
         Say "Title drive: $(Format-Drive $r.hardware.drives.title 'read')"
