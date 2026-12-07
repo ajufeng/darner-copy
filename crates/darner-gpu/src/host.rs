@@ -20771,6 +20771,42 @@ fn countdown_says(said: u64, left: u64) -> bool {
 }
 
 #[cfg(test)]
+mod headline_tests {
+    use super::*;
+
+    #[test]
+    fn the_logged_line_is_of_every_second_since_the_last_and_not_the_last_alone() {
+        // Four seconds in the world at ~31.5 ms and 8,000 draws, then one
+        // second of 59 frames and 2 draws (a load screen).
+        let mut h = Headline::default();
+        let mut world = [0.0; HEADLINE_FIGURES];
+        world[0] = 5.0;
+        world[8] = 8000.0;
+        for _ in 0..4 {
+            h.add(1.0, 32.0, world);
+        }
+        let mut load = [0.0; HEADLINE_FIGURES];
+        load[0] = 3.0;
+        load[8] = 2.0;
+        h.add(1.0, 59.0, load);
+        let (fps, ms, figures) = h.figures();
+        assert!((fps - 187.0 / 5.0).abs() < 1e-9);
+        assert!((ms - 5000.0 / 187.0).abs() < 1e-9);
+        // Draws a frame weighted by frames.
+        assert!((figures[8] - (4.0 * 32.0 * 8000.0 + 59.0 * 2.0) / 187.0).abs() < 1e-9);
+        assert!((figures[0] - (4.0 * 32.0 * 5.0 + 59.0 * 3.0) / 187.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_line_with_no_seconds_divides_by_nothing() {
+        let mut h = Headline::default();
+        assert_eq!(h.figures().0, 0.0);
+        h.add(1.0, 60.0, [0.0; HEADLINE_FIGURES]);
+        assert!((h.figures().0 - 60.0).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
 mod countdown_tests {
     use super::countdown_says;
 
@@ -20801,6 +20837,46 @@ mod countdown_tests {
     }
 }
 
+/// The figures of the logged frame-rate line, summed over every second since
+/// it was last logged ([`Meter::frame`]): each second adds its totals, so the
+/// line is of all those seconds and not of the last one alone (a load or menu
+/// second at the end made a whole in-world window read "2 draws/frame").
+/// Ported from larp (larpcity) `3990964` (#2039); the caption and overlay
+/// keep the per-second values.
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct Headline {
+    secs: f64,
+    frames: f64,
+    /// Per [`HEADLINE_FIGURES`]: the totals.
+    sums: [f64; HEADLINE_FIGURES],
+}
+
+/// The per-frame figures of the line, in order: ms preparing, ms waiting for
+/// the GPU, ms of copies and their MB, ms of texture refreshes and their MB,
+/// ms copying back and its MB, draws, draws dropped, indirect executions, and
+/// draws left out on purpose.
+const HEADLINE_FIGURES: usize = 12;
+
+impl Headline {
+    /// A second `secs` long of `frames` frames, with these per-frame figures.
+    fn add(&mut self, secs: f64, frames: f64, per_frame: [f64; HEADLINE_FIGURES]) {
+        self.secs += secs;
+        self.frames += frames;
+        for (sum, figure) in self.sums.iter_mut().zip(per_frame) {
+            *sum += figure * frames;
+        }
+    }
+
+    /// Over all its seconds: frames a second, ms a frame, the per-frame
+    /// figures.
+    fn figures(&self) -> (f64, f64, [f64; HEADLINE_FIGURES]) {
+        let frames = self.frames.max(1.0);
+        let fps = if self.secs > 0.0 { self.frames / self.secs } else { 0.0 };
+        let ms = self.secs * 1000.0 / frames;
+        (fps, ms, self.sums.map(|sum| sum / frames))
+    }
+}
+
 struct Meter {
     frame_log: Option<frame_log::FrameLog>,
     since: std::time::Instant,
@@ -20809,6 +20885,8 @@ struct Meter {
     /// counters only that line takes are divided by. `frames` is the last
     /// second's. Ported from larp (larpcity), commit 646ff2e.
     line_frames: u64,
+    /// The logged line's figures since it was last logged.
+    headline: Headline,
     /// Every presented frame's length since the last long `frame times` line (diagnostics: for
     /// the percentiles of `scripts\bench.ps1`), taken from [`Meter::intervals`].
     #[cfg(feature = "diagnostics")]
@@ -20907,6 +20985,7 @@ impl Meter {
             since: now,
             frames: 0,
             line_frames: 0,
+            headline: Headline::default(),
             #[cfg(feature = "diagnostics")]
             each: FrameTimes::default(),
             drawn: crate::draw::drawn(),
@@ -21073,6 +21152,11 @@ impl Meter {
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
         let left_out = crate::pipeline::take_left_out() as f64 / frames;
+        self.headline.add(
+            elapsed.as_secs_f64(),
+            frames,
+            [cpu, gpu, copy_ms, copy_mb, texture_ms, texture_mb, back_ms, back_mb, draws, dropped, indirect, left_out],
+        );
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -21579,6 +21663,12 @@ impl Meter {
                 }
             }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
+            // Of every second since the last line, not the last one alone.
+            let (
+                fps,
+                ms,
+                [cpu, gpu, copy_ms, copy_mb, texture_ms, texture_mb, back_ms, back_mb, draws, dropped, indirect, left_out],
+            ) = std::mem::take(&mut self.headline).figures();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
