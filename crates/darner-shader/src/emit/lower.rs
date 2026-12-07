@@ -9566,8 +9566,9 @@ impl<'a> Lower<'a> {
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
                 // A waterfall loop's load at the first lane's offset reads
-                // each lane's own entry (see `resource::Waterfall`).
-                let per_lane = self.x.res.waterfall.loads.contains(load);
+                // each lane's own entry (see `resource::Waterfall`); so does
+                // one at an offset a lifted body made the lane's own.
+                let per_lane = self.x.res.waterfall.loads.contains(load) || self.rq.own_lane_loads.contains(load);
                 let mark_key = (!sampler).then(|| self.loaded_mark_key(*load, *first));
                 let h = self.source_heap_handle(src, index, sampler, per_lane, props, mark_key);
                 self.handles.insert(key, h);
@@ -11381,6 +11382,15 @@ impl<'a> Lower<'a> {
                     .is_some_and(|w| self.x.res.waterfall.reads.contains(&w.1)) =>
             {
                 // A waterfall loop's read of a descriptor dword: the lane's own.
+                let a = s(self, 0)?;
+                int(self, a)
+            }
+            "v_readfirstlane_b32"
+                if inst.writes.first().is_some_and(|w| self.rq.own_lane_reads.contains(&w.1)) =>
+            {
+                // In a lifted 32-bit walk's body, a read of what the candidate
+                // gives: uniform in the console's wave (one instance), the
+                // lane's own here (`rayquery::own_lane_values`).
                 let a = s(self, 0)?;
                 int(self, a)
             }

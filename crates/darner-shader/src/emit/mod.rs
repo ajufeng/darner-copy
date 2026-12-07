@@ -451,8 +451,11 @@ thread_local! {
 /// path entered through EXEC narrowed to the opaque test's negation lifted,
 /// the wave-wide form's accepted hit found past a branch it dropped, and a
 /// walk that tests opacity never made opaque wholesale (refused if its test is
-/// not read). `=0` emits the queries as before. Part of the translation: the
-/// shader cache keys on it.
+/// not read); in a 32-bit walk's body, first-lane reads of what the candidate
+/// gives (uniform in the console's wave, at one instance) taken as the lane's
+/// own, and descriptors loaded at an offset so made picked per lane. `=0`
+/// emits the queries as before. Part of the translation: the shader cache
+/// keys on it.
 pub fn hw_rt_lift_fixes() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_HW_RT_LIFT_FIXES.get() {

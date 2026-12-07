@@ -432,6 +432,12 @@ pub(super) struct Plan {
     pub merged_by_block: HashMap<usize, Vec<usize>>,
     /// Unique `(tlas_slot, table_root_slot, table_dword)` bindings to declare.
     pub tlas_bindings: Vec<(u8, u8, u32)>,
+    /// `v_readfirstlane_b32` results in 32-bit walks' bodies that are the
+    /// lane's own value ([`own_lane_values`]), by the value written.
+    pub own_lane_reads: HashSet<Value>,
+    /// Scalar loads in those bodies whose address is then the lane's own: a
+    /// descriptor they load is each lane's (a non-uniform heap index).
+    pub own_lane_loads: HashSet<Site>,
     /// Traversal loops found (`bvh64` sites, `bvh32` outer loops and lone
     /// sites) and lifted, for the counters ([`super::super::RayQueries`]).
     pub found: [u16; 2],
@@ -838,6 +844,8 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
 
     let ir = IrIndex::build(parts.p);
     let why = why_enabled();
+    #[cfg(test)]
+    TEST_OWN_LANE.set([0; 3]);
 
     // Collect all `image_bvh64_intersect_ray` and `image_bvh_intersect_ray` sites.
     let mut bvh64_sites: Vec<Site> = Vec::new();
@@ -1252,6 +1260,25 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
         for (site, val) in fin.dead_sites {
             plan.dead_sites.insert(site, val);
         }
+        // A 32-bit walk's body runs, in the console, with the whole wave at
+        // one instance, so its first-lane reads of what the candidate gives
+        // are uniform there; here the lanes are at different candidates.
+        if cand.is_bvh32
+            && let Some(cb) = &query.callback
+        {
+            #[cfg(test)]
+            TEST_OWN_LANE.with_borrow_mut(|n| {
+                let first = |&s: &Site| ir.inst(s).name() == "v_readfirstlane_b32";
+                let waterfall = |&s: &Site| ir.inst(s).writes.first().is_some_and(|w| parts.res.waterfall.reads.contains(&w.1));
+                n[0] += callback_sites(parts.p, cb).iter().filter(|s| first(s) && !waterfall(s)).count();
+            });
+            if super::super::hw_rt_lift_fixes() {
+                let getters = fin.attr_loads.iter().filter(|(_, a)| a.candidate).map(|(s, _)| *s);
+                let (reads, loads) = own_lane_values(&ir, &parts.res.waterfall.reads, cb, getters);
+                plan.own_lane_reads.extend(reads);
+                plan.own_lane_loads.extend(loads);
+            }
+        }
         for (site, mut al) in fin.attr_loads {
             al.source = AttrSource::Single(qidx);
             plan.attr_loads.insert(site, al);
@@ -1310,6 +1337,11 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
             .collect();
     });
     #[cfg(test)]
+    TEST_OWN_LANE.with_borrow_mut(|n| {
+        n[1] = plan.own_lane_reads.len();
+        n[2] = plan.own_lane_loads.len();
+    });
+    #[cfg(test)]
     TEST_BODIES.set(plan.query_list.iter().filter_map(|q| q.callback.as_ref()).fold([0; 2], |[m, c], cb| {
         match cb.commit_decision {
             CommitDecision::Mask { .. } => [m + 1, c + 1],
@@ -1339,6 +1371,14 @@ thread_local! {
     /// root view (`DARNER_HW_RT_POSITIONS=1` reads those from the pool).
     pub(in crate::emit) static TEST_TRI_VERTICES: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// This thread's last [`analyze`]: the first-lane reads in lifted 32-bit
+    /// bodies (outside waterfall loops), those taken as the lane's own
+    /// ([`Plan::own_lane_reads`]), and the scalar loads at an address so made.
+    pub(in crate::emit) static TEST_OWN_LANE: std::cell::RefCell<[usize; 3]> = const { std::cell::RefCell::new([0; 3]) };
 }
 
 #[cfg(test)]
@@ -1483,6 +1523,45 @@ pub(in crate::emit) fn test_opacity_forms(p: &Program, tri_dw12: Reg) -> (Option
         (p.inputs.iter().find(|i| i.1 == v).expect("an input").0, bits)
     });
     (branch, by_lane)
+}
+
+/// Tests: the whole of `p` (one block) as a body whose candidate instance
+/// is `instance` on entry: the scalar registers of its first-lane reads
+/// taken as the lane's own, and the names of the scalar loads at an address
+/// so made ([`own_lane_values`]).
+#[cfg(test)]
+pub(in crate::emit) fn test_own_lane(p: &Program, instance: Reg) -> (Vec<Reg>, Vec<&'static str>) {
+    let ir = IrIndex::build(p);
+    let inst = p.inputs.iter().find(|i| i.0 == instance).expect("the instance").1;
+    let zero = Value(u32::MAX);
+    let cb = Callback {
+        kind: CallbackKind::Inline { block: 0, start: 0, end: p.blocks[0].insts.len() },
+        cand_t: zero,
+        cand_inv_d: None,
+        cand_u: None,
+        cand_v: None,
+        cand_ff: None,
+        cand_tris: Vec::new(),
+        cand_insts: vec![inst],
+        cand_flags: Vec::new(),
+        committed_t_old: zero,
+        committed_tri_old: None,
+        committed_inst_old: None,
+        committed_u_old: None,
+        committed_v_old: None,
+        committed_ff_old: None,
+        commit_decision: CommitDecision::Always,
+        abort_on_commit: false,
+        prebound_lanes: Vec::new(),
+        prebound_mask_phis: Vec::new(),
+        dead_old_dsts: Vec::new(),
+        forwarded_in_loop_vals: Vec::new(),
+    };
+    let (reads, loads) = own_lane_values(&ir, &[], &cb, std::iter::empty());
+    let all = || p.blocks[0].insts.iter();
+    let regs = all().filter_map(|i| i.writes.first().filter(|w| reads.contains(&w.1)).map(|w| w.0)).collect();
+    let names = (0..p.blocks[0].insts.len()).filter(|&i| loads.contains(&(0, i))).map(|i| p.blocks[0].insts[i].name()).collect();
+    (regs, names)
 }
 
 struct SurvivingMeta {
@@ -4374,6 +4453,56 @@ fn lane_opacity_flags(ir: &IrIndex<'_>, cmp: &Inst, loop_blocks: &HashSet<usize>
         }
     }
     None
+}
+
+/// In the body `cb`, what is made of the candidate (its getters, the
+/// candidate attribute loads at `getters`, and what is computed from them),
+/// followed over the body until nothing new: the `v_readfirstlane_b32`
+/// results among it (outside waterfall loops, whose reads are the lane's own
+/// already), and the scalar loads whose address it is. EXEC is no carrier:
+/// a lane's mask is its own in any case.
+fn own_lane_values(
+    ir: &IrIndex<'_>,
+    waterfall: &[Value],
+    cb: &Callback,
+    getters: impl Iterator<Item = Site>,
+) -> (HashSet<Value>, HashSet<Site>) {
+    let mut made: HashSet<Value> = [Some(cb.cand_t), cb.cand_inv_d, cb.cand_u, cb.cand_v, cb.cand_ff]
+        .into_iter()
+        .flatten()
+        .chain(cb.cand_tris.iter().chain(&cb.cand_insts).chain(&cb.cand_flags).copied())
+        .collect();
+    for s in getters {
+        made.extend(ir.inst(s).writes.iter().map(|w| w.1));
+    }
+    let carrier = |r: Reg| !matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
+    let sites = callback_sites(ir.p, cb);
+    let (mut reads, mut loads) = (HashSet::new(), HashSet::new());
+    loop {
+        let before = made.len();
+        for &site in &sites {
+            let inst = ir.inst(site);
+            let read = |&(r, v): &(Reg, Value)| {
+                carrier(r) && made.contains(&v) && (r == Reg::Scc || is_explicit_read(inst, r))
+            };
+            if !inst.reads.iter().any(read) {
+                continue;
+            }
+            let name = inst.name();
+            if name == "v_readfirstlane_b32"
+                && let Some(&(_, w)) = inst.writes.first()
+                && !waterfall.contains(&w)
+            {
+                reads.insert(w);
+            } else if name.starts_with("s_load_") || name.starts_with("s_buffer_load_") {
+                loads.insert(site);
+            }
+            made.extend(inst.writes.iter().filter(|w| carrier(w.0)).map(|w| w.1));
+        }
+        if made.len() == before {
+            return (reads, loads);
+        }
+    }
 }
 
 /// The atoms of `of` that hold one way in every lane where `b` holds: on
