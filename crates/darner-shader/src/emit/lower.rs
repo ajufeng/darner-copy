@@ -1277,8 +1277,10 @@ pub fn sampled_marks_on() -> bool {
 /// ([`super::hw_rt_triangles_only`], from `DARNER_HW_RT` and `DARNER_HW_RT_HOST`), and the
 /// AMD lowering switches as this host takes them ([`super::loop_exit`] bit 0,
 /// [`super::join_edges`] bit 1: their default follows the host's vendor, which the switches'
-/// names in the key do not see).
-pub fn host_settings() -> [u32; 7] {
+/// names in the key do not see), and whether the hardware's maximum and minimum take the host's
+/// FMax and FMin as they are ([`super::native_max_min`]: under `DARNER_NATIVE_MAX_MIN=auto` the
+/// card's own answer, which the switch's value in the key does not see).
+pub fn host_settings() -> [u32; 8] {
     [
         host_max_wave(),
         super::shader::view_heap_limit(),
@@ -1287,6 +1289,7 @@ pub fn host_settings() -> [u32; 7] {
         u32::from(super::shader::table_buffers()),
         u32::from(super::hw_rt_triangles_only()),
         u32::from(super::loop_exit()) | u32::from(super::join_edges()) << 1,
+        u32::from(super::native_max_min()),
     ]
 }
 

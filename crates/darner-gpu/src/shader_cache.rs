@@ -204,7 +204,8 @@ const KEYED: [&str; 78] = [
     "DARNER_META_HOIST",
     // (near-native legacy products of every program, `darner_shader::emit::native_legacy_bits`)
     "DARNER_NATIVE_LEGACY",
-    // (the host's FMax and FMin as they are, `darner_shader::emit::native_max_min`)
+    // (the host's FMax and FMin as they are, `darner_shader::emit::native_max_min`; under `auto`
+    // the card's answer, `crate::maxmin`, is in `host_settings` too)
     "DARNER_NATIVE_MAX_MIN",
 ];
 
@@ -216,6 +217,10 @@ fn build() -> [u8; 32] {
     // The view heap's null slot differs by host GPU: a translation cached
     // without the clamp must not be served (`host_settings` below).
     crate::descriptor::host::probe_view_limit();
+    // So does whether the card's FMax and FMin order the zeros as the console
+    // (`DARNER_NATIVE_MAX_MIN=auto`; its answer is in `host_settings` too).
+    #[cfg(windows)]
+    crate::maxmin::probe();
     static FIXED: OnceLock<Vec<u8>> = OnceLock::new();
     let fixed = FIXED.get_or_init(|| {
         let limit = darner_shader::emit::loop_limit();

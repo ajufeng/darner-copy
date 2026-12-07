@@ -224,6 +224,9 @@ pub mod hwrt;
 mod indirect;
 #[cfg(windows)]
 mod hlsl;
+/// The card's FMax and FMin against the console's order of the zeros (`DARNER_NATIVE_MAX_MIN=auto`).
+#[cfg(windows)]
+mod maxmin;
 mod mesh_rest;
 #[cfg(windows)]
 mod mesh_prepass;

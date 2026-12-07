@@ -323,6 +323,8 @@ fn translate(
     use darner_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
+    // (and the card's order of the zeros in FMax and FMin, `DARNER_NATIVE_MAX_MIN=auto`)
+    crate::maxmin::probe();
     let c = Container::parse(container).map_err(|e| e.to_string())?;
     let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
         Some(part) => darner_shader::native_programs(part.data).map_err(|e| e.to_string())?,

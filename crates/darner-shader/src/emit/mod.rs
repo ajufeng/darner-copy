@@ -1030,14 +1030,62 @@ pub fn native_legacy_bits() -> u32 {
 /// orders -0 below +0 ([`rdna::MAX_MIN`] on any host). Exact on a card whose FMax and FMin
 /// already order the zeros so: an RTX 5080 does (`max(+0, -0)`, `max(-0, +0)` +0, `min` of
 /// them -0, inputs read from a constant buffer; `scarlett-results/native-20261207/probe`); a
-/// card that does not would give either zero. Part of the translation (the shader cache's key).
+/// card that does not would give either zero. `DARNER_NATIVE_MAX_MIN=auto`: on only where the
+/// host's probe at the start saw the card order them so ([`set_native_max_min_probed`]; the
+/// probe is `darner-gpu`'s `maxmin.rs`). Part of the translation: the switch is in the shader
+/// cache's key by value, and the answer this gives in [`host_settings`].
 pub fn native_max_min() -> bool {
     #[cfg(test)]
     if let Some(on) = NATIVE_MAX_MIN_TEST.with(std::cell::Cell::get) {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DARNER_NATIVE_MAX_MIN").is_ok_and(|v| v.trim() == "1"))
+    native_max_min_for(native_max_min_asked(), NATIVE_MAX_MIN_PROBED.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// What `DARNER_NATIVE_MAX_MIN` asks for ([`native_max_min`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeMaxMin {
+    /// Unset, `0` or anything else: the code that orders -0 below +0.
+    Off,
+    /// `1`: the host's FMax and FMin as they are, whatever the card.
+    On,
+    /// `auto`: as `1` where the host's probe passed, as unset elsewhere.
+    Auto,
+}
+
+/// [`NativeMaxMin`] from the switch's value, read once.
+pub fn native_max_min_asked() -> NativeMaxMin {
+    static ASKED: std::sync::OnceLock<NativeMaxMin> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| parse_native_max_min(std::env::var("DARNER_NATIVE_MAX_MIN").ok().as_deref()))
+}
+
+/// `DARNER_NATIVE_MAX_MIN`'s value. Pure, for testing.
+fn parse_native_max_min(value: Option<&str>) -> NativeMaxMin {
+    match value.map(str::trim) {
+        Some("1") => NativeMaxMin::On,
+        Some(v) if v.eq_ignore_ascii_case("auto") => NativeMaxMin::Auto,
+        _ => NativeMaxMin::Off,
+    }
+}
+
+/// Whether the native form is taken, from what is asked and the probe's answer. Pure, for
+/// testing.
+fn native_max_min_for(asked: NativeMaxMin, probed: bool) -> bool {
+    match asked {
+        NativeMaxMin::On => true,
+        NativeMaxMin::Auto => probed,
+        NativeMaxMin::Off => false,
+    }
+}
+
+/// The host probe's answer: the card's FMax and FMin order the zeros as the console.
+static NATIVE_MAX_MIN_PROBED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator what the host's probe found of the card's FMax and FMin (`yes`: they
+/// order -0 below +0 as the console's do), before any shader is translated. Read only under
+/// `DARNER_NATIVE_MAX_MIN=auto`; never told, the answer is no.
+pub fn set_native_max_min_probed(yes: bool) {
+    NATIVE_MAX_MIN_PROBED.store(yes, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -3298,6 +3346,32 @@ mod tests {
         assert_eq!(parse_program_loop_limits(None), []);
         // The default names no program (CS_ShadowTileBalanceRTCost's cap is off).
         assert_eq!(parse_program_loop_limits(Some(super::PROGRAM_LOOP_LIMITS_BY_DEFAULT)), []);
+    }
+
+    /// `DARNER_NATIVE_MAX_MIN`: `1` takes the native form on any card, `auto` only where the
+    /// probe passed, anything else never.
+    #[test]
+    fn the_native_max_min_switch_takes_the_probes_answer_only_when_auto() {
+        use super::{NativeMaxMin, native_max_min_for, parse_native_max_min};
+        assert_eq!(parse_native_max_min(Some("1")), NativeMaxMin::On);
+        assert_eq!(parse_native_max_min(Some(" auto ")), NativeMaxMin::Auto);
+        assert_eq!(parse_native_max_min(Some("AUTO")), NativeMaxMin::Auto);
+        for off in [None, Some(""), Some("0"), Some("yes"), Some("2")] {
+            assert_eq!(parse_native_max_min(off), NativeMaxMin::Off, "{off:?}");
+        }
+        for probed in [false, true] {
+            assert!(native_max_min_for(NativeMaxMin::On, probed));
+            assert!(!native_max_min_for(NativeMaxMin::Off, probed));
+            assert_eq!(native_max_min_for(NativeMaxMin::Auto, probed), probed);
+        }
+    }
+
+    /// The form of the hardware's maximum and minimum is in the shader cache's key
+    /// ([`super::host_settings`]): under `auto` the switch's value alone does not say it.
+    #[test]
+    fn the_native_max_min_answer_is_in_the_host_settings() {
+        assert_eq!(super::with_native_max_min(false, super::host_settings)[7], 0);
+        assert_eq!(super::with_native_max_min(true, super::host_settings)[7], 1);
     }
     use super::container::SigElement;
     use super::shader::Shader;
