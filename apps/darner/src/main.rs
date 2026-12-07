@@ -493,7 +493,7 @@ enum Command {
         #[arg(long, default_value_t = 2048)]
         mb: u32,
         /// Delete the profile this made instead.
-        #[arg(long, conflicts_with = "status")]
+        #[arg(long, conflicts_with_all = ["status", "mb", "exes"])]
         remove: bool,
         /// Only show what the driver applies now (no administrator needed).
         #[arg(long)]
@@ -1410,6 +1410,21 @@ mod tests {
         use clap::Parser;
 
         assert!(super::Cli::try_parse_from(["darner", "preload", "--used", "--all"]).is_err());
+    }
+
+    /// Ported from larpcity/larp `ed6faf1` (#2048): removing the profile with
+    /// install or executable arguments is refused, the plain forms are not.
+    #[cfg(windows)]
+    #[test]
+    fn nv_profile_remove_rejects_install_and_executable_arguments() {
+        use clap::Parser;
+
+        for args in [["--mb", "1024"], ["--exe", "other.exe"]] {
+            let parsed = super::Cli::try_parse_from(["darner", "nv-profile", "--remove", args[0], args[1]]);
+            assert_eq!(parsed.err().unwrap().kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+        assert!(super::Cli::try_parse_from(["darner", "nv-profile", "--remove"]).is_ok());
+        assert!(super::Cli::try_parse_from(["darner", "nv-profile", "--mb", "1024", "--exe", "other.exe"]).is_ok());
     }
 
 }
