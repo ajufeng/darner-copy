@@ -225,6 +225,11 @@ const SETTINGS: &[(&str, &str)] = &[
     // 19.76-20.01 against `o1-base-*` 20.14-20.51, 2026-12-07), list CPU unchanged; taking
     // every mesh program (`=1`) gains nothing. `DARNER_MESH_PREPASS=0` leaves it out.
     ("DARNER_MESH_PREPASS", "auto"),
+    // The card meter times only the pre-pass's probes in play, not every list
+    // (two timestamps and a resolve a list cost the frame +0.8 to +2.4 ms
+    // in-run, `cm-ab`, `cm-ab-2`, 2026-12-08). `DARNER_CARD_METER=1` times
+    // every list again (measuring runs: the card's time per frame).
+    ("DARNER_CARD_METER", "probes"),
     // Pipelines the title makes are written down, for `darner warm`
     ("DARNER_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators

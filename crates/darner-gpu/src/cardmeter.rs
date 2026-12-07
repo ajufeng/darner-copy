@@ -273,6 +273,18 @@ pub(crate) fn on() -> bool {
     crate::toggled!("DARNER_CARD_METER")
 }
 
+/// `DARNER_CARD_METER=probes` (the launcher's default for play): only the
+/// mesh pre-pass's probes (`Kind::Probe`, what `DARNER_MESH_PREPASS=auto`
+/// decides by) and, with [`times`], the stretches of ours are timed; no
+/// title list, sync or compare list is. Timing every list (two timestamps
+/// and a resolve a list, ~300 lists a frame) cost the frame +0.8 to +2.4 ms
+/// in-run at native 1440p (`cm-ab`, `cm-ab-2`, 2026-12-08), so the card's
+/// time per frame is left to measuring runs (`DARNER_CARD_METER=1`).
+fn probes_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_CARD_METER").is_ok_and(|v| v.trim() == "probes"))
+}
+
 /// Whether [`collect`] reads pairs while lists are not timed: when
 /// `DARNER_AB` turns the meter on and off, so that a phase's pairs are read
 /// in the next one.
@@ -425,7 +437,7 @@ pub(crate) fn line(frames: f64) {
 
 /// A list of `kind` begins here: the first timestamp of a pair.
 pub(crate) fn begin(list: &ID3D12GraphicsCommandList, kind: Kind) -> Span {
-    if !on() || matches!(kind, Kind::Own(_)) && !times() {
+    if !on() || matches!(kind, Kind::Own(_)) && !times() || probes_only() && !matches!(kind, Kind::Probe(..) | Kind::Own(_)) {
         return Span::NONE;
     }
     let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
