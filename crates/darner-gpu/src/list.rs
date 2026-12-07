@@ -2697,6 +2697,9 @@ fn clear_uav(
             });
             return;
         };
+        // A write the title may wait on: without it a wait after the clear could be judged quiet
+        // and left out (`QUIET_WAITS`, on by default), as for the other clears.
+        with_state(this, |_, state| state.wrote());
         let resource = if resource.is_null() {
             viewed
         } else {
