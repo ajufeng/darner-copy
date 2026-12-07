@@ -110,6 +110,8 @@ mod uint_view_tests;
 #[cfg(all(test, windows))]
 mod tile_balance_tests;
 #[cfg(all(test, windows))]
+mod idle_tests;
+#[cfg(all(test, windows))]
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
@@ -1679,8 +1681,10 @@ fn emit_strict(
                 // Before the forms that cost group barriers (deep skips, wave-wide branches)
                 // and the approximate ones, the program folded: foliage flickered from an
                 // empty shader cache with folding off and those forms taken (v2026.11.29.02).
-                // `DARNER_WAVE_FOLDED=0` leaves this out.
-                if !crate::fold::enabled() && crate::fold::last_resort() && fold_named(c) {
+                // `DARNER_WAVE_FOLDED=0` leaves this out. The programs [`unfold_first`] names
+                // (`DARNER_UNFOLD_FIRST`) go on to the forms below first and are folded only as
+                // the last resort.
+                if !crate::fold::enabled() && crate::fold::last_resort() && fold_named(c) && !unfold_first(c) {
                     let r = folded(c, native, why);
                     if why {
                         match &r {
@@ -1712,6 +1716,7 @@ fn emit_strict(
                 // capped to 255 host VGPRs so >126-VGPR shaders do not spill to VRAM.
                 if crate::fold::enabled()
                     && fold_named(c)
+                    && !unfold_first(c)
                     && (crate::fold::fits_host_regs(native.vgprs) || fold_first(c))
                     && let Ok(shader) = try_fold()
                 {
@@ -2220,6 +2225,50 @@ thread_local! {
 fn pair_first_texts(set: Option<Vec<String>>) -> Vec<String> {
     match set {
         Some(t) if t == ["1"] => PAIR_FIRST_BY_DEFAULT.iter().map(|t| t.to_string()).collect(),
+        Some(t) if t == ["0"] => Vec::new(),
+        Some(t) => t,
+        None => Vec::new(),
+    }
+}
+
+/// The particle updates (`CS_UpdateParticles`, `CS_UpdateAttachMeshParticles`,
+/// `CS_UpdateSkinnedAttachMeshParticles`, the title, 1.0.2.1): groups of 64, one console
+/// wave, folded only for the wave's bounding box at the end (seven 64-lane min/max reductions
+/// read by lane 0, `v_readlane_b32 s, v, 32`, and an LDS count) and the particle allocation.
+/// Folded, each group is one host wave of 144-152 VGPRs running both halves' instructions in
+/// turn from twice the code (140-160 KB): with 14-22 groups a dispatch (trace
+/// `ngfx-20261207b`, `564b92e2a8ea51ea`: 63.8 us, 14 groups, 1 % SM busy, 39 % of its samples
+/// waiting for instructions) the dispatch is one wave's latency end to end. The wave-wide
+/// branches for single-wave groups (`WidenMode::SafeSingleWave`) take them with 25-35 group
+/// barriers, none inside a loop, and half the code: two host waves of half the work each.
+/// (`CS_UpdateSkinnedAttachMeshTreeParticles` puts 14 barriers inside loops there: not named.)
+const UNFOLD_FIRST_BY_DEFAULT: &[&str] =
+    &["CS_UpdateParticles", "CS_UpdateAttachMeshParticles", "CS_UpdateSkinnedAttachMeshParticles"];
+
+/// Programs that are not folded before the wave-wide branches (`DARNER_UNFOLD_FIRST`): the
+/// exact forms after that place (deep skips, the wave-wide branches of a single-wave group)
+/// are tried first, and folding stays their last resort. `DARNER_UNFOLD_FIRST=1` names
+/// [`UNFOLD_FIRST_BY_DEFAULT`], `=<text>,...` the programs holding one of the texts; unset,
+/// `0` or empty: none (off). Part of the translation: the shader cache keys on it.
+fn unfold_first(c: &Container) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_UNFOLD_FIRST.get() {
+        return on && container_holds(c, &unfold_first_texts(Some(vec!["1".into()])));
+    }
+    static FIRST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let first = FIRST.get_or_init(|| unfold_first_texts(env_texts("DARNER_UNFOLD_FIRST")));
+    container_holds(c, first)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`unfold_first`] (on: the default programs), for its thread only.
+    pub(crate) static TEST_UNFOLD_FIRST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn unfold_first_texts(set: Option<Vec<String>>) -> Vec<String> {
+    match set {
+        Some(t) if t == ["1"] => UNFOLD_FIRST_BY_DEFAULT.iter().map(|t| t.to_string()).collect(),
         Some(t) if t == ["0"] => Vec::new(),
         Some(t) => t,
         None => Vec::new(),
