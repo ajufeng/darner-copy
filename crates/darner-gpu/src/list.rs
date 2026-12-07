@@ -1732,6 +1732,7 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     if len == 0 {
         return;
     }
+    crate::overlap::copy(list, to as u64, from as u64, len as u64);
     let placed = list.place_copy(to as usize, from as usize, len);
     let late = !placed && crate::host::place::late_size_copy(to as usize, from as usize, len);
     if placed {
@@ -2038,6 +2039,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             }
             ensure_state(list, dst, COPY_DEST);
             ensure_state(list, src, COPY_SOURCE);
+            // (Every subresource: a whole write of the destination.)
+            crate::overlap::work(list, crate::overlap::Work::Copy, None);
+            crate::overlap::whole(list, dst);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
@@ -2166,6 +2170,7 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
+        crate::overlap::work(list, crate::overlap::Work::Copy, None);
         #[cfg(feature = "diagnostics")]
         let mut laps = CopyLaps::new();
         let Some(to) = crate::resource::host_resource(dst.resource) else {
@@ -2728,6 +2733,7 @@ extern "system" fn clear_rtv(
                 list.list.ClearRenderTargetView(rtv, color, rects);
             }
         }
+        crate::overlap::work(list, crate::overlap::Work::ClearTarget, None);
         list.target_written(record.resource);
     }
     #[cfg(not(windows))]
@@ -2792,6 +2798,7 @@ extern "system" fn clear_dsv(
                     .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags), depth, stencil, rects)
             };
         }
+        crate::overlap::work(list, crate::overlap::Work::ClearTarget, None);
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
@@ -3025,6 +3032,10 @@ pub(crate) fn clear_uav_on_host(
                 .ClearUnorderedAccessViewFloat(gpu, cpu, &texture, &values, rects),
         }
     }
+    crate::overlap::work(list, crate::overlap::Work::ClearUav, None);
+    if crate::overlap::on() && rects.is_empty() && crate::alias_rt::whole_one_level(&texture) {
+        crate::overlap::whole(list, resource);
+    }
     crate::external::output_written(resource);
     true
 }
@@ -3037,6 +3048,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && dst != 0
         && src != 0
     {
+        crate::overlap::copy(list, dst, src, len);
         let len = len as usize;
         if list.place_copy(dst as usize, src as usize, len) {
             with_state(this, |_, state| state.copied());
@@ -3994,12 +4006,39 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: Opt
     #[cfg(windows)]
     if crate::queue::cuts() {
         cut(this, wait);
+        // (The part the wait stands before.)
+        overlap_wait(this, address);
         return;
     }
     VALUE_WAITS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((this as usize, wait));
+    overlap_wait(this, address);
+}
+
+/// `DARNER_OVERLAP_CENSUS=1`: the list `this` records into now waits for
+/// the value at `address` (`crate::overlap`).
+fn overlap_wait(this: This, address: u64) {
+    #[cfg(windows)]
+    if crate::overlap::on()
+        && let Some(list) = host_quiet(this)
+    {
+        crate::overlap::wait(list, address);
+    }
+    #[cfg(not(windows))]
+    let _ = (this, address);
+}
+
+/// The host list a title list records into now, with nothing else done
+/// (no title call counted, no held mesh draws flushed): for counting only.
+#[cfg(windows)]
+fn host_quiet<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes one of our lists.
+    unsafe { (*this.cast::<List>()).host.as_ref() }
 }
 extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u32, mask: u32, _flags: u32) {
     wait_for(this, address, comparison, u64::from(reference), Some(mask));
@@ -4797,6 +4836,7 @@ pub(crate) fn barrier_groups_moved(
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    overlap_label(this, address);
     defer_write(this, address, Written::Value(u64::from(value)), 4);
     value_written(this, address, u64::from(value));
 }
@@ -4808,10 +4848,27 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
         SYSTEM_TIMESTAMP => Written::SystemTimestamp,
         _ => Written::Value(value),
     };
+    if matches!(what, Written::Value(_)) {
+        overlap_label(this, address);
+    }
     defer_write(this, address, what, 8);
     if let Written::Value(value) = what {
         value_written(this, address, value);
     }
+}
+
+/// `DARNER_OVERLAP_CENSUS=1`: the list `this` records into now writes a
+/// value at `address` at the bottom of the pipe (`crate::overlap`).
+fn overlap_label(this: This, address: u64) {
+    #[cfg(windows)]
+    if crate::overlap::on()
+        && address != 0
+        && let Some(list) = host_quiet(this)
+    {
+        crate::overlap::label(list, address);
+    }
+    #[cfg(not(windows))]
+    let _ = (this, address);
 }
 
 /// The title wrote a value at the bottom of the pipe (not a timestamp, not

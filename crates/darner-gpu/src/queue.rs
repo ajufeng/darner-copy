@@ -1472,6 +1472,8 @@ extern "system" fn present(
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(windows)]
     {
+        // `DARNER_OVERLAP_CENSUS=1`: a sampled pair that is all in is looked at.
+        crate::overlap::presented(frame);
         crate::streamline::simulation_end(frame as u32);
         crate::texture::ahead::presented();
         crate::stagetimes::frame();

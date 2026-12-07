@@ -1722,6 +1722,9 @@ pub(crate) fn simulation_end(frame: u32) {
 /// the line (`queue::behind`) runs a frame's submissions after the title has
 /// presented it, and they then took the next frame's id.
 pub(crate) fn render_submit_begin(frame: u64) {
+    // (Every title submission comes here first, on the thread that sends it:
+    // `DARNER_OVERLAP_CENSUS` files its lists under this frame.)
+    crate::overlap::title_frame(frame);
     if !pcl_active() {
         return;
     }

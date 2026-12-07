@@ -4291,6 +4291,12 @@ impl State {
         // The card meter's count of the pipeline's draws and dispatches
         // (`DARNER_CARD_METER_PIPELINES=1`).
         list.metered_command();
+        // `DARNER_OVERLAP_CENSUS=1`: a draw or dispatch, with its pipeline.
+        let census = crate::overlap::wants(list);
+        if census {
+            let work = if compute { crate::overlap::Work::Dispatch } else { crate::overlap::Work::Draw };
+            crate::overlap::work(list, work, Some(p.name.as_str()));
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("bind.heaps_root_pso", &mut mark);
         for stage in &p.stages {
@@ -4303,6 +4309,9 @@ impl State {
             let made = self.tables(list, &t.tables, compute, &p.stages);
             STORES.set(true);
             CARD_TABLE.set(false);
+            if census {
+                self.note_overlap(list, stage, t, compute);
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("bind.tables", &mut mark);
             if made.iter().any(|m| m.1 == u32::MAX) {
@@ -8323,6 +8332,78 @@ impl State {
                 pool_slots,
             });
         }
+    }
+
+    /// `DARNER_OVERLAP_CENSUS=1`: the title memory `stage` reads and writes
+    /// through the views it is bound with now (buffer views in its tables,
+    /// the title's root views), and what of it is not known: views it picks
+    /// by an index it computes, memory by address (`crate::overlap`). A view
+    /// of unordered access is a write when the program stores. Only counts:
+    /// reads the title's slots and the buffer registry.
+    /// shortcut: a root view has no size: a constant buffer's is taken as
+    /// 64 KiB, a shader resource or unordered one's as the rest of its title
+    /// buffer up to 1 MiB (64 KiB outside any).
+    fn note_overlap(&self, list: &HostList, stage: &crate::pipeline::host::Stage, t: &crate::pipeline::Translated, compute: bool) {
+        const CONSTANT_MOST: u64 = 64 << 10;
+        const ROOT_MOST: u64 = 1 << 20;
+        let mut ranges: Vec<(u64, u64, bool)> = Vec::new();
+        let mut unknown = 0u8;
+        let writes = t.stores;
+        for group in &t.tables.groups {
+            if !group.indexed.is_empty() {
+                unknown |= crate::overlap::PICK_READ;
+                if writes {
+                    unknown |= crate::overlap::PICK_WRITE;
+                }
+            }
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
+                continue;
+            };
+            if self.heap_of(table).is_none_or(|heap| heap.samplers()) {
+                continue;
+            }
+            for u in &group.entries {
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                let Some(view) = crate::descriptor::view(handle) else {
+                    continue;
+                };
+                let unordered = matches!(view, View::Unordered(..) | View::Placed(true, ..));
+                let range = match &view {
+                    View::Constant(at, size) => Some((*at, u64::from(*size))),
+                    View::Shader(r, None) | View::Unordered(r, _, None) => {
+                        crate::resource::buffer_bytes(*r as This).map(|(at, len)| (at as u64, len))
+                    }
+                    _ => crate::descriptor::host::buffer_range(&view),
+                };
+                if let Some((at, len)) = range {
+                    ranges.push((at, len, unordered && writes));
+                }
+            }
+        }
+        let roots = self.roots_ref(compute);
+        for (views, kind) in [(&stage.root_cbvs, 0), (&stage.root_srvs, 1), (&stage.root_uavs, 2)] {
+            for b in views {
+                // (Slots from 192 on are the layer's own.)
+                if b.slot >= 192 {
+                    continue;
+                }
+                let Some(&Root::View(at)) = roots.get(usize::from(b.slot)) else {
+                    continue;
+                };
+                let len = match kind {
+                    0 => CONSTANT_MOST,
+                    _ => crate::shadow::extent(at).map_or(CONSTANT_MOST, |(start, len)| (start + len).saturating_sub(at).min(ROOT_MOST)),
+                };
+                ranges.push((at, len, kind == 2 && writes));
+            }
+        }
+        if t.host.root_srvs.contains(&darner_shader::emit::SLOT_MEMORY) {
+            unknown |= crate::overlap::ADDR_READ;
+            if t.stores_by_address {
+                unknown |= crate::overlap::ADDR_WRITE;
+            }
+        }
+        crate::overlap::buffers(list, &ranges, unknown);
     }
 
     /// `DARNER_TABLE_BUFFERS=census`: what the entries of the tables of

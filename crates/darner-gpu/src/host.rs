@@ -3242,6 +3242,9 @@ pub(crate) struct HostList {
     pipeline_cmds: AtomicU32,
     /// What the list is, for the event around its content (`crate::marks`).
     mark_kind: crate::marks::ListKind,
+    /// `DARNER_OVERLAP_CENSUS=1`: what the recording uses, in sampled frames
+    /// (`crate::overlap`).
+    pub(crate) overlap: crate::overlap::Slot,
     /// With `DARNER_MARKS=1`: 0 no event open around the list's content, 1
     /// one is, 2 and its first pipeline is marked in it.
     marked: std::sync::atomic::AtomicU8,
@@ -10374,6 +10377,7 @@ impl Host {
                 pipeline_meter: AtomicU32::new(u32::MAX),
                 pipeline_cmds: AtomicU32::new(0),
                 mark_kind: kind,
+                overlap: crate::overlap::Slot::default(),
                 marked: std::sync::atomic::AtomicU8::new(marked),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -13787,6 +13791,42 @@ impl Host {
             kept
         };
         let compute_ask = (late && compute_queue::on()).then(|| compute_queue::Ask::new(two_queues::title(), kept(), runs));
+        // `DARNER_OVERLAP_CENSUS=1`: the title's lists of a sampled frame, with
+        // what their steps read and write and the layer's work and scratch
+        // with them (`crate::overlap`); counting only.
+        if crate::overlap::sampled_submission() {
+            let listed = runs
+                .iter()
+                .filter(|run| run.mark_kind == crate::marks::ListKind::Title)
+                .map(|run| {
+                    let (mut reads, mut writes) = (Vec::new(), Vec::new());
+                    for step in &run.deferred().copies {
+                        match step {
+                            Step::Refresh(_, at, len) => reads.push((*at as u64, (*at + *len) as u64)),
+                            Step::GpuWrite(_, at, len) | Step::GpuOwned(_, at, len) => {
+                                writes.push((*at as u64, (*at + *len) as u64));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut scratch = 0;
+                    if run.card_budget.get().is_some_and(Option::is_some) || run.budget.get().is_some_and(Option::is_some) {
+                        scratch |= crate::overlap::S_BUDGET;
+                    }
+                    if run.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                        scratch |= crate::overlap::S_ARGS;
+                    }
+                    if run.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 > 0 {
+                        scratch |= crate::overlap::S_BATCHES;
+                    }
+                    if run.has_twins.load(Ordering::Relaxed) {
+                        scratch |= crate::overlap::S_TWINS;
+                    }
+                    crate::overlap::Listed::new(crate::overlap::take(run), run.metered.load(Ordering::Relaxed), reads, writes, scratch)
+                })
+                .collect();
+            crate::overlap::submitted(this_submission, FINISHED.load(Ordering::Acquire), two_queues::title_kind(), kept(), listed);
+        }
         let q2_ask = (late && q2::overlap()).then(|| {
             let touches = q2::checking().then(|| q2::Touches::of(runs, &declared));
             q2::Ask::new(this_submission, compute_queue::Ask::new(two_queues::title(), kept(), runs), touches, q2_leads)
@@ -15346,6 +15386,7 @@ impl HostList {
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let aliased = copy.aliased_rt.is_some().then(|| copy.clone());
         let wanted = self.engine_state(legal_for(copy.flags(), wanted));
+        crate::overlap::texture(self, std::sync::Arc::as_ptr(&copy) as usize, wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let out = match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -15514,6 +15555,7 @@ impl HostList {
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = self.engine_state(legal_for(copy.flags(), wanted));
         self.changed_something();
+        crate::overlap::layer_texture(self, std::sync::Arc::as_ptr(copy) as usize, wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {

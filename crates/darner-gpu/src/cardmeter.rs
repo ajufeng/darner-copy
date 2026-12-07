@@ -1060,6 +1060,8 @@ pub(crate) fn collect() {
                 }
                 TOTALS[4].fetch_add(us, Relaxed);
                 TOTALS[5].fetch_add(1, Relaxed);
+                // `DARNER_OVERLAP_CENSUS=1`: a title list of a sampled frame's time.
+                crate::overlap::card_read(pair, us);
                 #[cfg(any(feature = "diagnostics", feature = "ab"))]
                 if let Some(by_phase) = by_phase.as_mut() {
                     by_phase.push((recorded, us));
