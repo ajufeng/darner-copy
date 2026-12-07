@@ -1286,11 +1286,17 @@ fn compute_cut(op: u64, w: &[u64], list: This) -> Option<crate::host::q2::Cut> {
             (!buffers).then_some(Cut::TextureCopy)
         }
         o if o == Plain::EXECUTE_INDIRECT as u64 => {
-            // Dispatches, with constants and root views at most.
+            // Dispatches, with constants and root views at most. The
+            // console's single-pass dispatch (type 105, the title's compute
+            // signatures) runs as a plain one (`crate::list::execute_indirect`);
+            // `DARNER_ASYNC_QUEUE_CUT_SINGLE=1` cuts it as before.
             const DISPATCH: u32 = 2;
+            const DISPATCH_SINGLE: u32 = 105;
             const ROOT: [u32; 4] = [5, 6, 7, 8];
+            let single = !crate::asked_for!("DARNER_ASYNC_QUEUE_CUT_SINGLE");
+            let dispatch = |kind: u32| kind == DISPATCH || (single && kind == DISPATCH_SINGLE);
             let of_dispatches = crate::signature::layout(first()).is_some_and(|(_, args)| {
-                args.iter().any(|a| a[0] == DISPATCH) && args.iter().all(|a| a[0] == DISPATCH || ROOT.contains(&a[0]))
+                args.iter().any(|a| dispatch(a[0])) && args.iter().all(|a| dispatch(a[0]) || ROOT.contains(&a[0]))
             });
             (!of_dispatches).then_some(Cut::Indirect)
         }

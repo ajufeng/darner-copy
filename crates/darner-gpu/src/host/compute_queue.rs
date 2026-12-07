@@ -66,9 +66,9 @@ pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var("DARNER_COMPUTE_QUEUE").is_ok_and(|v| v.trim() == "1");
-        // (`DARNER_ASYNC_QUEUE=serial` has a compute queue of its own, `super::q2`.)
-        if on && super::q2::serial() {
-            tracing::warn!("DARNER_COMPUTE_QUEUE=1 is left off: DARNER_ASYNC_QUEUE=serial has its own compute queue");
+        // (`DARNER_ASYNC_QUEUE=serial` and `=1` have a compute queue of their own, `super::q2`.)
+        if on && super::q2::on() {
+            tracing::warn!("DARNER_COMPUTE_QUEUE=1 is left off: DARNER_ASYNC_QUEUE has its own compute queue");
             return false;
         }
         if on {
@@ -160,6 +160,12 @@ impl Ask {
             kept,
             textures,
         }
+    }
+
+    /// The title queue's type, the `KEPT_` bits and the textures
+    /// (`DARNER_ASYNC_QUEUE=1`, `super::q2::Ask`).
+    pub(crate) fn into_parts(self) -> (Option<u32>, u8, Vec<usize>) {
+        (self.kind, self.kept, self.textures)
     }
 
     fn compute(&self) -> bool {
@@ -261,8 +267,9 @@ static ACTIVE: AtomicU64 = AtomicU64::new(0);
 
 /// Held from just before the layer puts something on the direct queue to
 /// just after ([`to_queue`]): counted in [`ACTIVE`], or with
-/// `DARNER_ASYNC_QUEUE=serial` the order of the two queues held
-/// (`super::q2::order_for`).
+/// `DARNER_ASYNC_QUEUE` the order of the two queues held
+/// (`super::q2::order_for`; with `=1` the direct queue waits for the
+/// compute queue first).
 pub(crate) struct Sending {
     counted: bool,
     _order: Option<std::sync::MutexGuard<'static, ()>>,

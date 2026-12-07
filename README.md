@@ -1403,7 +1403,7 @@ For logs and tests:
 
 | Setting | Values | Default | What it does |
 | --- | --- | --- | --- |
-| `DARNER_ASYNC_QUEUE` | plan | off (not set) | Only plans: logs how much of the game's work could go to a second (compute) queue beside the main one. Nothing runs differently; a real second queue is not built. |
+| `DARNER_ASYNC_QUEUE` | plan, serial, 1, check | off (not set) | `plan` only logs how much of the game's work could go to a second (compute) queue beside the main one. `serial` runs the game's compute lists on a compute queue in the old order (nothing overlaps). `1` lets that queue run beside the main one, the two waiting for each other only where something is shared; `check` also looks for work that may run at once and shares a texture or memory, and logs it. Both need `DARNER_THIN=1`; `DARNER_ASYNC_QUEUE_STAMPS=0` turns off the per-part card timing of `1`. |
 
 </details>
 

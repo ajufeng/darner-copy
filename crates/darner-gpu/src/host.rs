@@ -2557,7 +2557,7 @@ fn create() -> anyhow::Result<Host> {
         // The second direct queue for the title's compute queues
         // (`DARNER_COMPUTE_QUEUE=1`; nothing at all without it).
         compute_queue::init(&device, &queue);
-        // The compute queue of `DARNER_ASYNC_QUEUE=serial` (nothing without it).
+        // The compute queue of `DARNER_ASYNC_QUEUE=serial` or `=1` (nothing without it).
         q2::init(&device, &queue);
         let event = CreateEventW(None, false, false, None).context("CreateEventW")?;
         let rtvs: ID3D12DescriptorHeap = device
@@ -7286,6 +7286,9 @@ struct Handoff {
     preludes: Vec<(usize, PreludeJob)>,
     /// Where it may run (`DARNER_COMPUTE_QUEUE=1`; `None` without).
     compute: Option<compute_queue::Ask>,
+    /// What orders it against the other queue (`DARNER_ASYNC_QUEUE=1`;
+    /// `None` without).
+    q2: Option<q2::Ask>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -7592,7 +7595,27 @@ pub(crate) fn late_fence_known(fence: crate::object::This, value: u64) -> bool {
     if two_queues::on() {
         return false;
     }
-    line().line.iter().any(|item| matches!(item, Late::Signal(f, v) if f.as_this() == fence && *v >= value))
+    if !q2::overlap() {
+        return line().line.iter().any(|item| matches!(item, Late::Signal(f, v) if f.as_this() == fence && *v >= value));
+    }
+    // `DARNER_ASYNC_QUEUE=1`: the flights the signal stands behind (it
+    // may be any title queue's; none: being landed) come before the part
+    // behind the wait on the card too (I2, `q2`).
+    let line = line();
+    let mut flight = None;
+    for item in &line.line {
+        match item {
+            Late::Run(f) => flight = Some(f.number),
+            Late::Signal(f, v) if f.as_this() == fence && *v >= value => {
+                if let Some(by) = flight {
+                    q2::passed_through(by);
+                }
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Told when a flight joins [`LINE`] or it is poked.
@@ -8293,6 +8316,13 @@ pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
                 crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
                     if wait.holds_for(*v) {
                         LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
+                        // `DARNER_ASYNC_QUEUE=1`: the flight that writes it,
+                        // if it is not being landed (I2, `q2`).
+                        if q2::overlap()
+                            && let Some(by) = met_by(&line, wait)
+                        {
+                            q2::passed(by);
+                        }
                         return Some(true);
                     }
                 }
@@ -8315,8 +8345,12 @@ pub(crate) fn late_met_by(wait: &crate::list::ValueWait) -> Option<u64> {
     if !late() || wait.met() {
         return None;
     }
+    met_by(&line(), wait)
+}
+
+/// [`late_met_by`] with the line held.
+fn met_by(line: &Line, wait: &crate::list::ValueWait) -> Option<u64> {
     let (address, bytes) = wait.place();
-    let line = line();
     let mut flight = None;
     for item in &line.line {
         match item {
@@ -8629,6 +8663,9 @@ unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, conte
     if !fence_reached(completed, target) {
         fail(format_args!("{}", fence_short(context, completed, target)));
     }
+    // (`DARNER_ASYNC_QUEUE=1`: the host fence says nothing of submissions
+    // that ended on the compute queue; every caller passes the host fence.)
+    q2::wait_compute(target, event);
 }
 
 /// True once `darner-late-wait` ([`late_helper`]) has entered its wait loop
@@ -9057,7 +9094,7 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
-                // (With `DARNER_ASYNC_QUEUE=serial`, by each value's own queue.)
+                // (With `DARNER_ASYNC_QUEUE`, by each value's own queue.)
                 let completed = q2::completed_value(completed);
                 if completed == u64::MAX {
                     break Err(u64::MAX);
@@ -12340,9 +12377,10 @@ impl Host {
                     ask.kept |= compute_queue::KEPT_CARD;
                 }
                 compute_queue::send(&self.queue, &self.fence, h.fence, &h.lists, &cuts, Some(ask))
-            } else if q2::serial() {
-                // (`DARNER_ASYNC_QUEUE=serial`: compute lists on the compute queue, in order.)
-                q2::send(&self.queue, &self.fence, h.fence, &h.lists, &cuts)
+            } else if q2::on() {
+                // (`DARNER_ASYNC_QUEUE`: compute lists on the compute queue,
+                // in order, or with `=1` beside the direct queue.)
+                q2::send(&self.queue, &self.fence, h.fence, &h.lists, &cuts, h.q2.as_ref())
             } else {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([h.lists.len()]) {
@@ -12432,6 +12470,8 @@ impl Host {
                             #[cfg(feature = "diagnostics")]
                             let _card = crate::timeline::card_wait(Some(*submitted));
                             WaitForSingleObject(self.event, INFINITE);
+                            // (`DARNER_ASYNC_QUEUE=1`: and the compute queue's.)
+                            q2::wait_compute(*submitted, self.event);
                             stood(waiting);
                             working(true);
                         }
@@ -13426,8 +13466,9 @@ impl Host {
                 crate::cardmeter::mark_compute(runs.iter().map(|run| run.metered.load(Ordering::Relaxed)));
             }
         }
-        // `DARNER_COMPUTE_QUEUE=1`: what decides the queue its lists run on.
-        let compute_ask = (late && compute_queue::on()).then(|| {
+        // `DARNER_COMPUTE_QUEUE=1`: what decides the queue its lists run on;
+        // `DARNER_ASYNC_QUEUE=1`: what orders it against the other queue.
+        let kept = || {
             let mut kept = 0;
             if own.is_some() {
                 kept |= compute_queue::KEPT_STEPS;
@@ -13444,7 +13485,12 @@ impl Host {
             if hoisted_any {
                 kept |= compute_queue::KEPT_UPLOADS;
             }
-            compute_queue::Ask::new(two_queues::title(), kept, runs)
+            kept
+        };
+        let compute_ask = (late && compute_queue::on()).then(|| compute_queue::Ask::new(two_queues::title(), kept(), runs));
+        let q2_ask = (late && q2::overlap()).then(|| {
+            let touches = q2::checking().then(|| q2::Touches::of(runs, &declared));
+            q2::Ask::new(this_submission, compute_queue::Ask::new(two_queues::title(), kept(), runs), touches)
         });
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
@@ -13535,6 +13581,7 @@ impl Host {
                 twin_needed: crate::heap_twin::needed(runs),
                 preludes: late_preludes,
                 compute: compute_ask,
+                q2: q2_ask,
             };
             let sent = Sent {
                 number: this_submission,
@@ -13611,9 +13658,10 @@ impl Host {
                 if compute_ask.is_some() {
                     // (`DARNER_COMPUTE_QUEUE=1`: on the queue it decides.)
                     compute_queue::send(&self.queue, &self.fence, *submitted, &lists, &cuts, compute_ask.as_ref())
-                } else if q2::serial() {
-                    // (`DARNER_ASYNC_QUEUE=serial`: compute lists on the compute queue, in order.)
-                    q2::send(&self.queue, &self.fence, *submitted, &lists, &cuts)
+                } else if q2::on() {
+                    // (`DARNER_ASYNC_QUEUE`: compute lists on the compute
+                    // queue, in order, or with `=1` beside the direct queue.)
+                    q2::send(&self.queue, &self.fence, *submitted, &lists, &cuts, q2_ask.as_ref())
                 } else {
                     let mut from = 0;
                     for to in cuts.into_iter().chain([lists.len()]) {
@@ -13679,9 +13727,11 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                // (`DARNER_ASYNC_QUEUE=serial`: compute lists on the compute
-                // queue, in order, and the signal with them.)
-                let serial = q2::serial().then(|| q2::send(&self.queue, &self.fence, *submitted, group, &[]));
+                // (`DARNER_ASYNC_QUEUE`: compute lists on the compute
+                // queue, and the signal with them; with `=1` the direct
+                // queue waits for them at the end, as this waits for the
+                // host fence.)
+                let serial = q2::on().then(|| q2::send(&self.queue, &self.fence, *submitted, group, &[], None));
                 if serial.is_none() {
                     before_send(&self.queue);
                     let _cq = crate::host::compute_queue::to_queue(&self.queue);
@@ -23602,7 +23652,8 @@ impl Host {
         }
         // SAFETY: `self.fence` lives as long as `Host`.
         let completed = unsafe { self.fence.GetCompletedValue() };
-        // (With `DARNER_ASYNC_QUEUE=serial`, by each value's own queue.)
+        // (With `DARNER_ASYNC_QUEUE`, by each value's own queue: every
+        // submission up to `value` has run.)
         let completed = q2::completed_value(completed);
         completed != u64::MAX && completed >= value
     }
