@@ -164,6 +164,7 @@ pub use shader::{
     VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, view_start_remainder,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRUCTURE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     USER_TABLE_INDEX, TABLE_BUFFER_SLOTS, SLOT_HIT_ARRAYS, SLOT_HIT_POOL, USER_HIT_POSITIONS, set_table_buffers, table_buffers,
+    SLOT_MESH_PREPASS, USER_MESH_PREPASS_BASE,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
     SLOT_TABLE_CBV_BASE, SLOT_TABLE_CBV_MAX, TABLE_CBV_STAGE_MAX, table_cbv_root,
 };
@@ -1195,6 +1196,11 @@ pub fn with_program_loop_limit<R>(container: &[u8], f: impl FnOnce() -> R) -> R 
 
 mod mesh_link;
 pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};
+mod mesh_prepass;
+pub use mesh_prepass::{
+    Layout as MeshPrepassLayout, emit_mesh_prepass_twin, mesh_prepass, record_bytes as mesh_prepass_record_bytes,
+    translate_mesh_prepass_twin,
+};
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod water_tile_append;
@@ -2650,7 +2656,7 @@ fn emit_program_plain(
         }
         _ => EarlyDepth::NotAsked,
     };
-    let l = lower::lower_container(&lower::Parts {
+    let parts = lower::Parts {
         native,
         p,
         st,
@@ -2660,7 +2666,30 @@ fn emit_program_plain(
         outputs,
         prims,
         mesh_stride,
-    }, c.digest)?;
+    };
+    // `DARNER_MESH_PREPASS=1`: the mesh program as its compute twin and its thin mesh program
+    // (`mesh_prepass`); one the pre-pass does not take is translated as before.
+    match mesh_prepass::role() {
+        Some(mesh_prepass::Role::Twin) if native.stage != HwStage::Ms => return Err(lower::prepass::not_a_mesh()),
+        Some(role) if native.stage == HwStage::Ms => {
+            let needs = lower::take_needs();
+            match lower::prepass::as_twin(|| lower::lower_container(&parts, c.digest)) {
+                Ok(l) => {
+                    lower::set_needs(needs);
+                    let thin = l.prepass.as_ref().expect("a twin lowered");
+                    if role == mesh_prepass::Role::Thin {
+                        return Ok((mesh_prepass::thin(thin), None));
+                    }
+                    let wave_size = l.wave_size;
+                    return Ok((host_shader(HwStage::Cs, l, res), wave_size));
+                }
+                Err(e) if role == mesh_prepass::Role::Twin => return Err(e),
+                Err(_) => lower::set_needs(needs),
+            }
+        }
+        _ => {}
+    }
+    let l = lower::lower_container(&parts, c.digest)?;
     let counted = match early {
         EarlyDepth::NotAsked => None,
         EarlyDepth::Given => Some(0),
@@ -2671,8 +2700,13 @@ fn emit_program_plain(
         EARLY_DEPTH_COUNTS[n].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let wave_size = l.wave_size;
-    let shader = HostShader {
-        stage: native.stage,
+    Ok((host_shader(native.stage, l, res), wave_size))
+}
+
+/// What the host binds for a lowered program of `stage`.
+fn host_shader(stage: HwStage, l: lower::Lowered, res: &resource::Resources) -> HostShader {
+    HostShader {
+        stage,
         dxil: l.dxil,
         user_data: l.user_data,
         static_samplers: l
@@ -2695,8 +2729,7 @@ fn emit_program_plain(
         ray_queries: RayQueries { tlas_srvs: l.tlas_srvs, ..l.ray_queries },
         table_cbvs: l.table_cbvs,
         table_reads: l.table_reads,
-    };
-    Ok((shader, wave_size))
+    }
 }
 
 /// Stride multiplying `SV_GroupID.x` in a console mesh shader's `v5` input:

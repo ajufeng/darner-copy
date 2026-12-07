@@ -262,6 +262,15 @@ pub const USER_TABLE_INDEX: u32 = 0x109;
 /// instance arrays beside it, 0 when they are not bound (no pool): the
 /// program then reads neither and keeps its made-up triangle.
 pub const USER_HIT_POSITIONS: u32 = 0x10A;
+/// `RootType::Other` code of a user-data dword the host computes with `DARNER_MESH_PREPASS=1`
+/// (`mesh_prepass.rs`): the byte offset, in the buffer bound at [`SLOT_MESH_PREPASS`], of the
+/// record of the draw's group 0. The metadata's `dword` is the bytes of one group's record.
+pub const USER_MESH_PREPASS_BASE: u32 = 0x10B;
+/// With `DARNER_MESH_PREPASS=1` (`mesh_prepass.rs`): the records a mesh program's compute twin
+/// writes and its thin mesh program reads, the root UAV `u<SLOT_MESH_PREPASS>` of the twin and
+/// the root SRV `t<SLOT_MESH_PREPASS>` of the thin one, in [`ROOT_CBV_SPACE`]. Between the
+/// ray-tracing structures' range and our own root views at 250 and up.
+pub const SLOT_MESH_PREPASS: u8 = 248;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

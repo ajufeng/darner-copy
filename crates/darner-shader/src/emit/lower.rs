@@ -52,6 +52,7 @@ pub(super) mod int_image;
 pub(super) mod uint_view;
 pub(crate) mod keep_old;
 pub(crate) mod lds_batch;
+pub(super) mod prepass;
 
 type Why = &'static str;
 
@@ -78,6 +79,9 @@ enum Val {
 
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
+    /// A mesh program lowered as its compute twin (`DARNER_MESH_PREPASS=1`): what its thin
+    /// mesh program is made of ([`prepass::Thin`]).
+    pub prepass: Option<prepass::Thin>,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -798,6 +802,9 @@ struct Lower<'a> {
     table_cbv_plan: Option<HashMap<(u8, u32), u32>>,
     /// Of those, the ones read so, with their registers, in the order first read.
     table_cbvs: Vec<super::TableCbv>,
+    /// `DARNER_MESH_PREPASS=1`: the mesh program lowered as its compute twin, which stores its
+    /// outputs to a record ([`prepass`]); `None` for every other lowering.
+    prepass: Option<prepass::Twin>,
 }
 
 /// One look in the directory of title memory ([`Lower::memory_near`]): what
@@ -2075,6 +2082,7 @@ impl<'a> Lower<'a> {
                 alloc_region.clear();
             }
         }
+        let prepass = prepass::Twin::wanted(&s);
         Lower {
             s,
             x,
@@ -2271,6 +2279,7 @@ impl<'a> Lower<'a> {
             },
             lds_batch: None,
             cube_arrays: cube_arrays(p, x.res),
+            prepass,
         }
     }
 
@@ -2979,6 +2988,9 @@ impl<'a> Lower<'a> {
         if self.s.pixel && PIXEL_MASK.get() {
             self.pixel_mask().map_err(|w| unsupported(0, w))?;
         }
+        if self.prepass.is_some() {
+            self.twin_takes().map_err(|w| unsupported(0, w))?;
+        }
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
@@ -3116,9 +3128,17 @@ impl<'a> Lower<'a> {
         {
             self.s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
-        super::mesh_link::apply(&mut self.s);
+        // (the compute twin is no mesh program: its signatures go with its thin mesh program)
+        let prepass = match self.prepass.is_some() {
+            true => Some(self.twin_finish().map_err(|w| unsupported(0, w))?),
+            false => {
+                super::mesh_link::apply(&mut self.s);
+                None
+            }
+        };
         tablebuf::note(self.table_sites);
         Ok(Lowered {
+            prepass,
             wave_size,
             #[cfg(test)]
             table_buffers: self.table_sites,
@@ -6236,8 +6256,12 @@ impl<'a> Lower<'a> {
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
-        self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        if self.prepass.is_some() {
+            self.twin_counts(v, p);
+        } else {
+            self.s
+                .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        }
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -6256,14 +6280,18 @@ impl<'a> Lower<'a> {
             let guard = ((pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
-            self.s.op(
-                self.cur,
-                "emitIndices",
-                Attr::NoUnwind,
-                void,
-                169,
-                &[index, z, z, z],
-            );
+            if self.prepass.is_some() {
+                self.twin_indices(index, z);
+            } else {
+                self.s.op(
+                    self.cur,
+                    "emitIndices",
+                    Attr::NoUnwind,
+                    void,
+                    169,
+                    &[index, z, z, z],
+                );
+            }
             self.end_guarded(at, &[]);
         }
         Ok(())
@@ -15370,6 +15398,11 @@ impl<'a> Lower<'a> {
                 let restored = self.s.m.bin(self.cur, Bin::Mul, loss, absorbed);
                 self.s.m.bin(self.cur, Bin::Add, x, restored)
             } else { x };
+            if mesh && self.prepass.is_some() {
+                let bits = if suffix == ".f32" { self.as_int(x) } else { x };
+                self.twin_output(primitive, id as u32, col, bits);
+                continue;
+            }
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),
@@ -15443,6 +15476,12 @@ impl<'a> Lower<'a> {
         let mut args = vec![flat];
         for i in indices {
             args.push(self.s.m.select(c, culled, z, i));
+        }
+        if self.prepass.is_some() {
+            let packed = self.twin_pack(&args[1..]);
+            self.twin_indices(flat, packed);
+            self.end_guarded(at, &[]);
+            return Ok(());
         }
         let void = self.s.t.void;
         self.s

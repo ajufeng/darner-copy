@@ -74,6 +74,9 @@ struct Tally {
     ms_emitted: usize,
     ms_validated: usize,
     ms_pipelines: usize,
+    /// With `DARNER_MESH_PREPASS=1`: mesh programs the pre-pass takes, whose compute twins were
+    /// emitted too (and counted as compute programs).
+    twins: usize,
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
@@ -135,6 +138,7 @@ impl Tally {
         self.ms_emitted += other.ms_emitted;
         self.ms_validated += other.ms_validated;
         self.ms_pipelines += other.ms_pipelines;
+        self.twins += other.twins;
         for (k, n) in other.exports {
             *self.exports.entry(k).or_default() += n;
         }
@@ -402,6 +406,9 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    if emit::mesh_prepass() {
+        println!("             {} mesh programs taken by the pre-pass (their twins counted as compute programs)", t.twins);
+    }
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);
@@ -923,6 +930,26 @@ fn translate_programs(
                             }
                             *counter(t, p.stage, 1) += 1;
                             check(shader, bytes, t, checks, label);
+                            // `DARNER_MESH_PREPASS=1`: the mesh program above is the thin one;
+                            // its compute twin, labelled `... Ms prepass`.
+                            if p.stage == HwStage::Ms && emit::mesh_prepass() {
+                                let label = || format!("{} prepass", label());
+                                match emit::emit_mesh_prepass_twin(container, &p, &program, &s, &i, &r) {
+                                    Ok(Some(twin)) => {
+                                        t.twins += 1;
+                                        census_line(&label(), &p, &program, &twin);
+                                        *counter(t, HwStage::Cs, 0) += 1;
+                                        *counter(t, HwStage::Cs, 1) += 1;
+                                        check(twin, bytes, t, checks, label);
+                                    }
+                                    Ok(None) => {
+                                        if t.list {
+                                            t.lines.push(format!("{}  not taken", label()));
+                                        }
+                                    }
+                                    Err(e) => t.fail(format!("pre-pass: {e}"), label),
+                                }
+                            }
                         }
                         Err(ShaderError::Unsupported { offset, what }) => t
                             .fail(format!("emit: {what}"), || {
