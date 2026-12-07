@@ -112,7 +112,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `DARNER_HDR_CLAMP=0`, `DARNER_SAMPLED_MARKS=1` or `DARNER_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 78] = [
+const KEYED: [&str; 79] = [
     "DARNER_QUAD_HELPERS",
     "DARNER_EXACT64",
     "DARNER_HWRT_MIN_T",
@@ -207,6 +207,8 @@ const KEYED: [&str; 78] = [
     // (the host's FMax and FMin as they are, `darner_shader::emit::native_max_min`; under `auto`
     // the card's answer, `crate::maxmin`, is in `host_settings` too)
     "DARNER_NATIVE_MAX_MIN",
+    // (a register budget for what loops read from before them, `emit/bitcode/opt/budget.rs`)
+    "DARNER_LICM_BUDGET",
 ];
 
 /// What identifies a translation beside its container: the translator

@@ -50,6 +50,8 @@ use super::{
     successors,
 };
 
+mod budget;
+
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
 /// Constants folded, identities and algebraic/bitwise/compare/select rules removed.
@@ -494,6 +496,14 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        // `DARNER_LICM_BUDGET` (`opt/budget.rs`): with the loops' pass only, and only when set.
+        let budget = if passes & LICM != 0 { budget::licm_budget() } else { None };
+        if budget.is_some() {
+            let dropped = self.drop_uniform_first_lanes();
+            if budget::why() && dropped > 0 {
+                eprintln!("licm budget: {dropped} first-lane reads of constants dropped");
+            }
+        }
         if passes & (FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), a branch
@@ -521,6 +531,9 @@ impl Module {
                     break;
                 }
             }
+        }
+        if let Some(n) = budget {
+            self.budget_sink(n);
         }
         if passes & DEAD != 0 {
             self.drop_dead();
