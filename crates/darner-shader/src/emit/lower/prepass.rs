@@ -47,8 +47,9 @@ pub(in crate::emit) fn not_a_mesh() -> ShaderError {
 /// The twin being lowered: where its records lie.
 pub(crate) struct Twin {
     layout: Layout,
-    /// The root UAV's handle and the group's record's first byte, made in the entry block.
-    record: Option<(V, V)>,
+    /// The root UAV's handle, the group's record's first byte and the draw's base, made in the
+    /// entry block.
+    record: Option<(V, V, V)>,
 }
 
 impl Twin {
@@ -102,9 +103,9 @@ impl<'a> Lower<'a> {
         self.prepass.as_ref().expect("the twin").layout
     }
 
-    /// The root UAV and the byte of the group's record: the host's base plus the group times
-    /// the record's bytes.
-    fn twin_record(&mut self) -> (V, V) {
+    /// The root UAV, the byte of the group's record (the host's base plus the group times the
+    /// record's bytes) and the base.
+    fn twin_record(&mut self) -> (V, V, V) {
         if let Some(r) = self.prepass.as_ref().and_then(|t| t.record) {
             return r;
         }
@@ -118,13 +119,13 @@ impl<'a> Lower<'a> {
         let k = self.s.m.i32(bytes);
         let first = self.s.m.bin(e, Bin::Mul, group, k);
         let at = self.s.m.bin(e, Bin::Add, base, first);
-        self.prepass.as_mut().expect("the twin").record = Some((h, at));
-        (h, at)
+        self.prepass.as_mut().expect("the twin").record = Some((h, at, base));
+        (h, at, base)
     }
 
     /// The record's byte `offset + index * stride`.
     fn twin_at(&mut self, offset: u32, index: V, stride: u32) -> V {
-        let (_, record) = self.twin_record();
+        let (_, record, _) = self.twin_record();
         let c = self.cur;
         let (k, o) = (self.s.m.i32(stride), self.s.m.i32(offset));
         let i = self.s.m.bin(c, Bin::Mul, index, k);
@@ -134,7 +135,7 @@ impl<'a> Lower<'a> {
 
     /// Stores `words` (one to four `i32`) at `byte` of the records.
     fn twin_store(&mut self, byte: V, words: &[V]) {
-        let (h, _) = self.twin_record();
+        let (h, ..) = self.twin_record();
         let iu = self.s.m.undef(self.s.t.i32);
         let mut args = vec![h, byte, iu];
         args.extend(words);
@@ -146,15 +147,41 @@ impl<'a> Lower<'a> {
     }
 
     /// The mesh program's counts (`setMeshOutputCounts`): the group's first lane writes them to
-    /// the record's header.
+    /// the record's header, and its fourth dword, the mark: the draw's base with bit 0 set,
+    /// which tells a record of the draw from one an earlier draw left there.
     pub(super) fn twin_counts(&mut self, vertices: V, primitives: V) {
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         let first = self.s.m.cmp(self.cur, pred::EQ, flat, z);
         let at = self.begin_guarded(Some(first));
-        let (_, record) = self.twin_record();
+        let (_, record, base) = self.twin_record();
         self.twin_store(record, &[vertices, primitives]);
+        let c = self.cur;
+        let (one, twelve) = (self.s.m.i32(1), self.s.m.i32(12));
+        let mark = self.s.m.bin(c, Bin::Or, base, one);
+        let at_mark = self.s.m.bin(c, Bin::Add, record, twelve);
+        self.twin_store(at_mark, &[mark]);
         self.end_guarded(at, &[]);
+    }
+
+    /// The console's output request (`s_sendmsg` GS_ALLOC_REQ, m0: vertices in bits 0-11,
+    /// primitives from bit 12): the header's third dword with bit 31 set, for the host's
+    /// meshlet census (`DARNER_MESH_CENSUS=1`). Every lane that sends it stores the same word.
+    /// Nothing where m0 is not known.
+    pub(super) fn twin_request(&mut self, inst: &Inst) -> Result<(), Why> {
+        let Some(m0) = inst.read(Reg::S(crate::ir::M0)) else {
+            return Ok(());
+        };
+        let Ok(m0) = self.i32_of(m0) else {
+            return Ok(());
+        };
+        let (_, record, _) = self.twin_record();
+        let c = self.cur;
+        let (eight, set) = (self.s.m.i32(8), self.s.m.i32(1 << 31));
+        let word = self.s.m.bin(c, Bin::Or, m0, set);
+        let at = self.s.m.bin(c, Bin::Add, record, eight);
+        self.twin_store(at, &[word]);
+        Ok(())
     }
 
     /// Primitive `prim`'s indices (`emitIndices`), packed ([`Self::twin_pack`]).

@@ -6323,6 +6323,10 @@ impl<'a> Lower<'a> {
     /// `DARNER_MESH_COUNTS=exact`: the requesting thread keeps its request (m0: vertices in
     /// bits 0-11, primitives from bit 12) and, as yet, no export of its own path.
     fn mesh_request(&mut self, inst: &Inst) -> Result<(), Why> {
+        // (the twin: the request to its record's header, for the host's census)
+        if self.prepass.is_some() {
+            return self.twin_request(inst);
+        }
         let Some((_, base)) = self.mesh_counts else {
             return Ok(());
         };

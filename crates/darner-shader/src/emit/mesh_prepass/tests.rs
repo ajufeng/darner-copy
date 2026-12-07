@@ -129,8 +129,8 @@ fn a_wrapped_vertex_program_becomes_a_twin_and_a_thin_mesh_program() {
         for op in MESH_OPS {
             assert_eq!(calls(&twin_calls, op), 0, "the twin calls {op}: {twin_calls:?}");
         }
-        // The counts, the culled primitive, its own primitive, four position channels.
-        assert_eq!(calls(&twin_calls, "rawBufferStore.i32"), 7, "{twin_calls:?}");
+        // The counts, the mark, the culled primitive, its own primitive, four position channels.
+        assert_eq!(calls(&twin_calls, "rawBufferStore.i32"), 8, "{twin_calls:?}");
         assert_eq!(calls(&twin_calls, "barrier"), 0, "{twin_calls:?}");
 
         let (thin, thin_calls) = translated(&native, Way::On);
@@ -157,6 +157,28 @@ fn a_wrapped_vertex_program_becomes_a_twin_and_a_thin_mesh_program() {
         assert_eq!(base(&thin), base(&twin));
         assert_eq!(record_bytes(&thin), Some(layout.record_bytes()));
     }
+}
+
+/// The twin stores the console's output request to its record's header (the host's census),
+/// with bit 31 set; the program as it is stores nothing for it.
+#[test]
+fn the_twin_keeps_the_output_request() {
+    // s_mov_b32 m0, 0x5040 (64 vertices, 5 primitives); s_sendmsg GS_ALLOC_REQ
+    let request = [0xBEFC_03FFu32, 0x0000_5040, 0xBF90_0009];
+    let mut native = program(0, false);
+    let mut code: Vec<u8> = request.iter().flat_map(|w| w.to_le_bytes()).collect();
+    code.extend(&native.code);
+    native.code = code;
+    let (_, plain_twin) = translated(&program(0, false), Way::Twin);
+    let (twin, twin_calls) = translated(&native, Way::Twin);
+    assert!(twin.is_some());
+    assert_eq!(
+        calls(&twin_calls, "rawBufferStore.i32"),
+        calls(&plain_twin, "rawBufferStore.i32") + 1,
+        "{twin_calls:?}"
+    );
+    let (_, plain_calls) = translated(&native, Way::Off);
+    assert_eq!(calls(&plain_calls, "rawBufferStore"), 0, "{plain_calls:?}");
 }
 
 /// A program with group memory (here with the barriers that order it) shares data between its

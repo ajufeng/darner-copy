@@ -27,7 +27,10 @@
 //!   groups times that. Group `g`'s record starts at base + `g` * record bytes.
 //!
 //! A record ([`Layout`], all offsets from its start): a header of 16 bytes (dword 0 the vertex
-//! count, dword 1 the primitive count the group declares), then the vertex rows, row-major so
+//! count, dword 1 the primitive count the group declares, dword 2 the console's own output
+//! request where the program sends one (`GS_ALLOC_REQ`'s m0: vertices in bits 0-11, primitives
+//! from bit 12) with bit 31 set, for the host's meshlet census, dword 3 the mark: the draw's
+//! base with bit 0 set), then the vertex rows, row-major so
 //! that the lanes' 16-byte rows of one output lie side by side, then the primitive rows, then
 //! one dword a primitive of its three vertex indices ([`Layout::INDEX_BITS`] bits each; a
 //! culled primitive is three zeros).

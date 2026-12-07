@@ -220,6 +220,8 @@ impl State {
                 )
             };
         }
+        // `DARNER_MESH_CENSUS=1`: this run's draws with twins, if it is one the census samples.
+        let mut samples = (twins.contains(&Twin::Written) && crate::mesh_prepass::census_due()).then(Vec::new);
         for (d, twin) in run.draws.into_iter().zip(twins) {
             self.restore(&Binding { pipeline: d.pipeline, sample_mask: d.sample_mask, heaps: d.heaps });
             self.graphics = d.graphics;
@@ -227,6 +229,11 @@ impl State {
                 (Twin::Written, Some(gpu), Some((thin, _))) => {
                     self.prepass_bind = Some((gpu, d.base));
                     self.thin_draw(list, d.groups, thin);
+                    if let Some(samples) = &mut samples
+                        && let Some(program) = crate::pipeline::mesh_program(d.pipeline as This)
+                    {
+                        samples.push(crate::mesh_prepass::Sample { program, base: d.base, slots: d.groups, indirect: false });
+                    }
                 }
                 (Twin::Skipped, ..) => {}
                 _ => {
@@ -239,6 +246,11 @@ impl State {
             }
         }
         self.prepass_bind = None;
+        if let (Some(samples), Some(buffer)) = (samples, &buffer)
+            && !samples.is_empty()
+        {
+            census_copy(list, buffer, samples);
+        }
         self.restore(&now.0);
         self.graphics = now.1;
     }
@@ -286,4 +298,32 @@ impl State {
             not_run(self.pipeline as This);
         }
     }
+}
+
+/// `DARNER_MESH_CENSUS=1`: after a sampled run's thin draws, its draws' group 0 headers from
+/// the run's records' buffer (left readable by the run) to a read-back of
+/// [`crate::mesh_prepass::SAMPLE_BYTES`] a draw, read when its list has long run
+/// (`crate::mesh_prepass::census_taken`). The buffer is moved to be copied from and back, which
+/// waits for the thin draws: only in the census, one run in many.
+fn census_copy(list: &HostList, buffer: &ID3D12Resource, samples: Vec<crate::mesh_prepass::Sample>) {
+    use crate::mesh_prepass::SAMPLE_BYTES;
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(back) = host.read_back_buffer(samples.len() as u64 * SAMPLE_BYTES) else {
+        return;
+    };
+    list.keep(&back);
+    let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    // SAFETY: an open list; the list holds both buffers; the records' buffer is in the state
+    // the run's barrier left it in, the read-back in the copy destination's.
+    unsafe {
+        crate::barstat::rb(&list.list, &[crate::host::transition(buffer, read, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        crate::barstat::work(&list.list, crate::barstat::Work::Other);
+        for (i, s) in samples.iter().enumerate() {
+            list.list.CopyBufferRegion(&back, i as u64 * SAMPLE_BYTES, buffer, u64::from(s.base), 16);
+        }
+        crate::barstat::rb(&list.list, &[crate::host::transition(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, read)]);
+    }
+    crate::mesh_prepass::census_taken(back, samples);
 }

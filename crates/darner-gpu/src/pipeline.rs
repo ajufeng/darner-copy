@@ -758,6 +758,15 @@ pub(crate) fn prepass_taken(this: This) -> bool {
     !this.is_null() && pipeline(this).prepass().is_some()
 }
 
+/// The hash of the mesh program of the title's pipeline `this` (the mesh pre-pass's census).
+#[cfg(windows)]
+pub(crate) fn mesh_program(this: This) -> Option<String> {
+    if this.is_null() {
+        return None;
+    }
+    pipeline(this).shaders.iter().find(|s| s.stage == "mesh").map(|s| s.hash.clone())
+}
+
 /// `DARNER_MESH_PREPASS=1`: what a mesh draw of the title's pipeline `this` runs in the
 /// pre-pass, once both host pipelines are made; the first ask starts them, and the draw takes
 /// its own pipeline meanwhile. `None` for a pipeline the pre-pass does not take, while they are
