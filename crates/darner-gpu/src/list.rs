@@ -1307,14 +1307,14 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             let wanted = crate::host::texture_state(b.last as u32);
             // (A state change: for aliased textures, no texel read or
             // written by it, `crate::alias_rt::Via`.)
-            let (texture, before) =
+            let (texture, before, after) =
                 crate::alias_rt::via(crate::alias_rt::Via::Barrier, || list.transition(b.first, wanted))?;
             Some(Barrier {
                 kind: 0,
                 flags: 0,
                 first: texture.as_raw().cast_const().cast(),
                 second: 0xffff_ffff | (u64::from(before) << 32),
-                last: u64::from(crate::host::legal_state(texture, wanted)),
+                last: u64::from(after),
             })
         }
         1 => Some(Barrier {
@@ -1669,8 +1669,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-    if let Some((texture, before)) = list.transition(resource, state) {
-        let state = crate::host::legal_state(texture, state);
+    // (To the state the list tracked: in a compute list a shader's read is
+    // the non-pixel one, `crate::host::HostList::transition`.)
+    if let Some((texture, before, state)) = list.transition(resource, state) {
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture (held by the list's states, and by the queue while
         // it waits there).
@@ -2685,7 +2686,7 @@ extern "system" fn clear_rtv(
         let whole = rects.is_none() && crate::alias_rt::whole_one_level(texture);
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
-            if let Some((_, before)) =
+            if let Some((_, before, _)) =
                 crate::alias_rt::whole_init(whole, || list.transition(record.resource, RENDER_TARGET))
             {
                 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
