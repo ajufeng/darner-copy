@@ -13594,6 +13594,18 @@ impl Host {
         } else {
             Vec::new()
         };
+        // `DARNER_Q2_RANGES=1`: the host textures the preludes' uploads write
+        // (their own and the hoisted ones they claimed), ordered as textures
+        // the submission names (`q2`, I3'').
+        let q2_uploads: Vec<usize> = if late && q2::ranges() {
+            pending_preludes
+                .iter()
+                .flat_map(|(_, job)| job.plans())
+                .flat_map(|plan| plan.uploads.iter().map(|(up, _)| std::sync::Arc::as_ptr(&up.copy) as usize))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let prelude_started = detail.then(Instant::now);
         // Those of states alone may be left to the sender ([`prelude_send`]); with
         // `DARNER_ASYNC_PRELUDES` all are recorded beside instead.
@@ -13840,7 +13852,7 @@ impl Host {
         }
         let q2_ask = (late && q2::overlap()).then(|| {
             let touches = q2::checking().then(|| q2::Touches::of(runs, &declared));
-            q2::Ask::new(this_submission, compute_queue::Ask::new(two_queues::title(), kept(), runs), touches, q2_leads)
+            q2::Ask::new(this_submission, compute_queue::Ask::new(two_queues::title(), kept(), runs), touches, q2_leads, q2_uploads)
         });
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.

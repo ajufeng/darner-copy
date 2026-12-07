@@ -201,6 +201,69 @@
 //!   that is not plain (tiles mapped for it, sent from a copy queue, looked
 //!   at by the upload check), and every submission of ours.
 //!
+//! `DARNER_Q2_RANGES=1` (with `=1` or `=check`; off by default; takes I3'
+//! for card syncs with it): I3'' in place of I3 for a submission of a title
+//! queue other than a compute one whose work of the layer's own is uploads,
+//! steps on the card or card copies, nothing else ([`RANGED_KINDS`]; not
+//! ours, not synchronous).
+//!
+//! - I3''. Such a submission's first part on the direct queue waits for a
+//!   compute flight in the air only where they share something the title's
+//!   own order does not cover: (a) a host texture the flight names that the
+//!   submission names or that its preludes' uploads write (the uploads'
+//!   textures are taken as textures it names, I4, both ways: a later
+//!   compute part naming one waits for this submission's end); (b) with
+//!   card copies among its work, the latest compute flight with work of the
+//!   layer's own (I3' (1), the pieces' hashes); (c) I2 as before. Not for
+//!   all of the compute queue.
+//!
+//!   Why that is enough. Every flight on the compute queue is a submission
+//!   of a title compute queue (`engine_for`), so of another title queue
+//!   than this submission's. Between two title queues the title orders its
+//!   work by fences only: a wait for a fence the flight signals is met on
+//!   the CPU when the flight lands (the submission is held until then) or
+//!   passed while it is in the air, and then the submission waits for it on
+//!   the card (I2). So what is left is work of the two that the title does
+//!   not order, which on the console may run at the same time and see each
+//!   other's bytes in either order, and the layer's own state that the
+//!   title does not know:
+//!   * The texture states. The uploads (`crate::texture::PreludeUpload`)
+//!     move a texture to the copy destination state and back in the
+//!     prelude, and the preludes move the textures the lists name; one
+//!     queue at a time may move or write a texture: (a).
+//!   * Title memory the steps on the card read and write. The fills read
+//!     a host copy into memory of the submission's own; the copies are the
+//!     title's buffer copies of this submission, done ahead of its lists
+//!     (`super::card_steps`); the forwards copy what a copy done on the card
+//!     wrote, and those are on the direct queue, ahead. A compute flight F
+//!     not waited for writes bytes they read, or reads bytes they write,
+//!     only where the title did not order this submission behind F: on the
+//!     console the title's copy and constant reads of this submission run
+//!     beside F the same way. The census (`ovc-1`) found no list with views
+//!     picked from a heap, and the ranges bound views give are whole title
+//!     pools (464-928 MB a frame pair), so ranges could not narrow this:
+//!     the argument is the title's order, not the bytes.
+//!   * The hashes of the copies in the card's memory, which the compare
+//!     after the lists and the syncs read and write per 64 KiB piece: (b),
+//!     as I3'. (A compute flight with a compare ends on the direct queue,
+//!     the compare being a direct list, so (b) seldom waits.)
+//!   * The texture uploads write a host texture whose title memory the
+//!     title's CPU wrote. A flight in the air that reads it by a view it
+//!     names is (a); by a view picked from a heap (none in the census) the
+//!     title wrote the memory without waiting for that flight, which on
+//!     the console may then read either bytes too.
+//!
+//!   After it, a compute part with no work of its own waits for all of the
+//!   direct queue as before if steps on the card were among the work (the
+//!   steps' copies write title memory such a part may read in the title's
+//!   order through a fence met on the CPU: kept as I3), for the latest card
+//!   sync's mark if card copies were (I3'), and for nothing more if only
+//!   uploads were (their textures are ordered by I4). A compute part with
+//!   work of its own, and submissions of the title's compute queues with
+//!   work of the layer's own, wait as I3 says: their steps may read what
+//!   the flights of their own title queue ahead wrote, which the title
+//!   orders by queue, not by fence.
+//!
 //! `=check` adds a check on the CPU ([`Check`]): every two flights that may
 //! run at once (no chain of waits between their parts) are looked at for a
 //! texture both name and for title memory one writes (declared writes) that
@@ -317,6 +380,24 @@ fn narrow_named(narrow: Narrow) -> &'static str {
         _ => "DARNER_Q2_NARROW unset",
     }
 }
+
+/// `DARNER_Q2_RANGES=1` (with `DARNER_ASYNC_QUEUE=1` or `=check`; off by
+/// default): the layer's uploads, steps on the card and card copies in a
+/// submission of a title queue other than a compute one wait only for what
+/// they share with a compute flight in the air (I3'' in the module's
+/// notes), not for all of the compute queue. Implies the card syncs' rule
+/// of `DARNER_Q2_NARROW=layer` (I3').
+pub(crate) fn ranges() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| overlap() && std::env::var("DARNER_Q2_RANGES").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The kinds of the layer's work I3'' orders by what they share (the rest:
+/// fills beside, blocks on the card, other sends, ours, wait for all).
+const RANGED_KINDS: u8 = K_CARD | K_UPLOADS | K_STEPS;
+
+/// The title's list type of its compute queues.
+const TITLE_COMPUTE_TYPE: u32 = 2;
 
 /// What a send of the layer's own to the direct queue is ([`order_for`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -681,6 +762,9 @@ pub(crate) struct Shape<'a> {
     pub(crate) sync: bool,
     /// The host textures its lists name.
     pub(crate) textures: &'a [usize],
+    /// The host textures the uploads of its preludes write (I3''; filled
+    /// with `DARNER_Q2_RANGES=1` only): ordered as textures it names (I4).
+    pub(crate) uploads: &'a [usize],
     /// By call: a prelude of states alone before a compute call (I1').
     pub(crate) side: &'a [bool],
 }
@@ -721,7 +805,16 @@ const N_LEAD_CLEAN: usize = 7;
 const N_KD: usize = 8;
 const N_KC: usize = N_KD + 8;
 const N_KP: usize = N_KC + 8;
+/// I3'' (`DARNER_Q2_RANGES=1`): direct submissions whose layer work was
+/// ordered by what it shares, with compute work in the air not yet waited
+/// for; of them those that waited for a compute flight (a texture both
+/// name or upload, card copies, a title wait), and those that waited for
+/// nothing.
+const N_RANGED: usize = 0;
+const N_RANGED_WAITED: usize = N_RANGED + 1;
+const N_RANGED_FREE: usize = N_RANGED + 2;
 const COUNTS: usize = N_KP + 8;
+const RCOUNTS: usize = 3;
 
 fn count_kinds(counts: &mut [u64; COUNTS], at: usize, kinds: u8) {
     for bit in 0..8 {
@@ -769,6 +862,8 @@ pub(crate) struct Planner {
     layer_full: bool,
     /// The narrower waits (I1', I3').
     narrow: Narrow,
+    /// I3'' (`DARNER_Q2_RANGES=1`).
+    ranges: bool,
     /// I3': the kinds of the layer's work on the direct queue since the
     /// compute queue last waited for everything there (for the counts), and
     /// whether card work went there since the compute queue last waited for
@@ -800,6 +895,8 @@ pub(crate) struct Planner {
     behind: [u64; 2],
     /// Counts since the last line (`N_`).
     pub(crate) counts: [u64; COUNTS],
+    /// I3'' counts since the last line (`N_RANGED` and the rest).
+    pub(crate) rcounts: [u64; RCOUNTS],
     /// Submissions that ended on the compute queue: value, and the compute
     /// fence's value behind them; ascending in both.
     book: VecDeque<(u64, u64)>,
@@ -920,6 +1017,13 @@ impl Planner {
         Planner { narrow, ..Default::default() }
     }
 
+    /// A planner with the narrower waits `narrow` and, with `ranges`, I3''
+    /// (which takes I3' for card syncs with it).
+    pub(crate) fn with_ranges(narrow: Narrow, ranges: bool) -> Planner {
+        let narrow = Narrow { layer: narrow.layer || ranges, ..narrow };
+        Planner { narrow, ranges, ..Default::default() }
+    }
+
     /// A send of the layer's own to the direct queue (I3).
     #[cfg(test)]
     pub(crate) fn layer_send(&mut self) -> Option<u64> {
@@ -1001,9 +1105,20 @@ impl Planner {
         self.passed_through = self.passed_through.max(passed.through);
         let ours = s.title.is_none();
         let first = calls.first().map_or(Engine::Direct, |c| c.1);
+        // I3'': uploads, steps on the card and card copies of a submission of
+        // a title queue other than a compute one, ordered by what they share.
+        let ranged = self.ranges
+            && !ours
+            && !s.sync
+            && s.layer
+            && s.kinds != 0
+            && s.kinds & !RANGED_KINDS == 0
+            && s.title.is_some_and(|t| t != TITLE_COMPUTE_TYPE);
         // I3': work of the layer's own of card copies alone.
-        let narrowable = self.narrow.layer && !ours && !s.sync && s.kinds != 0 && s.kinds & !K_CARD == 0;
+        let narrowable = ranged || (self.narrow.layer && !ours && !s.sync && s.kinds != 0 && s.kinds & !K_CARD == 0);
         let full = ours || (s.layer && !narrowable);
+        // (I3'': card copies among it keep the wait of I3'.)
+        let card_rule = !ranged || s.kinds & K_CARD != 0;
         let ours_kind = if ours { K_OURS } else { 0 };
         // I1': the calls that are preludes of states alone run on the side
         // queue, if nothing asks the compute part to wait for all of the
@@ -1057,7 +1172,8 @@ impl Planner {
                 behind(end, Why::Value);
             }
         }
-        for t in s.textures {
+        // (I3'': the textures its uploads write, as textures it names.)
+        for t in s.textures.iter().chain(s.uploads) {
             if let Some((n, end)) = self.textures.get(t).and_then(|e| e[away as usize])
                 && n > finished
             {
@@ -1078,9 +1194,11 @@ impl Planner {
                     }
                 } else if s.layer {
                     // I3': behind the latest compute flight with work of the
-                    // layer's own, not landed.
-                    narrowed = true;
-                    if let Some(end) = self.layer_compute(finished)
+                    // layer's own, not landed (I3'': where card copies are
+                    // among it; its uploads came in as textures, I4).
+                    narrowed = card_rule;
+                    if card_rule
+                        && let Some(end) = self.layer_compute(finished)
                         && need.is_none_or(|(e, _)| end.value > e.value)
                     {
                         need = Some((end, Why::Layer));
@@ -1089,7 +1207,10 @@ impl Planner {
                         && all.value > self.d_waited
                     {
                         let to = need.map_or(0, |(e, _)| e.value);
-                        if to < all.value {
+                        if ranged {
+                            self.rcounts[N_RANGED] += 1;
+                            self.rcounts[if to > self.d_waited { N_RANGED_WAITED } else { N_RANGED_FREE }] += 1;
+                        } else if to < all.value {
                             self.counts[N_DIRECT_NARROWED] += 1;
                             if to <= self.d_waited {
                                 self.counts[N_DIRECT_SKIPPED] += 1;
@@ -1205,9 +1326,11 @@ impl Planner {
         self.host = value;
         let end = end.unwrap_or(End { engine: Engine::Direct, value, at: self.sent[Engine::Direct as usize] });
         if (ours || s.layer) && on != Some(Engine::Compute) {
-            if full {
+            if full || (ranged && s.kinds & K_STEPS != 0) {
+                // (I3'': a compute part with no work of its own still waits
+                // for all of the direct queue behind steps on the card.)
                 self.layer_full = true;
-            } else {
+            } else if card_rule {
                 // I3': its compare: nothing a compute part with no work of
                 // the layer's own waits for.
                 self.narrow_since = true;
@@ -1222,7 +1345,7 @@ impl Planner {
             if self.recent.len() > REMEMBERED {
                 self.recent.pop_front();
             }
-            for &t in s.textures {
+            for &t in s.textures.iter().chain(s.uploads) {
                 self.textures.entry(t).or_default()[end.engine as usize] = Some((s.number, end));
             }
             if self.textures.len() > 4 * REMEMBERED {
@@ -1360,7 +1483,16 @@ pub(crate) fn init(device: &ID3D12Device, main: &ID3D12CommandQueue) {
                         .ok()
                     })
                     .flatten();
-                let narrow = Narrow { prelude: side.is_some(), layer: asked.layer };
+                // (I3'' takes I3' for card syncs with it.)
+                let narrow = Narrow { prelude: side.is_some(), layer: asked.layer || ranges() };
+                if ranges() {
+                    tracing::info!(
+                        "{} with DARNER_Q2_RANGES=1: the layer's uploads, steps on the card and card copies in a submission of a \
+                         title queue other than a compute one wait only for compute flights that name a texture they write or \
+                         name, and card copies for the latest compute flight with card work (I3''); card syncs as I3'",
+                        named()
+                    );
+                }
                 if narrow != Narrow::default() {
                     tracing::info!(
                         prelude = narrow.prelude,
@@ -1395,7 +1527,7 @@ pub(crate) fn init(device: &ID3D12Device, main: &ID3D12CommandQueue) {
                     stamps,
                     side,
                     narrow,
-                    state: Mutex::new(State { plan: Planner::new(narrow), ..State::default() }),
+                    state: Mutex::new(State { plan: Planner::with_ranges(narrow, ranges()), ..State::default() }),
                 })
             }
             Err(e) => {
@@ -1538,6 +1670,8 @@ pub(crate) struct Ask {
     layer: bool,
     kinds: u8,
     textures: Vec<usize>,
+    /// I3'': the host textures the uploads of its preludes write.
+    uploads: Vec<usize>,
     touches: Option<Arc<Touches>>,
     /// By run: its list (the pointer of its `ID3D12CommandList`) and what
     /// its prelude records (`PRE_` bits, 0: none).
@@ -1548,12 +1682,31 @@ impl Ask {
     /// Submission `number` of the lists `runs`: `compute` as
     /// `super::compute_queue::Ask::new` makes it of them (the title queue's
     /// type, the layer's work, the textures), with `=check` what they touch,
-    /// and by run its list and what its prelude records.
-    pub(crate) fn new(number: u64, compute: super::compute_queue::Ask, touches: Option<Touches>, leads: Vec<(usize, u8)>) -> Ask {
+    /// by run its list and what its prelude records, and with
+    /// `DARNER_Q2_RANGES=1` the host textures its preludes' uploads write.
+    pub(crate) fn new(
+        number: u64,
+        compute: super::compute_queue::Ask,
+        touches: Option<Touches>,
+        leads: Vec<(usize, u8)>,
+        mut uploads: Vec<usize>,
+    ) -> Ask {
         let (title, kept, textures) = compute.into_parts();
         // (Read-backs and depth twins touch textures the lists name, I4.)
         let layer = kept & !(super::compute_queue::KEPT_BACKS | super::compute_queue::KEPT_TWINS) != 0;
-        Ask { number, title, layer, kinds: kinds_of(kept), textures, touches: touches.map(Arc::new), leads }
+        uploads.sort_unstable();
+        uploads.dedup();
+        uploads.retain(|t| textures.binary_search(t).is_err());
+        // (`=check`: a texture an upload writes is one the submission touches.)
+        let touches = touches.map(|mut t| {
+            if !uploads.is_empty() {
+                t.textures.extend_from_slice(&uploads);
+                t.textures.sort_unstable();
+                t.textures.dedup();
+            }
+            Arc::new(t)
+        });
+        Ask { number, title, layer, kinds: kinds_of(kept), textures, uploads, touches, leads }
     }
 }
 
@@ -1817,9 +1970,10 @@ unsafe fn send_overlap(
             kinds: a.kinds,
             sync: false,
             textures: &a.textures,
+            uploads: &a.uploads,
             side: &side,
         },
-        None => Shape { number: 0, title: None, layer: true, kinds: K_OURS, sync: true, textures: &[], side: &[] },
+        None => Shape { number: 0, title: None, layer: true, kinds: K_OURS, sync: true, textures: &[], uploads: &[], side: &[] },
     };
     let mut state = q.state.lock().unwrap_or_else(|e| e.into_inner());
     let planned = state.plan.plan(&calls, value, &shape, finished, &passed);
@@ -2495,6 +2649,7 @@ pub(crate) fn line(frames: f64) {
     }
     // What led the compute submissions and what the waits were for.
     let n = std::mem::take(&mut state.plan.counts);
+    let r = std::mem::take(&mut state.plan.rcounts);
     let per = |x: u64| x as f64 / frames;
     let kinds = |at: usize| -> String {
         let named: Vec<String> = KIND_NAMES
@@ -2558,6 +2713,17 @@ pub(crate) fn line(frames: f64) {
             per(n[N_SYNC_SKIPPED]),
             per(n[N_COMPUTE_NARROWED]),
             sent[1 + SIDE],
+        );
+    }
+    if ranges() {
+        tracing::info!(
+            "compute queue ranges per frame (DARNER_Q2_RANGES=1, I3''): {:.1} direct submissions with uploads, steps on the card \
+             or card copies alone found compute work in the air not yet waited for: {:.1} of them waited for a compute flight \
+             (a texture both name or an upload writes, card copies, a title wait), {:.1} for nothing (instead of all of the \
+             compute queue each)",
+            per(r[N_RANGED]),
+            per(r[N_RANGED_WAITED]),
+            per(r[N_RANGED_FREE]),
         );
     }
     if checking() {
@@ -2679,7 +2845,7 @@ mod tests {
     const TITLE_COMPUTE: Option<u32> = Some(2);
 
     fn shape(number: u64, title: Option<u32>) -> Shape<'static> {
-        Shape { number, title, layer: false, kinds: 0, sync: false, textures: &[], side: &[] }
+        Shape { number, title, layer: false, kinds: 0, sync: false, textures: &[], uploads: &[], side: &[] }
     }
 
     /// The waits a plan holds, in order.
@@ -2873,7 +3039,7 @@ mod tests {
         let a = one(&mut p, C, 1, shape(1, TITLE_COMPUTE), 0);
         let ours = one(&mut p, D, 2, shape(2, None), 0);
         assert_eq!(waits(&ours), vec![Op::DirectWaits(a.end.value, Why::Ours)]);
-        let sync = Shape { number: 0, title: None, layer: true, kinds: K_OURS, sync: true, textures: &[], side: &[] };
+        let sync = Shape { number: 0, title: None, layer: true, kinds: K_OURS, sync: true, textures: &[], uploads: &[], side: &[] };
         let s = p.plan(&[(0..1, C)], 3, &sync, 0, &Passed::default());
         assert_eq!(s.end.engine, D);
         assert!(s.ops.ends_with(&[Op::SignalCompute(2), Op::DirectWaits(2, Why::End), Op::SignalHost(3)]));
@@ -3244,5 +3410,80 @@ mod tests {
         assert!((compute - 4.0).abs() < 1e-9);
         assert!((beside - 1.5).abs() < 1e-9, "{beside}");
         assert!((direct - 3.5).abs() < 1e-9);
+    }
+
+    // I3'' (`DARNER_Q2_RANGES=1`).
+
+    /// A direct submission whose layer work is `kinds`, with `uploads`.
+    fn layer(number: u64, title: Option<u32>, kinds: u8, uploads: &'static [usize]) -> Shape<'static> {
+        Shape { layer: true, kinds, uploads, ..shape(number, title) }
+    }
+
+    /// Uploads, steps on the card and card copies of a title direct
+    /// submission wait for no compute flight that shares nothing with them;
+    /// without the switch for all of the compute queue.
+    #[test]
+    fn ranged_layer_work_waits_only_for_what_it_shares() {
+        let kinds = K_UPLOADS | K_STEPS;
+        let mut p = Planner::with_ranges(Narrow::default(), true);
+        one(&mut p, C, 1, Shape { textures: &[9], ..shape(1, TITLE_COMPUTE) }, 0);
+        let a = one(&mut p, D, 2, layer(2, TITLE_DIRECT, kinds, &[7]), 0);
+        assert!(waits(&a).is_empty());
+        assert_eq!((p.rcounts[N_RANGED], p.rcounts[N_RANGED_FREE]), (1, 1));
+        let mut q = Planner::default();
+        let c = one(&mut q, C, 1, Shape { textures: &[9], ..shape(1, TITLE_COMPUTE) }, 0);
+        let b = one(&mut q, D, 2, layer(2, TITLE_DIRECT, kinds, &[7]), 0);
+        assert_eq!(waits(&b), vec![Op::DirectWaits(c.end.value, Why::Layer)]);
+    }
+
+    /// An upload of a texture a compute flight in the air names waits for
+    /// it; a later compute part naming it waits for the upload (I4).
+    #[test]
+    fn an_upload_of_a_texture_a_flight_names_waits_for_it() {
+        let mut p = Planner::with_ranges(Narrow::default(), true);
+        let c = one(&mut p, C, 1, Shape { textures: &[7], ..shape(1, TITLE_COMPUTE) }, 0);
+        let a = one(&mut p, D, 2, layer(2, TITLE_DIRECT, K_UPLOADS, &[7]), 0);
+        assert_eq!(waits(&a), vec![Op::DirectWaits(c.end.value, Why::Texture)]);
+        assert_eq!(p.rcounts[N_RANGED_WAITED], 1);
+        let d = one(&mut p, C, 3, Shape { textures: &[7], ..shape(3, TITLE_COMPUTE) }, 0);
+        assert_eq!(waits(&d), vec![Op::ComputeWaitsHost(2, Why::Texture)]);
+        // Uploads alone: a compute part naming other textures waits for nothing.
+        one(&mut p, D, 4, layer(4, TITLE_DIRECT, K_UPLOADS, &[8]), 0);
+        let e = one(&mut p, C, 5, Shape { textures: &[6], ..shape(5, TITLE_COMPUTE) }, 0);
+        assert!(waits(&e).is_empty());
+    }
+
+    /// Card copies among the work keep the wait of I3' for the latest
+    /// compute flight with work of the layer's own; steps on the card make
+    /// the next compute part wait for all of the direct queue.
+    #[test]
+    fn ranged_card_copies_and_steps_keep_their_waits() {
+        let mut p = Planner::with_ranges(Narrow::default(), true);
+        let c = one(&mut p, C, 1, Shape { layer: true, kinds: K_CARD, ..shape(1, TITLE_COMPUTE) }, 0);
+        one(&mut p, C, 2, shape(2, TITLE_COMPUTE), 0);
+        let a = one(&mut p, D, 3, layer(3, TITLE_DIRECT, K_CARD | K_UPLOADS, &[]), 0);
+        assert_eq!(waits(&a), vec![Op::DirectWaits(c.end.value, Why::Layer)]);
+        let b = one(&mut p, D, 4, layer(4, TITLE_DIRECT, K_STEPS, &[]), 0);
+        assert!(waits(&b).is_empty());
+        let d = one(&mut p, C, 5, shape(5, TITLE_COMPUTE), 0);
+        assert_eq!(waits(&d), vec![Op::ComputeWaitsMark(1, Why::Layer)]);
+    }
+
+    /// Not ranged: a title compute submission's layer work, other kinds,
+    /// ours: all of the compute queue as before.
+    #[test]
+    fn other_layer_work_still_waits_for_all() {
+        for s in [
+            layer(2, TITLE_COMPUTE, K_STEPS, &[]),
+            layer(2, TITLE_DIRECT, K_STEPS | K_BESIDE, &[]),
+            layer(2, TITLE_DIRECT, K_OWNED, &[]),
+            Shape { kinds: K_OURS, ..layer(2, None, 0, &[]) },
+        ] {
+            let mut p = Planner::with_ranges(Narrow::default(), true);
+            let c = one(&mut p, C, 1, shape(1, TITLE_COMPUTE), 0);
+            let a = one(&mut p, D, 2, s, 0);
+            assert_eq!(waits(&a).len(), 1, "{s:?}");
+            assert!(matches!(waits(&a)[0], Op::DirectWaits(v, _) if v == c.end.value));
+        }
     }
 }
