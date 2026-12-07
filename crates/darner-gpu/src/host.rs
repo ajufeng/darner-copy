@@ -3254,6 +3254,9 @@ pub(crate) struct HostList {
     /// `DARNER_OVERLAP_CENSUS=1`: what the recording uses, in sampled frames
     /// (`crate::overlap`).
     pub(crate) overlap: crate::overlap::Slot,
+    /// `DARNER_STRETCH_QUEUE`: what the recording is to the stretches of
+    /// compute moved to the compute queue (`q2::PartMarks`).
+    pub(crate) stretch: q2::PartMarks,
     /// With `DARNER_MARKS=1`: 0 no event open around the list's content, 1
     /// one is, 2 and its first pipeline is marked in it.
     marked: std::sync::atomic::AtomicU8,
@@ -10389,6 +10392,7 @@ impl Host {
                 pipeline_cmds: AtomicU32::new(0),
                 mark_kind: kind,
                 overlap: crate::overlap::Slot::default(),
+                stretch: q2::PartMarks::default(),
                 marked: std::sync::atomic::AtomicU8::new(marked),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -13852,7 +13856,21 @@ impl Host {
         }
         let q2_ask = (late && q2::overlap()).then(|| {
             let touches = q2::checking().then(|| q2::Touches::of(runs, &declared));
-            q2::Ask::new(this_submission, compute_queue::Ask::new(two_queues::title(), kept(), runs), touches, q2_leads, q2_uploads)
+            let ask =
+                q2::Ask::new(this_submission, compute_queue::Ask::new(two_queues::title(), kept(), runs), touches, q2_leads, q2_uploads);
+            // `DARNER_STRETCH_QUEUE`: what each run is to the stretches (S4).
+            if q2::stretches() && runs.iter().any(|run| run.stretch.is_stretch()) {
+                ask.with_runs(
+                    runs.iter()
+                        .map(|run| {
+                            let raw = run.list.cast::<ID3D12CommandList>().map_or(0, |l| l.as_raw() as usize);
+                            q2::RunMarks::of(run, raw)
+                        })
+                        .collect(),
+                )
+            } else {
+                ask
+            }
         });
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
@@ -15156,6 +15174,7 @@ impl HostList {
         self.ring_notes();
         self.deferred().clear();
         self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
+        self.stretch.clear();
         if crate::query::enabled() {
             *self.queries.lock().unwrap_or_else(|e| e.into_inner()) = crate::query::Recording::default();
         }

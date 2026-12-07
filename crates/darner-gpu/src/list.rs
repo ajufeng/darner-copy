@@ -695,6 +695,11 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     };
+    // (A stretch goes on as one after the wait, `crate::host::q2` S4; the
+    // wait itself counts as a full title barrier there, `thin`.)
+    if current.stretch.is_stretch() {
+        fresh.stretch.begin();
+    }
     current.close();
     // (After the close: it may take the allocator the part just closed.)
     fresh.open_for_recording();
@@ -780,6 +785,66 @@ pub(crate) fn type_cut(this: This, why: crate::host::q2::Cut) {
             .unwrap_or_else(|e| e.into_inner())
             .replay(host);
     }
+}
+
+/// `DARNER_STRETCH_QUEUE` (`crate::host::q2`, S4): the recording of `this`
+/// goes on in a new host compute list marked as a stretch, from the title's
+/// call about to be translated (a dispatch): the part so far is closed and
+/// kept as [`type_cut`] does, with no wait before the next part, and what
+/// the title set so far is set again on the new list. From a direct part a
+/// stretch begins; from a stretch part (after a full title barrier) the
+/// stretch goes on in a part of its own. Nothing if no compute list can be
+/// had.
+#[cfg(windows)]
+pub(crate) fn stretch_cut(this: This) {
+    use crate::host::q2::Engine;
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: one of our lists; a list is recorded by one thread at a time
+    // and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let Some(current) = list.host.as_ref() else {
+        return;
+    };
+    let Some(fresh) = fresh_list_of(Engine::Compute) else {
+        return;
+    };
+    fresh.stretch.begin();
+    current.hand_twins_to(&fresh);
+    current.close();
+    // (After the close: it may take the allocator the part just closed.)
+    fresh.open_for_recording();
+    if let Some(done) = list.host.replace(fresh) {
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done });
+    }
+    if let Some(host) = list.host.as_ref() {
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay(host);
+    }
+}
+
+/// The title's list type of `this` (0: direct).
+#[cfg(windows)]
+pub(crate) fn title_kind(this: This) -> u32 {
+    if this.is_null() {
+        return u32::MAX;
+    }
+    // SAFETY: one of our lists.
+    unsafe { (*this.cast::<List>()).kind }
+}
+
+/// The host list `this` records into now (`crate::host::q2` S4).
+#[cfg(windows)]
+pub(crate) fn recording_host<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: one of our lists, recorded by this thread.
+    unsafe { (*this.cast::<List>()).host.as_ref() }
 }
 
 /// Whether the recording of `this` is in a host compute list

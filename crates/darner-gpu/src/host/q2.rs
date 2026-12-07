@@ -264,6 +264,65 @@
 //!   the flights of their own title queue ahead wrote, which the title
 //!   orders by queue, not by fence.
 //!
+//! S4, `DARNER_STRETCH_QUEUE=1|check` (with `DARNER_Q2_RANGES=1`; off by
+//! default): runs of compute in the title's DIRECT lists run on the compute
+//! queue, beside the direct work after them in their submission.
+//!
+//! - Recording (`crate::list::thin`): in a title direct list, a dispatch
+//!   that begins a run of at least `DARNER_STRETCH_MIN` (16) dispatches
+//!   before the first call a compute list cannot hold (the cuts of S1, as
+//!   far as the piece of the stream at hand shows) begins a host compute
+//!   list marked as a stretch (`crate::list::stretch_cut`); S1's cut ends it
+//!   where such a call comes. A title barrier of the full kind (one that is
+//!   not a transition of a host texture: UAV, aliasing, a buffer's
+//!   transition, barrier groups; a pipeline sync; a wait for a memory value)
+//!   recorded after a stretch part's first dispatch marks it full, and the
+//!   next dispatch goes on in a new stretch part; one recorded in a direct
+//!   part marks that part full ([`PartMarks`]).
+//! - Planning ([`Planner::plan`], [`call_marks`], [`stretch_cuts`]): calls
+//!   are cut after a full stretch part and around every list of the layer's
+//!   own (the compare after the lists, and anything else not a title list or
+//!   the prelude of one: full, as its work is not known here). A stretch
+//!   waits for all the direct work before it (I1), and the compute queue
+//!   signals behind each stretch call. A later direct call of the submission
+//!   waits for the latest stretch not yet waited for that is full, or that
+//!   names a host texture the call names (its preludes: the textures of the
+//!   runs they lead), or for the latest of all if the call is full; else it
+//!   runs beside them. A stretch heading its submission waits for all of
+//!   the direct queue (I1 against the work before it), and no prelude of a
+//!   submission with stretches goes to the side queue (I1'). The
+//!   submission's end on the direct queue waits for every stretch of it,
+//!   also where it ended on one, so the host fence, its landing, I2, I4,
+//!   I5 and I7 hold as they did.
+//! - Why that is exact, by D3D12's rules for one queue, which the title
+//!   keeps (its lists run in order on one queue only through its barriers:
+//!   work with no barrier between may overlap on the console's card as on
+//!   ours). A direct call X after stretch S in the title's order may depend
+//!   on S only through a barrier between S's work and X's work: in S after
+//!   its first dispatch (S is then full), or in the direct calls from S's
+//!   end to X (each of them then full, and waited for S first, which X
+//!   stands behind on the direct queue), or in X (X full). A barrier of the
+//!   full kind orders all work; a transition of a host texture orders only
+//!   work naming that texture, and a texture's states are moved per list in
+//!   the order of the parts, so a call naming one S names waits for S. Title
+//!   memory S writes and X reads is ordered by the title only with a barrier
+//!   of the full kind (title buffers have no texture's states here: a
+//!   buffer's transition is full). The layer's work in X's preludes moves
+//!   the states of X's textures (named) and uploads textures X names; the
+//!   layer's lists that are not preludes are full. The census (`ovc-1`)
+//!   found no list with views picked from a heap, the one way a texture S
+//!   writes could be read unnamed. Not past its submission: D3D12 runs the
+//!   work of one `ExecuteCommandLists` before the next one's on a queue
+//!   (lists within one call may overlap), and the title may count on it; so
+//!   a stretch overlaps only the direct work after it in its own
+//!   submission. The title's barriers are taken as written, not narrowed by
+//!   the bytes a dispatch really touches (the ranges bound views give are
+//!   whole title pools: `ovc-1`, 464-928 MB a frame pair).
+//! - `check` ([`stretch_pairs`]): every pair of a stretch call and a later
+//!   direct call of its submission that may run at once by the ops given to
+//!   the queues is counted, and those against the rule above (should be 0).
+//!   A line a frame counts what moved and why direct calls waited.
+//!
 //! `=check` adds a check on the CPU ([`Check`]): every two flights that may
 //! run at once (no chain of waits between their parts) are looked at for a
 //! texture both name and for title memory one writes (declared writes) that
@@ -682,8 +741,11 @@ pub(crate) enum Why {
     Sync,
     /// I1': a compute part, for its prelude on the side queue.
     Side,
+    /// S4: a direct part, for a stretch of its submission before it, or the
+    /// submission's end for all of them.
+    Stretch,
 }
-const WHYS: usize = 9;
+const WHYS: usize = 10;
 const WHY_NAMES: [&str; WHYS] = [
     "within a submission",
     "the layer's sends",
@@ -694,6 +756,7 @@ const WHY_NAMES: [&str; WHYS] = [
     "a synchronous end",
     "card syncs (narrowed)",
     "a prelude on the side queue",
+    "a stretch",
 ];
 
 /// Where a flight is done: the queue it ended on, the value of the signal
@@ -767,6 +830,9 @@ pub(crate) struct Shape<'a> {
     pub(crate) uploads: &'a [usize],
     /// By call: a prelude of states alone before a compute call (I1').
     pub(crate) side: &'a [bool],
+    /// By call, with `DARNER_STRETCH_QUEUE` (S4; empty: none): what each is
+    /// to the stretches.
+    pub(crate) stretch: &'a [CallMarks],
 }
 
 /// A planned submission.
@@ -1013,6 +1079,7 @@ impl Planner {
     }
 
     /// A planner with the narrower waits `narrow`.
+    #[cfg(test)]
     pub(crate) fn new(narrow: Narrow) -> Planner {
         Planner { narrow, ..Default::default() }
     }
@@ -1123,7 +1190,10 @@ impl Planner {
         // I1': the calls that are preludes of states alone run on the side
         // queue, if nothing asks the compute part to wait for all of the
         // direct queue.
-        let side_allowed = self.narrow.prelude && !ours && !s.sync && !s.layer && !self.layer_full;
+        // (S4: not with stretches, which come after all the direct work of
+        // their title queue before them.)
+        let stretched = s.stretch.iter().any(|m| m.stretch);
+        let side_allowed = self.narrow.prelude && !ours && !s.sync && !s.layer && !self.layer_full && !stretched;
         let side_at = |i: usize| {
             side_allowed
                 && calls[i].1 == Engine::Direct
@@ -1226,7 +1296,11 @@ impl Planner {
                 }
             }
             Engine::Compute => {
-                if ours || s.layer || self.layer_full {
+                if s.stretch.first().is_some_and(|m| m.stretch) {
+                    // S4: a stretch heading its submission comes after all
+                    // the direct work before it (its title queue's, I1).
+                    self.compute_waits_all(&mut ops, Why::Part);
+                } else if ours || s.layer || self.layer_full {
                     let kinds = self.layer_kinds | s.kinds | ours_kind | if s.layer && s.kinds == 0 { K_SEND } else { 0 };
                     let was = self.c_waited_mark;
                     self.compute_waits_all(&mut ops, if ours { Why::Ours } else { Why::Layer });
@@ -1256,6 +1330,10 @@ impl Planner {
         // A part of it went to the direct queue (no prelude after it goes to
         // the side queue: it would not wait for that part).
         let mut direct_part = false;
+        // S4: its stretches the direct queue has not waited for, and the end
+        // of the call before if it was a stretch (signalled behind it).
+        let mut open: Vec<(End, CallMarks)> = Vec::new();
+        let mut stretch_ended: Option<End> = None;
         for (i, (range, engine)) in calls.iter().enumerate() {
             let engine = *engine;
             if !direct_part && side_at(i) && (i > 0 || lead_side) {
@@ -1293,15 +1371,53 @@ impl Planner {
             if engine == Engine::Direct {
                 direct_part = true;
             }
+            let mark = s.stretch.get(i);
             if on.is_some_and(|prev| prev != engine) {
                 match engine {
                     Engine::Compute => self.compute_waits_all(&mut ops, Why::Part),
+                    // S4: behind a stretch, signalled already, as below.
+                    Engine::Direct if stretch_ended.is_some() => {}
                     Engine::Direct => {
                         let end = self.signal_compute(&mut ops);
                         self.direct_waits(&mut ops, end, Why::Part);
                     }
                 }
             }
+            // S4: a direct call behind stretches of this submission not
+            // waited for waits for the latest one it may depend on: one with
+            // a full title barrier after its work, any if the call has one
+            // (or work of the layer's own not known here), one naming a
+            // texture it names.
+            if engine == Engine::Direct && !open.is_empty() {
+                let m = mark.cloned().unwrap_or(CallMarks { full: true, ..Default::default() });
+                let need = open
+                    .iter()
+                    .rev()
+                    .find_map(|(e, o)| {
+                        let why = if o.full {
+                            S_WAIT_FULL
+                        } else if m.full {
+                            S_WAIT_CALL
+                        } else if meets_sorted(&o.textures, &m.textures) {
+                            S_WAIT_TEXTURE
+                        } else {
+                            return None;
+                        };
+                        Some((*e, why))
+                    });
+                match need {
+                    Some((e, why)) => {
+                        self.direct_waits(&mut ops, e, Why::Stretch);
+                        STRETCH_STATS[why].fetch_add(1, Relaxed);
+                    }
+                    None => {
+                        STRETCH_STATS[S_BESIDE].fetch_add(1, Relaxed);
+                    }
+                }
+                let waited = self.d_waited;
+                open.retain(|(e, _)| e.value > waited);
+            }
+            stretch_ended = None;
             self.sent[engine as usize] += 1;
             if engine == Engine::Direct {
                 self.direct_new = true;
@@ -1309,6 +1425,29 @@ impl Planner {
             parts.push(Part { engine, at: self.sent[engine as usize], behind: self.behind[engine as usize] });
             ops.push(Op::Run(range.clone(), engine));
             on = Some(engine);
+            // S4: a stretch is signalled behind, and stays open.
+            if engine == Engine::Compute
+                && let Some(m) = mark.filter(|m| m.stretch)
+            {
+                let end = self.signal_compute(&mut ops);
+                STRETCH_STATS[S_SENT].fetch_add(1, Relaxed);
+                open.push((end, m.clone()));
+                stretch_ended = Some(end);
+            }
+        }
+        if !s.stretch.is_empty() && s.stretch.iter().any(|m| m.stretch) {
+            STRETCH_STATS[S_SUBMISSIONS].fetch_add(1, Relaxed);
+        }
+        // S4: the submission's end on the direct queue stands behind its
+        // stretches, also where it ended on one (the title's next submission
+        // to its queue comes after all of this one).
+        if let Some((last, _)) = open.last() {
+            let last = *last;
+            if last.value > self.d_waited {
+                STRETCH_STATS[S_JOINED].fetch_add(1, Relaxed);
+            }
+            self.direct_waits(&mut ops, last, Why::Stretch);
+            on = Some(Engine::Direct);
         }
         // Its end (I5): the compute fence behind a compute part, the host
         // fence on the direct queue always.
@@ -1672,6 +1811,8 @@ pub(crate) struct Ask {
     textures: Vec<usize>,
     /// I3'': the host textures the uploads of its preludes write.
     uploads: Vec<usize>,
+    /// S4: by run, what it is to the stretches (empty without them).
+    runs: Vec<RunMarks>,
     touches: Option<Arc<Touches>>,
     /// By run: its list (the pointer of its `ID3D12CommandList`) and what
     /// its prelude records (`PRE_` bits, 0: none).
@@ -1706,7 +1847,13 @@ impl Ask {
             }
             Arc::new(t)
         });
-        Ask { number, title, layer, kinds: kinds_of(kept), textures, uploads, touches, leads }
+        Ask { number, title, layer, kinds: kinds_of(kept), textures, uploads, runs: Vec::new(), touches, leads }
+    }
+
+    /// S4: what each run is to the stretches ([`RunMarks::of`]).
+    pub(crate) fn with_runs(mut self, runs: Vec<RunMarks>) -> Ask {
+        self.runs = runs;
+        self
     }
 }
 
@@ -1782,6 +1929,297 @@ fn count_lead(range: std::ops::Range<usize>, lists: &[Option<ID3D12CommandList>]
             count.fetch_add(1, Relaxed);
         }
     }
+}
+
+/// `DARNER_STRETCH_QUEUE` (S4 in the module's notes).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StretchMode {
+    Off,
+    /// `1`: stretches of the title's direct lists run on the compute queue.
+    On,
+    /// `check`: as `1`, with what may run at once looked at ([`stretch_pairs`]).
+    Check,
+}
+
+/// `DARNER_STRETCH_QUEUE=1|check` (with `DARNER_ASYNC_QUEUE=1|check` and
+/// `DARNER_Q2_RANGES=1`; off by default).
+pub(crate) fn stretch_mode() -> StretchMode {
+    static MODE: OnceLock<StretchMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let asked = match std::env::var("DARNER_STRETCH_QUEUE").as_deref().map(str::trim) {
+            Ok("1") => StretchMode::On,
+            Ok("check") => StretchMode::Check,
+            _ => StretchMode::Off,
+        };
+        if asked != StretchMode::Off && !ranges() {
+            tracing::warn!(
+                "DARNER_STRETCH_QUEUE is left off: it needs DARNER_ASYNC_QUEUE=1 (or =check) and DARNER_Q2_RANGES=1 (the layer's \
+                 work behind a stretch would wait for all of the compute queue)"
+            );
+            return StretchMode::Off;
+        }
+        if asked != StretchMode::Off {
+            tracing::info!(
+                least = stretch_least(),
+                "DARNER_STRETCH_QUEUE: runs of at least {} dispatches in the title's direct lists record as compute lists and run \
+                 on the compute queue; direct work after one in its submission runs beside it up to a title barrier that is not a \
+                 transition of a texture, or a texture both name (S4)",
+                stretch_least()
+            );
+        }
+        asked
+    })
+}
+
+/// Whether stretches are cut out of the title's direct lists now: asked
+/// for, and the title's compute lists record as compute lists.
+pub(crate) fn stretches() -> bool {
+    stretch_mode() != StretchMode::Off && compute_lists()
+}
+
+/// The fewest dispatches a run of compute in a title direct list needs to
+/// become a stretch (`DARNER_STRETCH_MIN`, 16: a proxy for its card time,
+/// about 25 us a dispatch in the lighting stretch).
+pub(crate) fn stretch_least() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DARNER_STRETCH_MIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16).max(1))
+}
+
+/// What a host list is to the stretches (`super::HostList::stretch`): set
+/// while it records, cleared at its reset.
+#[derive(Default, Debug)]
+pub(crate) struct PartMarks {
+    /// 0: not a stretch; 1: a stretch; 2: a stretch with a title barrier of
+    /// the full kind after its first dispatch ([`PartMarks::full_op`]).
+    kind: std::sync::atomic::AtomicU8,
+    /// A title barrier of the full kind was recorded into it (direct parts).
+    full: std::sync::atomic::AtomicBool,
+    /// Dispatches recorded into it as a stretch.
+    dispatches: std::sync::atomic::AtomicU32,
+    /// A stretch: a full barrier came after its work; the next dispatch
+    /// begins a new part.
+    split: std::sync::atomic::AtomicBool,
+}
+
+impl PartMarks {
+    pub(crate) fn clear(&self) {
+        self.kind.store(0, Relaxed);
+        self.full.store(false, Relaxed);
+        self.dispatches.store(0, Relaxed);
+        self.split.store(false, Relaxed);
+    }
+
+    /// The list records a stretch from here on.
+    pub(crate) fn begin(&self) {
+        self.kind.store(1, Relaxed);
+        STRETCH_STATS[S_PARTS].fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn is_stretch(&self) -> bool {
+        self.kind.load(Relaxed) != 0
+    }
+
+    /// A dispatch recorded into a stretch.
+    pub(crate) fn dispatched(&self) {
+        self.dispatches.fetch_add(1, Relaxed);
+        STRETCH_STATS[S_DISPATCHES].fetch_add(1, Relaxed);
+    }
+
+    /// A title barrier of the full kind is recorded into the list: every
+    /// later piece of work of the title queue may depend on all before it.
+    pub(crate) fn full_op(&self) {
+        self.full.store(true, Relaxed);
+        if self.is_stretch() && self.dispatches.load(Relaxed) > 0 {
+            self.kind.store(2, Relaxed);
+            self.split.store(true, Relaxed);
+        }
+    }
+
+    /// Whether the next dispatch of a stretch begins a new part.
+    pub(crate) fn take_split(&self) -> bool {
+        let split = self.split.swap(false, Relaxed);
+        if split {
+            STRETCH_STATS[S_SPLITS].fetch_add(1, Relaxed);
+        }
+        split
+    }
+
+    fn kind(&self) -> u8 {
+        self.kind.load(Relaxed)
+    }
+}
+
+/// What a run of a submission is to the stretches, taken at submission
+/// ([`Ask::with_runs`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RunMarks {
+    /// Its list (the pointer of its `ID3D12CommandList`).
+    pub(crate) raw: usize,
+    /// [`PartMarks`]' kind.
+    pub(crate) kind: u8,
+    /// A title barrier of the full kind in it.
+    pub(crate) full: bool,
+    /// The host textures it names, sorted.
+    pub(crate) textures: Vec<usize>,
+}
+
+impl RunMarks {
+    pub(crate) fn of(run: &super::HostList, raw: usize) -> RunMarks {
+        let mut textures: Vec<usize> = run.states.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
+        textures.sort_unstable();
+        RunMarks { raw, kind: run.stretch.kind(), full: run.stretch.full.load(Relaxed), textures }
+    }
+}
+
+/// A call of a submission as the stretches see it ([`Shape::stretch`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CallMarks {
+    /// A compute call of stretches (S4).
+    pub(crate) stretch: bool,
+    /// Of a stretch: a title barrier of the full kind after its first
+    /// dispatch. Of a direct call: one anywhere in it, or a list of the
+    /// layer's own whose work is not known here.
+    pub(crate) full: bool,
+    /// The host textures it names (a prelude: those of the run it leads).
+    pub(crate) textures: Vec<usize>,
+}
+
+/// Counts of the stretches since the last line: parts begun (recording),
+/// dispatches in them, splits at a title barrier, and at submission:
+/// stretch calls sent; direct calls behind a stretch not waited for that
+/// ran beside it, that waited for one (its full barrier, one in the call,
+/// a texture both name), submissions joined at their end; with `check`,
+/// pairs that may run at once and of them against the rule.
+static STRETCH_STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+const S_PARTS: usize = 0;
+const S_DISPATCHES: usize = 1;
+const S_SPLITS: usize = 2;
+const S_SENT: usize = 3;
+const S_BESIDE: usize = 4;
+const S_WAIT_FULL: usize = 5;
+const S_WAIT_CALL: usize = 6;
+const S_WAIT_TEXTURE: usize = 7;
+const S_JOINED: usize = 8;
+const S_PAIRS: usize = 9;
+const S_BAD: usize = 10;
+/// Submissions with a stretch.
+const S_SUBMISSIONS: usize = 11;
+
+/// The calls of a submission as the stretches see them: by list, its run
+/// (`runs`, by `raw`) or the run it leads (a prelude); any other list is
+/// work of the layer's own not known here (full).
+fn call_marks(calls: &[(std::ops::Range<usize>, Engine)], raws: &[usize], runs: &[RunMarks]) -> Vec<CallMarks> {
+    let run_of = |raw: usize| runs.iter().find(|r| r.raw == raw && raw != 0);
+    calls
+        .iter()
+        .map(|(range, engine)| {
+            let mut m = CallMarks { stretch: *engine == Engine::Compute, ..Default::default() };
+            for i in range.clone() {
+                let raw = raws.get(i).copied().unwrap_or(0);
+                match (run_of(raw), raws.get(i + 1).and_then(|&n| run_of(n))) {
+                    (Some(r), _) => {
+                        if *engine == Engine::Compute {
+                            m.stretch &= r.kind != 0;
+                            m.full |= r.kind == 2;
+                        } else {
+                            m.full |= r.full;
+                        }
+                        m.textures.extend_from_slice(&r.textures);
+                    }
+                    (None, Some(next)) if *engine == Engine::Direct => m.textures.extend_from_slice(&next.textures),
+                    _ => {
+                        m.stretch = false;
+                        m.full = true;
+                    }
+                }
+            }
+            m.textures.sort_unstable();
+            m.textures.dedup();
+            m
+        })
+        .collect()
+}
+
+/// Where a submission's calls are cut further for the stretches: after a
+/// stretch list with a full barrier followed by more compute lists, and
+/// around every list of the layer's own (so the direct lists beside them
+/// need not wait for what those do): `cuts` with these added, sorted.
+fn stretch_cuts(engines: &[Engine], raws: &[usize], runs: &[RunMarks], cuts: &[usize]) -> Vec<usize> {
+    let run_of = |raw: usize| runs.iter().find(|r| r.raw == raw && raw != 0);
+    let mut out = cuts.to_vec();
+    for i in 0..raws.len() {
+        let raw = raws[i];
+        let is_run = run_of(raw).is_some();
+        let leads = raws.get(i + 1).is_some_and(|&n| run_of(n).is_some());
+        if !is_run && !leads && engines[i] == Engine::Direct {
+            out.push(i);
+            out.push(i + 1);
+        }
+        if run_of(raw).is_some_and(|r| r.kind == 2) && engines.get(i + 1) == Some(&Engine::Compute) {
+            out.push(i + 1);
+        }
+    }
+    out.retain(|&c| c > 0 && c < raws.len());
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// `check`: in the ops of a planned submission, the pairs of a stretch
+/// call and a later direct call of it that may run at once (no wait of the
+/// direct queue for the stretch's signal between them), and of them those
+/// the rule (S4) does not allow: a full barrier on either side, a texture
+/// both name. `marks` by call, in the order of the `Run` ops.
+pub(crate) fn stretch_pairs(ops: &[Op], marks: &[CallMarks]) -> (u64, u64) {
+    let (mut pairs, mut bad) = (0, 0);
+    // Stretches run: (the compute signal behind them, their marks).
+    let mut open: Vec<(u64, &CallMarks)> = Vec::new();
+    let mut waited = 0u64;
+    let mut call = 0usize;
+    let mut last_stretch: Option<&CallMarks> = None;
+    for op in ops {
+        match op {
+            Op::Run(_, engine) => {
+                let m = marks.get(call);
+                call += 1;
+                match (engine, m) {
+                    (Engine::Compute, Some(m)) if m.stretch => last_stretch = Some(m),
+                    (Engine::Direct, Some(m)) => {
+                        for (seq, s) in &open {
+                            if *seq > waited {
+                                pairs += 1;
+                                if s.full || m.full || meets_sorted(&s.textures, &m.textures) {
+                                    bad += 1;
+                                }
+                            }
+                        }
+                    }
+                    _ => last_stretch = None,
+                }
+            }
+            Op::SignalCompute(seq) => {
+                if let Some(s) = last_stretch.take() {
+                    open.push((*seq, s));
+                }
+            }
+            Op::DirectWaits(seq, _) => waited = waited.max(*seq),
+            _ => {}
+        }
+    }
+    (pairs, bad)
+}
+
+/// Whether two sorted lists share an element.
+fn meets_sorted(a: &[usize], b: &[usize]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => return true,
+        }
+    }
+    false
 }
 
 /// Flights in the air a title wait was passed for (I2).
@@ -1953,7 +2391,18 @@ unsafe fn send_overlap(
     // ([`order_for`]): the plan is the order on the queues.
     let _order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
     let engines = engines(lists);
-    let calls = calls(&engines, cuts);
+    // S4: with stretches among the lists, cut further where they need it and
+    // see what each call is to them.
+    let runs = ask.map_or(&[][..], |a| &a.runs[..]);
+    let stretched = !runs.is_empty() && runs.iter().any(|r| r.kind != 0);
+    let raws: Vec<usize> = if stretched {
+        lists.iter().map(|l| l.as_ref().map_or(0, |l| l.as_raw() as usize)).collect()
+    } else {
+        Vec::new()
+    };
+    let more_cuts = if stretched { stretch_cuts(&engines, &raws, runs, cuts) } else { Vec::new() };
+    let calls = calls(&engines, if stretched { &more_cuts } else { cuts });
+    let marks = if stretched { call_marks(&calls, &raws, runs) } else { Vec::new() };
     let finished = super::FINISHED.load(std::sync::atomic::Ordering::Acquire);
     let passed: Passed = std::mem::take(&mut *PASSED.lock().unwrap_or_else(|e| e.into_inner()));
     let compute = engines.contains(&Engine::Compute);
@@ -1972,11 +2421,24 @@ unsafe fn send_overlap(
             textures: &a.textures,
             uploads: &a.uploads,
             side: &side,
+            stretch: &marks,
         },
-        None => Shape { number: 0, title: None, layer: true, kinds: K_OURS, sync: true, textures: &[], uploads: &[], side: &[] },
+        None => Shape { number: 0, title: None, layer: true, kinds: K_OURS, sync: true, textures: &[], uploads: &[], side: &[], stretch: &[] },
     };
     let mut state = q.state.lock().unwrap_or_else(|e| e.into_inner());
     let planned = state.plan.plan(&calls, value, &shape, finished, &passed);
+    if stretched && stretch_mode() == StretchMode::Check {
+        let (pairs, bad) = stretch_pairs(&planned.ops, &marks);
+        STRETCH_STATS[S_PAIRS].fetch_add(pairs, Relaxed);
+        if bad > 0 && STRETCH_STATS[S_BAD].fetch_add(bad, Relaxed) == 0 {
+            tracing::warn!(
+                number = shape.number,
+                value,
+                "DARNER_STRETCH_QUEUE=check: a stretch and a direct call of a submission may run at once against S4 (logged once; \
+                 counted on the line)"
+            );
+        }
+    }
     SENT[0].fetch_add(1, Relaxed);
     if compute {
         STATS[SUBMISSIONS].fetch_add(1, Relaxed);
@@ -2726,6 +3188,34 @@ pub(crate) fn line(frames: f64) {
             per(r[N_RANGED_FREE]),
         );
     }
+    if stretch_mode() != StretchMode::Off {
+        let s: Vec<f64> = STRETCH_STATS.iter().map(|s| per(s.swap(0, Relaxed))).collect();
+        let check = if stretch_mode() == StretchMode::Check {
+            format!(
+                "; checked: {:.1} pairs of a stretch and a direct call that may run at once, {:.2} of them against S4 (should be 0)",
+                s[S_PAIRS], s[S_BAD]
+            )
+        } else {
+            String::new()
+        };
+        tracing::info!(
+            "stretches per frame (DARNER_STRETCH_QUEUE, S4): {:.1} parts begun in the title's direct lists, {:.0} dispatches in \
+             them, {:.1} split at a full title barrier; {:.1} submissions with stretches, {:.1} stretch calls on the compute \
+             queue; direct calls behind a stretch not waited for: {:.1} ran beside it, waited for one with a full barrier \
+             {:.1}, for a full barrier or work of the layer's own in the call {:.1}, for a texture both name {:.1}; \
+             submissions whose end waited for a stretch {:.1}{check}",
+            s[S_PARTS],
+            s[S_DISPATCHES],
+            s[S_SPLITS],
+            s[S_SUBMISSIONS],
+            s[S_SENT],
+            s[S_BESIDE],
+            s[S_WAIT_FULL],
+            s[S_WAIT_CALL],
+            s[S_WAIT_TEXTURE],
+            s[S_JOINED],
+        );
+    }
     if checking() {
         let c = std::mem::take(&mut state.check.counts);
         tracing::info!(
@@ -2845,7 +3335,7 @@ mod tests {
     const TITLE_COMPUTE: Option<u32> = Some(2);
 
     fn shape(number: u64, title: Option<u32>) -> Shape<'static> {
-        Shape { number, title, layer: false, kinds: 0, sync: false, textures: &[], uploads: &[], side: &[] }
+        Shape { number, title, layer: false, kinds: 0, sync: false, textures: &[], uploads: &[], side: &[], stretch: &[] }
     }
 
     /// The waits a plan holds, in order.
@@ -3039,7 +3529,7 @@ mod tests {
         let a = one(&mut p, C, 1, shape(1, TITLE_COMPUTE), 0);
         let ours = one(&mut p, D, 2, shape(2, None), 0);
         assert_eq!(waits(&ours), vec![Op::DirectWaits(a.end.value, Why::Ours)]);
-        let sync = Shape { number: 0, title: None, layer: true, kinds: K_OURS, sync: true, textures: &[], uploads: &[], side: &[] };
+        let sync = Shape { number: 0, title: None, layer: true, kinds: K_OURS, sync: true, textures: &[], uploads: &[], side: &[], stretch: &[] };
         let s = p.plan(&[(0..1, C)], 3, &sync, 0, &Passed::default());
         assert_eq!(s.end.engine, D);
         assert!(s.ops.ends_with(&[Op::SignalCompute(2), Op::DirectWaits(2, Why::End), Op::SignalHost(3)]));
@@ -3485,5 +3975,114 @@ mod tests {
             assert_eq!(waits(&a).len(), 1, "{s:?}");
             assert!(matches!(waits(&a)[0], Op::DirectWaits(v, _) if v == c.end.value));
         }
+    }
+
+    // S4 (`DARNER_STRETCH_QUEUE`).
+
+    fn direct_mark(full: bool, textures: &[usize]) -> CallMarks {
+        CallMarks { stretch: false, full, textures: textures.to_vec() }
+    }
+
+    fn stretch_mark(full: bool, textures: &[usize]) -> CallMarks {
+        CallMarks { stretch: true, full, textures: textures.to_vec() }
+    }
+
+    const D_S_D: [(std::ops::Range<usize>, Engine); 3] = [(0..1, D), (1..2, C), (2..3, D)];
+
+    /// A direct call behind a stretch that shares nothing with it runs
+    /// beside it; the submission's end waits for it.
+    #[test]
+    fn direct_work_runs_beside_a_stretch_up_to_the_end() {
+        let marks = [direct_mark(false, &[1]), stretch_mark(false, &[2]), direct_mark(false, &[3])];
+        let mut p = Planner::with_ranges(Narrow::default(), true);
+        let s = p.plan(&D_S_D, 1, &Shape { stretch: &marks, ..shape(1, TITLE_DIRECT) }, 0, &Passed::default());
+        assert_eq!(
+            s.ops,
+            vec![
+                Op::Run(0..1, D),
+                Op::Mark(1),
+                Op::ComputeWaitsMark(1, Why::Part),
+                Op::Run(1..2, C),
+                Op::SignalCompute(1),
+                Op::Run(2..3, D),
+                Op::DirectWaits(1, Why::Stretch),
+                Op::SignalHost(1),
+            ]
+        );
+        assert_eq!(s.end.engine, D, "joined: the host fence covers the stretch");
+        assert_eq!(stretch_pairs(&s.ops, &marks), (1, 0));
+    }
+
+    /// A stretch with a full barrier after its work, a direct call with one,
+    /// a texture both name: the direct call waits for the stretch.
+    #[test]
+    fn a_direct_call_waits_for_a_stretch_it_may_depend_on() {
+        for (stretch, direct) in [
+            (stretch_mark(true, &[2]), direct_mark(false, &[3])),
+            (stretch_mark(false, &[2]), direct_mark(true, &[3])),
+            (stretch_mark(false, &[2, 5]), direct_mark(false, &[3, 5])),
+        ] {
+            let marks = [direct_mark(false, &[]), stretch.clone(), direct.clone()];
+            let mut p = Planner::with_ranges(Narrow::default(), true);
+            let s = p.plan(&D_S_D, 1, &Shape { stretch: &marks, ..shape(1, TITLE_DIRECT) }, 0, &Passed::default());
+            let at = s.ops.iter().position(|op| *op == Op::Run(2..3, D)).unwrap();
+            assert_eq!(s.ops[at - 1], Op::DirectWaits(1, Why::Stretch), "{stretch:?} {direct:?}");
+            assert_eq!(stretch_pairs(&s.ops, &marks), (0, 0));
+        }
+    }
+
+    /// Only the latest stretch a call depends on is waited for (the compute
+    /// queue runs in order); a later free stretch stays beside.
+    #[test]
+    fn a_split_stretch_leaves_its_free_part_beside() {
+        let calls = [(0..1, D), (1..2, C), (2..3, C), (3..4, D)];
+        let marks = [direct_mark(false, &[]), stretch_mark(true, &[2]), stretch_mark(false, &[4]), direct_mark(false, &[3])];
+        let mut p = Planner::with_ranges(Narrow::default(), true);
+        let s = p.plan(&calls, 1, &Shape { stretch: &marks, ..shape(1, TITLE_DIRECT) }, 0, &Passed::default());
+        let at = s.ops.iter().position(|op| *op == Op::Run(3..4, D)).unwrap();
+        assert_eq!(s.ops[at - 1], Op::DirectWaits(1, Why::Stretch));
+        assert_eq!(stretch_pairs(&s.ops, &marks), (1, 0), "beside the second part");
+        assert!(s.ops.ends_with(&[Op::DirectWaits(2, Why::Stretch), Op::SignalHost(1)]));
+    }
+
+    /// A submission ending on a stretch ends on the direct queue behind it
+    /// (the title's next submission to its queue comes after all of it); one
+    /// heading with a stretch has it behind all the direct work before.
+    #[test]
+    fn a_submissions_stretches_end_and_begin_in_the_title_order() {
+        let marks = [direct_mark(false, &[]), stretch_mark(false, &[2])];
+        let mut p = Planner::with_ranges(Narrow::default(), true);
+        let s = p.plan(&D_S_D[..2], 7, &Shape { stretch: &marks, ..shape(1, TITLE_DIRECT) }, 0, &Passed::default());
+        assert_eq!(s.end.engine, D);
+        assert!(s.ops.ends_with(&[Op::SignalCompute(1), Op::DirectWaits(1, Why::Stretch), Op::SignalHost(7)]));
+        assert!(p.book.is_empty());
+        let first = [stretch_mark(false, &[2]), direct_mark(false, &[3])];
+        let mut q = Planner::with_ranges(Narrow::default(), true);
+        one(&mut q, D, 1, shape(1, TITLE_DIRECT), 0);
+        let t = q.plan(&[(0..1, C), (1..2, D)], 2, &Shape { stretch: &first, ..shape(2, TITLE_DIRECT) }, 0, &Passed::default());
+        assert_eq!(t.ops[..2], [Op::Mark(1), Op::ComputeWaitsMark(1, Why::Part)]);
+        assert_eq!(stretch_pairs(&t.ops, &first), (1, 0));
+    }
+
+    /// The calls as the stretches see them, and the cuts they need.
+    #[test]
+    fn calls_are_marked_and_cut_for_the_stretches() {
+        let run = |raw, kind, full, textures: &[usize]| RunMarks { raw, kind, full, textures: textures.to_vec() };
+        // prelude(10), run 10 (direct), run 20 (stretch, full), run 30
+        // (stretch), prelude(40), run 40 (direct, full barrier), compare 99.
+        let raws = [1, 10, 20, 30, 2, 40, 99];
+        let engines = [D, D, C, C, D, D, D];
+        let runs =
+            [run(10, 0, false, &[1]), run(20, 2, false, &[2]), run(30, 1, false, &[3]), run(40, 0, true, &[4])];
+        let cuts = stretch_cuts(&engines, &raws, &runs, &[]);
+        assert_eq!(cuts, vec![3, 6]);
+        let calls = calls(&engines, &cuts);
+        assert_eq!(calls, vec![(0..2, D), (2..3, C), (3..4, C), (4..6, D), (6..7, D)]);
+        let marks = call_marks(&calls, &raws, &runs);
+        assert_eq!(marks[0], direct_mark(false, &[1]));
+        assert_eq!(marks[1], stretch_mark(true, &[2]));
+        assert_eq!(marks[2], stretch_mark(false, &[3]));
+        assert_eq!(marks[3], direct_mark(true, &[4]));
+        assert_eq!(marks[4], direct_mark(true, &[]), "work of the layer's own: full");
     }
 }

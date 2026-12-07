@@ -1322,6 +1322,92 @@ fn compute_cut(op: u64, w: &[u64], list: This) -> Option<crate::host::q2::Cut> {
     }
 }
 
+/// Whether the call `op` with words `w` is a dispatch a compute list holds
+/// (`crate::host::q2` S4): a plain one, or an indirect execution of
+/// dispatches.
+#[cfg(windows)]
+fn is_dispatch(op: u64, w: &[u64], list: This) -> bool {
+    op == Plain::DISPATCH as u64
+        || op == Plain::DISPATCH_X as u64
+        || (op == Plain::EXECUTE_INDIRECT as u64 && compute_cut(op, w, list).is_none())
+}
+
+/// `DARNER_STRETCH_QUEUE` (S4): whether the title's call `op` orders every
+/// later piece of work of its queue behind all work before it, as far as
+/// the layer knows: a barrier that is not a transition of a texture the
+/// host has (a UAV or aliasing barrier, a buffer's transition, barrier
+/// groups), a pipeline sync, a wait for a memory value. A transition of a
+/// host texture orders only work naming that texture, which the stretches
+/// order by the textures both name.
+#[cfg(windows)]
+fn full_kind(op: u64, w: &[u64]) -> bool {
+    match op {
+        BARRIER => {
+            let n = w.first().map_or(0, |&n| n as usize);
+            let barriers: *const super::Barrier = at_or(w, 1);
+            // SAFETY: `n` barriers written down by `barrier`.
+            let barriers = if n == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(barriers, n) } };
+            barriers.iter().any(|b| b.kind != 0 || crate::resource::host_copy(b.first).is_none())
+        }
+        BARRIER_GROUPS => true,
+        o => o == Plain::SYNC as u64 || o == Plain::WAIT_VALUE as u64 || o == Plain::WAIT_VALUE64 as u64,
+    }
+}
+
+/// `DARNER_STRETCH_QUEUE` (S4), before the call `op` (words `w`) of a title
+/// direct list `list` is translated, `rest` the stream after it (from word
+/// `at` on): a dispatch in a direct part that begins a run of at least
+/// [`crate::host::q2::stretch_least`] dispatches before a call a compute list
+/// cannot hold (as far as this piece of the stream shows) begins a stretch
+/// ([`super::stretch_cut`]); a shorter run is passed over to its end
+/// (`quiet_until`). A dispatch in a stretch part after a full barrier there
+/// begins a new part. Dispatches in stretches are counted.
+#[cfg(windows)]
+fn stretch_before(list: This, op: u64, w: &[u64], rest: &[u64], at: usize, quiet_until: &mut usize) {
+    use crate::host::q2::Engine;
+    if !is_dispatch(op, w, list) {
+        return;
+    }
+    let Some(host) = super::recording_host(list) else {
+        return;
+    };
+    if host.engine() == Engine::Compute {
+        if host.stretch.is_stretch() {
+            if host.stretch.take_split() {
+                super::stretch_cut(list);
+            }
+            if let Some(host) = super::recording_host(list) {
+                host.stretch.dispatched();
+            }
+        }
+        return;
+    }
+    if at < *quiet_until || super::compute_twins_ahead(list) {
+        return;
+    }
+    let least = crate::host::q2::stretch_least();
+    let (mut n, mut j) = (1u32, 0usize);
+    while j < rest.len() && n < least {
+        let (next, len) = (rest[j] & 0xffff, (rest[j] >> 16) as usize);
+        let words = &rest[(j + 1).min(rest.len())..(j + 1 + len).min(rest.len())];
+        if compute_cut(next, words, list).is_some() {
+            break;
+        }
+        if is_dispatch(next, words, list) {
+            n += 1;
+        }
+        j += 1 + len;
+    }
+    if n >= least {
+        super::stretch_cut(list);
+        if let Some(host) = super::recording_host(list).filter(|h| h.stretch.is_stretch()) {
+            host.stretch.dispatched();
+        }
+    } else {
+        *quiet_until = at + j;
+    }
+}
+
 /// Ends [`super::QUIET`] when a stream is done, also if it unwinds.
 struct Quiet;
 
@@ -1343,6 +1429,14 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
     let compute = crate::host::q2::compute_lists();
     #[cfg(test)]
     let compute = false;
+    // `DARNER_STRETCH_QUEUE` (S4): of the title's direct lists only; no run
+    // of dispatches begins a stretch before `quiet_until` (a run looked at
+    // and found too short).
+    #[cfg(not(test))]
+    let stretch = crate::host::q2::stretches() && super::title_kind(list) == 0;
+    #[cfg(test)]
+    let stretch = false;
+    let mut quiet_until = 0usize;
     let cut_if = |op: u64, w: &[u64]| {
         if compute
             && super::in_compute_list(list)
@@ -1387,7 +1481,19 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if skip && op != CLOSE && op != RESET {
             continue;
         }
+        // `DARNER_STRETCH_QUEUE` (`crate::host::q2`, S4): a run of dispatches
+        // in a title direct list goes to a compute list of its own; a title
+        // barrier of the full kind is noted on the list it records into.
+        if stretch {
+            stretch_before(list, op, w, &stream[i..], i, &mut quiet_until);
+        }
         cut_if(op, w);
+        if stretch
+            && full_kind(op, w)
+            && let Some(host) = super::recording_host(list)
+        {
+            host.stretch.full_op();
+        }
         if share && !binds_only(op) && !waits(op) {
             super::QUIET.set(Some(0));
         }
