@@ -3224,6 +3224,15 @@ pub(crate) struct HostList {
     /// ([`crate::mesh_rest`]): a draw state that saw another number binds
     /// its pipeline and root signature again.
     rests: std::sync::atomic::AtomicU64,
+    /// Another number each time the layer's own work binds a pipeline, a
+    /// root signature or descriptor heaps on the list outside
+    /// `crate::draw::State::bind` ([`HostList::bound_by_us`]); with
+    /// `DARNER_BIND_KEEP=1` a draw state's tracking of what the list has
+    /// bound is kept while this and [`HostList::recording`] stay.
+    bind_stamp: std::sync::atomic::AtomicU64,
+    /// The draw state that bound on the list last (its address; 0: none),
+    /// [`HostList::bound_by`].
+    binder: std::sync::atomic::AtomicUsize,
     /// Its barriers since its last piece of work, for the threads that record into it
     /// (`crate::barstat`).
     pub(crate) bars: std::sync::Arc<crate::barstat::Shared>,
@@ -10370,6 +10379,8 @@ impl Host {
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
                 mesh_bound: std::sync::atomic::AtomicBool::new(false),
                 rests: std::sync::atomic::AtomicU64::new(0),
+                bind_stamp: std::sync::atomic::AtomicU64::new(next_epoch()),
+                binder: std::sync::atomic::AtomicUsize::new(0),
                 bars: std::sync::Arc::default(),
                 _alive: Counted::new(),
                 meter: AtomicU32::new(meter),
@@ -14838,6 +14849,8 @@ impl HostList {
             Err(e) => fail(format_args!("{}", reset_error("list", &e))),
         }
         drop(lease);
+        // Opened (reset) with nothing bound.
+        self.bound_by_us();
         self.meter
             .store(crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(), Ordering::Relaxed);
         self.mark_opened();
@@ -14914,6 +14927,8 @@ impl HostList {
         let empty = unsafe { self.list.Reset(on, None).and_then(|()| self.list.Close()) };
         drop(lease);
         drop(allocator);
+        // Reset: nothing is bound on it now.
+        self.bound_by_us();
         if let Err(again) = empty {
             tracing::error!(error = %again, "a host command list that did not close could not be closed empty either");
             return false;
@@ -15260,6 +15275,28 @@ impl HostList {
     /// refreshed.
     pub(crate) fn changed_something(&self) {
         self.epoch.store(next_epoch(), Ordering::Relaxed);
+    }
+
+    /// The layer's own work bound a pipeline, a root signature or
+    /// descriptor heaps on the list outside `crate::draw::State::bind`: a
+    /// draw state that keeps its tracking across epochs
+    /// (`DARNER_BIND_KEEP=1`) binds the title's again. Every such site calls
+    /// this or has the draw state forget its own tracking right after; the
+    /// list of them is at `crate::draw::State::follow_host_list`.
+    pub(crate) fn bound_by_us(&self) {
+        self.bind_stamp.store(next_epoch(), Ordering::Relaxed);
+    }
+
+    /// See [`HostList::bound_by_us`].
+    pub(crate) fn bind_stamp(&self) -> u64 {
+        self.bind_stamp.load(Ordering::Relaxed)
+    }
+
+    /// Draw state `state` (its address) binds on the list: whether another
+    /// one bound on it since `state` last did (what `state` tracks as bound
+    /// is then not what the list has). One load when it is the same state.
+    pub(crate) fn bound_by(&self, state: usize) -> bool {
+        self.binder.load(Ordering::Relaxed) != state && self.binder.swap(state, Ordering::Relaxed) != state
     }
 
     /// See [`HostList::changed_something`].
@@ -15687,6 +15724,8 @@ impl HostList {
         self.alias_use_now(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
         record_plane_pass(&self.list, &depth.texture, &plane.texture, &twin.plane_views);
+        // Its view heap, root signature and pipeline are ours.
+        self.bound_by_us();
         self.settle(plane, UNORDERED_ACCESS);
     }
 
@@ -21824,6 +21863,7 @@ impl Meter {
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
         );
         crate::indirect::merge::line(frames);
+        crate::draw::bind_line(frames);
         upq::line(frames);
         heapfeed::line(frames);
         crate::shadow::exact_line(frames);

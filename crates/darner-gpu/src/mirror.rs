@@ -353,6 +353,8 @@ pub(crate) fn light(list: &HostList, lit: This, colour: This, rect: RECT) -> boo
         }
     }
     list.changed_something();
+    // Its heap, root signature and pipeline in place of the title's.
+    list.bound_by_us();
     let n = LIT.fetch_add(1, Relaxed);
     if n < 3 {
         tracing::info!(

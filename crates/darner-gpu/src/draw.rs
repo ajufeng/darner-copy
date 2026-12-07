@@ -283,6 +283,83 @@ mod heap_memo_tests {
     }
 }
 
+#[cfg(test)]
+mod bind_keep_tests {
+    use super::State;
+
+    /// What a bind left as bound on the list, by its tracking.
+    fn bound(s: &mut State) {
+        s.host_pipeline = 7;
+        s.host_roots = [8, 9];
+        s.host_heaps = [1, 2];
+        s.host_heaps_set = true;
+    }
+
+    fn held(s: &State) -> bool {
+        s.host_pipeline == 7 && s.host_roots == [8, 9] && s.host_heaps == [1, 2] && s.host_heaps_set
+    }
+
+    fn cleared(s: &State) -> bool {
+        s.host_pipeline == 0 && s.host_roots == [0; 2] && s.host_heaps == [0; 2] && !s.host_heaps_set
+    }
+
+    /// `DARNER_BIND_KEEP`: kept across changes of epoch (texture states),
+    /// cleared by the layer's own binds, a new recording, another draw state
+    /// binding on the list, and another list. Off: cleared at every epoch.
+    #[test]
+    fn bound_state_follows_recording_and_our_binds_not_epochs() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let list = host.new_list().expect("host list");
+
+        let mut off = State::default();
+        off.follow_host_list_as(&list, false);
+        bound(&mut off);
+        off.follow_host_list_as(&list, false);
+        assert!(held(&off));
+        list.changed_something();
+        off.follow_host_list_as(&list, false);
+        assert!(cleared(&off), "off: a change of epoch clears");
+
+        let mut on = State::default();
+        on.follow_host_list_as(&list, true);
+        bound(&mut on);
+        list.changed_something();
+        on.follow_host_list_as(&list, true);
+        assert!(held(&on), "on: a change of epoch keeps");
+
+        list.bound_by_us();
+        on.follow_host_list_as(&list, true);
+        assert!(cleared(&on), "the layer's own bind clears");
+
+        bound(&mut on);
+        on.follow_host_list_as(&list, true);
+        assert!(held(&on));
+        let mut other = State::default();
+        other.follow_host_list_as(&list, true);
+        on.follow_host_list_as(&list, true);
+        assert!(cleared(&on), "another draw state bound on the list");
+
+        bound(&mut on);
+        let second = host.new_list().expect("second host list");
+        on.follow_host_list_as(&second, true);
+        assert!(cleared(&on), "another list");
+        second.close();
+
+        bound(&mut on);
+        on.follow_host_list_as(&list, true);
+        assert!(cleared(&on), "back on the first list: what the other bound is unknown");
+        bound(&mut on);
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+        on.follow_host_list_as(&list, true);
+        assert!(cleared(&on), "a new recording clears");
+        list.close();
+    }
+}
+
 /// `DARNER_REF_STATS=1` (off by default): where the buffer references draws and
 /// dispatches resolve lie, in the graphics heap's twin or elsewhere, and why tables
 /// get tables of their own ([`ref_line`]). For the address-offset design: a
@@ -1222,12 +1299,23 @@ pub(crate) struct State {
     /// answered, with the host list's [`HostList::recording`] and the heaps they answered
     /// for (0: nothing).
     heap_memo: [(u64, [usize; 2], u64); 2],
-    /// The host list (its address) and its epoch the tracking above is valid
-    /// for. Another list, or the same list once its `HostList::reset` gave it
-    /// a new epoch, has none of what the tracking says bound: a change here
-    /// clears it, so a pipeline whose root signature a previous recording
-    /// bound does not skip `Set*RootSignature` on a list without one (#2237).
-    host_list: (usize, u64),
+    /// The host list (its address) and its epoch (with `DARNER_BIND_KEEP=1`:
+    /// its recording and bind stamp) the tracking above is valid for.
+    /// Another list, or the same list once its `HostList::reset` gave it a
+    /// new recording, has none of what the tracking says bound: a change
+    /// here clears it, so a pipeline whose root signature a previous
+    /// recording bound does not skip `Set*RootSignature` on a list without
+    /// one (#2237). See [`State::follow_host_list`].
+    host_list: (usize, u64, u64),
+    /// `DARNER_BIND_STATS=1`: the list's (epoch, recording, bind stamp) at
+    /// the last bind, to tell a change of epoch alone.
+    bind_seen: (u64, u64, u64),
+    /// `DARNER_BIND_STATS=1`: what the tracking held when a change of epoch
+    /// alone cleared it (pipeline, roots, heaps; 0 / `None`: nothing): a set
+    /// of the same value after it was needless ([`BindStats`]).
+    lost_pipeline: usize,
+    lost_roots: [usize; 2],
+    lost_heaps: Option<[usize; 2]>,
     /// The host list's [`HostList::rests`] when this state last bound: a
     /// rest pipeline since replaced the pipeline and graphics root
     /// signature it bound (`crate::mesh_rest`).
@@ -2677,6 +2765,81 @@ fn dropped(pipeline: usize) {
     }
 }
 
+/// `DARNER_BIND_KEEP=1` (off; `DARNER_AB` can flip it): what a host list has
+/// bound (pipeline, root signatures, descriptor heaps) is kept across changes
+/// of its epoch, cleared only at a new recording or when the layer's own work
+/// bound something there ([`State::follow_host_list`]).
+pub(crate) fn bind_keep() -> bool {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let on = crate::asked_for!("DARNER_BIND_KEEP");
+    if on {
+        SAID.call_once(|| {
+            tracing::info!("DARNER_BIND_KEEP=1: the host list's pipeline, root signature and heaps are kept across texture state changes");
+        });
+    }
+    on
+}
+
+/// `DARNER_BIND_STATS=1`: [`BindStats`] counted, their line once a frame
+/// report ([`bind_line`]). Read once.
+fn bind_stats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_BIND_STATS").is_some_and(|v| v == "1"))
+}
+
+/// What [`State::bind`] records (`DARNER_BIND_STATS=1`), in [`BIND_STATS`].
+#[derive(Clone, Copy)]
+enum BindStats {
+    /// Draws and dispatches bound.
+    Binds,
+    /// `SetDescriptorHeaps`; then the same heaps as before a clear for a
+    /// change of epoch alone.
+    Heaps,
+    HeapsSame,
+    /// `SetGraphicsRootSignature` and `SetComputeRootSignature`; then the same.
+    Roots,
+    RootsSame,
+    /// `SetPipelineState`; then the same.
+    Pipelines,
+    PipelinesSame,
+    /// Binds that found the list's epoch moved and nothing else.
+    Epochs,
+    /// Of those, binds that kept what the list has bound (`DARNER_BIND_KEEP=1`).
+    Kept,
+}
+
+impl BindStats {
+    /// A call of this kind recorded; `same`: the value cleared for an epoch alone.
+    fn add(self, same: bool) {
+        crate::tally::add(&BIND_STATS[self as usize], 1);
+        if same {
+            crate::tally::add(&BIND_STATS[self as usize + 1], 1);
+        }
+    }
+}
+
+static BIND_STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// `DARNER_BIND_STATS=1`: the line of [`BindStats`] per frame over the last
+/// `frames`.
+pub(crate) fn bind_line(frames: f64) {
+    if !bind_stats() || frames <= 0.0 {
+        return;
+    }
+    let take = |k: BindStats| BIND_STATS[k as usize].swap(0, Ordering::Relaxed) as f64 / frames;
+    let (binds, epochs, kept) = (take(BindStats::Binds), take(BindStats::Epochs), take(BindStats::Kept));
+    let (heaps, heaps_same) = (take(BindStats::Heaps), take(BindStats::HeapsSame));
+    let (roots, roots_same) = (take(BindStats::Roots), take(BindStats::RootsSame));
+    let (pipelines, pipelines_same) = (take(BindStats::Pipelines), take(BindStats::PipelinesSame));
+    tracing::info!(
+        "binds per frame (DARNER_BIND_KEEP {}): {binds:.0} draws and dispatches bound; SetDescriptorHeaps \
+         {heaps:.0} ({heaps_same:.0} the same as before a change of epoch alone), root signatures {roots:.0} \
+         ({roots_same:.0} the same), SetPipelineState {pipelines:.0} ({pipelines_same:.0} the same); {epochs:.0} \
+         binds after a change of epoch alone, {kept:.0} of them kept what the list had bound",
+        if bind_keep() { "on" } else { "off" }
+    );
+}
+
 /// Dispatches run on the host so far.
 static DISPATCHED: AtomicU64 = AtomicU64::new(0);
 
@@ -3293,6 +3456,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.user.clear();
         self.ambient_tables.clear();
+        self.forget_lost();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -3347,6 +3511,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.user.clear();
         self.ambient_tables.clear();
+        self.forget_lost();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -3400,6 +3565,8 @@ impl State {
         self.host_rests = rests;
         self.host_pipeline = 0;
         self.host_roots[0] = 0;
+        self.lost_pipeline = 0;
+        self.lost_roots[0] = 0;
         if crate::mesh_rest::mode() == crate::mesh_rest::Mode::Draw && self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -3681,6 +3848,7 @@ impl State {
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.targets_synced = false;
         self.last_depth_state = 0;
+        self.forget_lost();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.root_args.clear();
@@ -4138,19 +4306,133 @@ impl State {
 
     /// Clears the tracking of what the host list has bound (`host_roots`,
     /// `host_pipeline`, `host_heaps`) when `list` is another host list, or the
-    /// same one in a new recording (its epoch changed): that recording has
-    /// none of it bound. Draws and mesh dispatches come through
-    /// [`State::prepare_for`], dispatches straight to [`State::bind`]; both
-    /// call this.
+    /// same one in a new recording: that recording has none of it bound.
+    /// Draws and mesh dispatches come through [`State::prepare_for`],
+    /// dispatches straight to [`State::bind`]; both call this.
+    ///
+    /// Without `DARNER_BIND_KEEP=1` (the default) the tracking is also
+    /// cleared at every change of the list's epoch ([`HostList::epoch`]),
+    /// which moves at every texture state change, twin use, refresh and copy
+    /// step, so the next draw sets heaps, root signature and pipeline again
+    /// with nothing changed. With the switch the tracking is kept while the
+    /// list's recording ([`HostList::recording`]), its bind stamp
+    /// ([`HostList::bound_by_us`]) and the draw state that bound on it last
+    /// ([`HostList::bound_by`]) stay the same.
+    ///
+    /// Why that is exact. Only these record a pipeline, a root signature or
+    /// descriptor heaps into a host list while the title records it:
+    /// - this state's [`State::bind`] (what it tracks);
+    /// - the layer's own work, each site of which forgets the tracking:
+    ///   - by the list's bind stamp ([`HostList::bound_by_us`]): every
+    ///     [`crate::list::external`] work, whatever it answers (the
+    ///     upscaler's library and its fallback, frame generation's inputs,
+    ///     the hardware ray-tracing builds, copies, decodes, sanitising and
+    ///     instance remaps, the title's unordered-access clears;
+    ///     `crate::list::run_external`); the clear's own heap
+    ///     (`crate::list::clear_uav_on_host`, also from the reflections'
+    ///     miss clear); the mirror's light (`crate::mirror::light`); the
+    ///     depth plane's pass (`HostList::pass_plane`, from
+    ///     `HostList::twins_written` and at the list's close); a list opened
+    ///     on a shared allocator (`HostList::open_shared`: a D3D12 reset that
+    ///     is not a `HostList::reset`) or reset to close empty after a failed
+    ///     close;
+    ///   - by this state itself, right after the pass on the same thread:
+    ///     the clamp passes of indirect executions (`crate::indirect::bound`,
+    ///     `bound_ahead`, `open_batch`) and the stand-ins for the indirect
+    ///     light (`crate::ambient`), both a compute root signature and
+    ///     pipeline ([`State::forget_compute_bind`]); the reflections' miss
+    ///     clear (`host_heaps_set`); the rest pipeline in a mesh pipeline's
+    ///     place (`crate::mesh_rest`, counted by [`HostList::rests`],
+    ///     [`State::rested`]); and the whole of it at [`State::replay`]
+    ///     (list cuts, external work that says so, the mirror's light, the
+    ///     depth plane's pass), [`State::reset`] and [`State::clear_state`]
+    ///     (the title's `ClearState`);
+    ///   - another draw state binding on the same list ([`HostList::bound_by`]).
+    /// - Not on a list the title records: the prelude lists (detiles,
+    ///   uploads, activations), the card's sync lists, the present lists
+    ///   (sharpening, composition, flicker, overlay), the send lists,
+    ///   probes and tests; the read-backs of textures
+    ///   (`crate::gpudetile::record_tile`) only as the list closes.
+    ///
+    /// A texture state change cannot change what is bound: what moves the
+    /// epoch ([`HostList::changed_something`]) records resource barriers
+    /// (`HostList::transition`, `settle`), copies between a depth texture
+    /// and its twin, or only notes steps run at submission (copies, placed
+    /// constants, deferred work) or twins' bookkeeping. D3D12 keeps the
+    /// pipeline, both root signatures and the descriptor heaps across
+    /// `ResourceBarrier`, copies, resolves, render-target and depth clears,
+    /// queries, predication and `ExecuteIndirect` (which changes root
+    /// arguments only: [`crate::root_args`] forgets those around it); only
+    /// `SetPipelineState`, `Set*RootSignature`, `SetDescriptorHeaps`,
+    /// `ClearState`, `ExecuteBundle` (never recorded by the layer) and a
+    /// reset change them. The root arguments go with the root signature as
+    /// before: kept while it is.
     fn follow_host_list(&mut self, list: &HostList) {
-        let list_now = (std::ptr::from_ref(list) as usize, list.epoch());
-        if self.host_list != list_now {
+        self.follow_host_list_as(list, bind_keep());
+    }
+
+    /// [`State::follow_host_list`] with `DARNER_BIND_KEEP` as `keep`.
+    fn follow_host_list_as(&mut self, list: &HostList, keep: bool) {
+        let at = std::ptr::from_ref(list) as usize;
+        let stats = bind_stats();
+        let other = keep && list.bound_by(std::ptr::from_ref::<State>(self) as usize);
+        let list_now = if keep { (at, list.recording(), list.bind_stamp()) } else { (at, list.epoch(), 0) };
+        let clear = self.host_list != list_now || other;
+        if stats {
+            // `DARNER_BIND_STATS=1`: the epoch moved and nothing else did.
+            let seen = (list.epoch(), list.recording(), list.bind_stamp());
+            let was = std::mem::replace(&mut self.bind_seen, seen);
+            let epoch_alone = self.host_list.0 == at && !other && seen.0 != was.0 && (seen.1, seen.2) == (was.1, was.2);
+            if epoch_alone {
+                crate::tally::add(&BIND_STATS[BindStats::Epochs as usize], 1);
+                if !clear {
+                    crate::tally::add(&BIND_STATS[BindStats::Kept as usize], 1);
+                }
+            }
+            if clear && epoch_alone {
+                // Cleared for the epoch alone: what is set again the same was
+                // not needed. (What was not bound again since the last such
+                // clear is still what the list has.)
+                if self.host_pipeline != 0 {
+                    self.lost_pipeline = self.host_pipeline;
+                }
+                for (lost, &host) in self.lost_roots.iter_mut().zip(&self.host_roots) {
+                    if host != 0 {
+                        *lost = host;
+                    }
+                }
+                if self.host_heaps_set {
+                    self.lost_heaps = Some(self.host_heaps);
+                }
+            } else if clear {
+                self.forget_lost();
+            }
+        }
+        if clear {
             self.host_list = list_now;
             self.host_pipeline = 0;
             self.host_roots = [0; 2];
             self.host_heaps = [0; 2];
             self.host_heaps_set = false;
         }
+    }
+
+    /// A pass of the layer's set a compute root signature and pipeline on
+    /// the host list in place of what this state bound
+    /// ([`State::follow_host_list`]): the next bind sets the title's again.
+    fn forget_compute_bind(&mut self) {
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        self.lost_pipeline = 0;
+        self.lost_roots[1] = 0;
+    }
+
+    /// `DARNER_BIND_STATS=1`: the list's bindings changed for another reason
+    /// than an epoch: nothing set again after it counts as needless.
+    fn forget_lost(&mut self) {
+        self.lost_pipeline = 0;
+        self.lost_roots = [0; 2];
+        self.lost_heaps = None;
     }
 
     /// A descriptor a shader reads through a table: its host slot made if
@@ -4164,6 +4446,10 @@ impl State {
         // dispatch first in a new recording sets its root signature, heaps
         // and pipeline instead of trusting the last recording's.
         self.follow_host_list(list);
+        let stats = bind_stats();
+        if stats {
+            crate::tally::add(&BIND_STATS[BindStats::Binds as usize], 1);
+        }
         let _cause = crate::barstat::because(crate::barstat::Cause::Bind);
         // Whether the twins' unordered views this pipeline names count as
         // written, for every `readable` of this bind (`DARNER_TWIN_READ_UAV`).
@@ -4245,6 +4531,10 @@ impl State {
             list.keep(&sampler);
             // SAFETY: an open list, with both shader-visible heaps ready.
             unsafe { l.SetDescriptorHeaps(&[Some(view), Some(sampler)]) };
+            if stats {
+                let same = self.lost_heaps.take() == Some(self.heaps);
+                BindStats::Heaps.add(same);
+            }
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
@@ -4274,6 +4564,10 @@ impl State {
                     self.root_args.clear_graphics();
                 }
             }
+            if stats {
+                let same = std::mem::take(&mut self.lost_roots[usize::from(compute)]) == root;
+                BindStats::Roots.add(same);
+            }
             self.host_roots[usize::from(compute)] = root;
         }
         // By host object: a title pipeline released and another made at its
@@ -4281,6 +4575,10 @@ impl State {
         if self.host_pipeline != p.pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
+            if stats {
+                let same = std::mem::take(&mut self.lost_pipeline) == p.pso.as_raw() as usize;
+                BindStats::Pipelines.add(same);
+            }
             self.host_pipeline = p.pso.as_raw() as usize;
             if p.mesh {
                 list.mesh_bound();
@@ -7108,8 +7406,7 @@ impl State {
             && ![x, y, z].contains(&0)
             && self.ambient(list, p, role)
         {
-            self.host_pipeline = 0;
-            self.host_roots[1] = 0;
+            self.forget_compute_bind();
         }
         self.finish_depth_writes(list);
     }
@@ -7222,6 +7519,7 @@ impl State {
         }
         // The clear set its own descriptor heaps on the list: the next bind sets the title's again.
         self.host_heaps_set = false;
+        self.lost_heaps = None;
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -9845,8 +10143,7 @@ impl State {
         unsettle_indirect(list);
         let wait = self.wait_needed(list);
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args), wait)?;
-        self.host_pipeline = 0;
-        self.host_roots[1] = 0;
+        self.forget_compute_bind();
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, anywhere: false });
         if batches() >= 2 {
@@ -10117,8 +10414,7 @@ impl State {
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
                 };
-                self.host_pipeline = 0;
-                self.host_roots[1] = 0;
+                self.forget_compute_bind();
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,
@@ -10290,8 +10586,7 @@ impl State {
         {
             unsettle_indirect(list);
             if self.ambient(list, p, role) {
-                self.host_pipeline = 0;
-                self.host_roots[1] = 0;
+                self.forget_compute_bind();
             }
         }
         self.finish_depth_writes(list);

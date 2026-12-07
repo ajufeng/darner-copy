@@ -329,7 +329,12 @@ fn run_external(this: This, work: External) {
         // generation's inputs): its uses of aliased textures are the
         // layer's, `crate::alias_rt::Via::Layer`.
         // (Work that reads where the title does names its own site inside.)
-        if crate::alias_rt::layer(crate::alias_rt::Site::External, || work(host)) {
+        let rebind = crate::alias_rt::layer(crate::alias_rt::Site::External, || work(host));
+        // Whatever it answers: the upscaler's library and the ray-tracing
+        // passes bind what they like, so the title's pipeline, root
+        // signature and heaps are set again (`DARNER_BIND_KEEP`).
+        host.bound_by_us();
+        if rebind {
             state.replay(host);
         }
     });
@@ -3021,6 +3026,8 @@ pub(crate) fn clear_uav_on_host(
             ptr: v.shader.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(offset),
         };
         list.list.SetDescriptorHeaps(&[Some(v.shader.clone())]);
+        // The clear's heap in place of the title's (`DARNER_BIND_KEEP`).
+        list.bound_by_us();
         crate::barstat::work(&list.list, crate::barstat::Work::Other);
         match values {
             _ if crate::gpuskip::skip(crate::gpuskip::Class::Clears) => {}
