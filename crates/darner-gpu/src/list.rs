@@ -2542,7 +2542,7 @@ extern "system" fn clear_rtv(
             }
             list.flush_activations();
             crate::barstat::work(&list.list, crate::barstat::Work::Other);
-            if !crate::gpuskip::skip(crate::gpuskip::Class::OtherDraws) {
+            if !crate::gpuskip::skip(crate::gpuskip::Class::Clears) {
                 list.list.ClearRenderTargetView(rtv, color, rects);
             }
         }
@@ -2603,7 +2603,7 @@ extern "system" fn clear_dsv(
         }
         let dsv = host.dsv(texture, record.depth_desc().as_ref());
         crate::barstat::work(&list.list, crate::barstat::Work::Other);
-        if !crate::gpuskip::skip(crate::gpuskip::Class::OtherDraws) {
+        if !crate::gpuskip::skip(crate::gpuskip::Class::Clears) {
             // SAFETY: an open list, a fresh view of a live texture.
             unsafe {
                 list.list
@@ -2831,7 +2831,7 @@ pub(crate) fn clear_uav_on_host(
         list.list.SetDescriptorHeaps(&[Some(v.shader.clone())]);
         crate::barstat::work(&list.list, crate::barstat::Work::Other);
         match values {
-            _ if crate::gpuskip::skip(crate::gpuskip::Class::OtherDraws) => {}
+            _ if crate::gpuskip::skip(crate::gpuskip::Class::Clears) => {}
             ClearValues::Uint(values) => list
                 .list
                 .ClearUnorderedAccessViewUint(gpu, cpu, &texture, &values, rects),

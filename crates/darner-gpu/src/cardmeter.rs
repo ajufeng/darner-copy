@@ -676,7 +676,8 @@ fn named_pipeline(pipeline: &str, programs: &std::collections::HashMap<String, S
 /// so barriers and waits between them count to the one before), the 60
 /// largest with their draws and dispatches and the title's program names,
 /// then the same summed by the lead program's name (a pass of many
-/// pipelines of one program, such as material variants), the 40 largest.
+/// pipelines of one program, such as material variants), the 40 largest,
+/// then the whole table summed by render stage ([`by_stage`]).
 fn pipeline_report(table: std::collections::HashMap<String, (u64, u64, u64)>, frames: f64) {
     let programs = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
     let mut rows: Vec<(String, (u64, u64, u64))> = table.into_iter().collect();
@@ -723,6 +724,29 @@ fn pipeline_report(table: std::collections::HashMap<String, (u64, u64, u64)>, fr
             c as f64 / frames
         );
     }
+    for (class, (us, c)) in by_stage(&rows, &programs) {
+        tracing::info!("  card class {class}: {:.2} ms a frame, {:.1} calls a frame", us as f64 / 1e3 / frames, c as f64 / frames);
+    }
+}
+
+/// [`pipeline_report`]'s rows summed by the render stage of their lead
+/// program (`crate::gpuskip::stage_name`, the classes of `DARNER_GPU_SKIP`):
+/// the card's microseconds and the draws and dispatches, every row counted,
+/// the most time first.
+fn by_stage(
+    rows: &[(String, (u64, u64, u64))],
+    programs: &std::collections::HashMap<String, String>,
+) -> Vec<(&'static str, (u64, u64))> {
+    let mut by: std::collections::HashMap<&'static str, (u64, u64)> = Default::default();
+    for (pipeline, (_, us, c)) in rows {
+        let compute = pipeline_shaders(pipeline).any(|(stage, _)| stage == "compute");
+        let e = by.entry(crate::gpuskip::stage_name(&named_pipeline(pipeline, programs).0, compute)).or_default();
+        e.0 += us;
+        e.1 += c;
+    }
+    let mut rows: Vec<_> = by.into_iter().collect();
+    rows.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(b.0)));
+    rows
 }
 
 /// [`pixels`]' sums by pipeline, summed by the lead program's name: pixel
@@ -1083,6 +1107,35 @@ mod tests {
         let s = D3D12_QUERY_DATA_PIPELINE_STATISTICS { PSInvocations: 9, CPrimitives: 4, CInvocations: 6, ..Default::default() };
         assert_eq!(pixel_counts(&s), (9, 4));
         assert_eq!(STATS_BYTES, 88);
+    }
+
+    #[test]
+    fn the_whole_table_is_summed_by_render_stage() {
+        let programs: std::collections::HashMap<String, String> = [
+            ("aa".to_string(), "MS_VS_TransformD".to_string()),
+            ("bb".to_string(), "PS_DeferredTextured".to_string()),
+            ("cc".to_string(), "CS_BatchCullMeshlets".to_string()),
+            ("dd".to_string(), "PS_Textured_Eight".to_string()),
+        ]
+        .into();
+        let rows = vec![
+            ("[mesh aa, pixel bb]".to_string(), (1, 300, 20)),
+            ("[mesh aa, pixel bb-mask]".to_string(), (1, 100, 5)),
+            ("[compute cc]".to_string(), (2, 250, 2)),
+            ("[mesh aa, pixel dd]".to_string(), (1, 50, 3)),
+            ("[compute ee]".to_string(), (1, 10, 1)),
+            ("[vertex ff, pixel gg]".to_string(), (1, 10, 4)),
+        ];
+        assert_eq!(
+            by_stage(&rows, &programs),
+            vec![
+                ("gbuffer", (400, 25)),
+                ("culling", (250, 2)),
+                ("forward", (50, 3)),
+                ("other-compute", (10, 1)),
+                ("other-draws", (10, 4)),
+            ]
+        );
     }
 
     #[test]
