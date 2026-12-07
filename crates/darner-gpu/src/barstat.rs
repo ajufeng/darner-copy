@@ -231,9 +231,35 @@ fn check_mode() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_BARRIER_BATCH").is_some_and(|v| v == "check"))
 }
 
+/// The transitions of `barriers` that a compute `list` may not record, counted
+/// (`crate::host::q2::illegal`).
+///
+/// # Safety
+/// A live list; barriers as D3D12 takes them.
+unsafe fn compute_check(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
+    // SAFETY: a plain query.
+    if unsafe { list.GetType() } != D3D12_COMMAND_LIST_TYPE_COMPUTE {
+        return;
+    }
+    for b in barriers.iter().filter(|b| b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+        // SAFETY: a transition barrier's union member.
+        let t = unsafe { &b.Anonymous.Transition };
+        let (from, to) = (t.StateBefore.0 as u32, t.StateAfter.0 as u32);
+        if !crate::host::q2::compute_legal(from) || !crate::host::q2::compute_legal(to) {
+            crate::host::q2::illegal(from, to);
+        }
+    }
+}
+
 /// # Safety
 /// As [`rb`].
 unsafe fn record(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER], ask: Ask) {
+    // `DARNER_ASYNC_QUEUE=serial`: a compute list may name only compute states
+    // (`crate::host::q2`); what does not is counted, never changed here.
+    if crate::host::q2::compute_lists() {
+        // SAFETY: plain queries of a live list and of the caller's barriers.
+        unsafe { compute_check(list, barriers) };
+    }
     if engaged() {
         let batching = batching();
         // (Counted whenever it can be on, so that the off phases of `DARNER_AB` count too.)

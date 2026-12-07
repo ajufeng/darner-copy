@@ -274,7 +274,21 @@ static WORK: Condvar = Condvar::new();
 /// The recordings begun, for [`Front::bound`] (some are gone).
 static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
 /// Lists of ours nobody uses, closed.
-static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// By the type of host list their recordings begin in (`crate::host::q2`:
+/// [`backs`]), so that one kept for a compute list's recording is taken for
+/// another's.
+static BACKS: [Mutex<Vec<usize>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
+
+/// The lists of ours kept for recordings of title lists of type `kind`
+/// ([`BACKS`]; one pool without `DARNER_ASYNC_QUEUE=serial`).
+#[cfg(not(test))]
+fn backs(kind: u32) -> &'static Mutex<Vec<usize>> {
+    &BACKS[crate::host::q2::engine_for(kind) as usize]
+}
+#[cfg(test)]
+fn backs(_kind: u32) -> &'static Mutex<Vec<usize>> {
+    &BACKS[0]
+}
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle; draws of the bake translated at the
@@ -550,7 +564,7 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            held(backs(self.kind)).push(inner.back);
         }
     }
 }
@@ -574,7 +588,7 @@ fn back_list(_kind: u32) -> This {
 /// A list of ours, closed.
 #[cfg(not(test))]
 fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
+    if let Some(back) = held(backs(kind)).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
@@ -1228,6 +1242,80 @@ fn waits(op: u64) -> bool {
     op == BARRIER || op == BARRIER_GROUPS || op == Plain::SYNC as u64
 }
 
+/// `DARNER_ASYNC_QUEUE=serial` (`crate::host::q2`): why the call `op` with
+/// words `w`, about to be translated on `list` whose recording is in a host
+/// compute list, has to go to a direct list instead; `None`: a compute list
+/// holds what it records. Known to be fine: compute bindings, descriptor
+/// heaps, dispatches, buffer copies, value writes and waits, pipeline syncs,
+/// the title's barriers to compute states and its barrier groups (both
+/// recorded as moves of the list's tracked states, which a compute list
+/// records in compute states; what still is not is counted by
+/// `crate::barstat`), a compute pipeline, an indirect execution of
+/// dispatches, the reset and the close.
+#[cfg(windows)]
+fn compute_cut(op: u64, w: &[u64], list: This) -> Option<crate::host::q2::Cut> {
+    use crate::host::q2::{Cut, compute_legal, compute_state};
+    // A twin the list wrote: its copies to the depth texture are drawn.
+    if super::compute_twins_ahead(list) {
+        return Some(Cut::Twin);
+    }
+    const FINE: [u64; 13] = [
+        Plain::COMPUTE_TABLE as u64,
+        Plain::COMPUTE_CONSTANT as u64,
+        Plain::COMPUTE_VIEW as u64,
+        Plain::DISPATCH as u64,
+        Plain::DISPATCH_X as u64,
+        Plain::COPY_BUFFER as u64,
+        Plain::COPY_MEMORY as u64,
+        Plain::WRITE32 as u64,
+        Plain::WRITE64 as u64,
+        Plain::WAIT_VALUE as u64,
+        Plain::WAIT_VALUE64 as u64,
+        Plain::SYNC as u64,
+        COMPUTE_CONSTANTS,
+    ];
+    if FINE.contains(&op) || [HEAPS, RESET, CLOSE, UPLOAD, BARRIER_GROUPS].contains(&op) {
+        return None;
+    }
+    let first = || w.first().map_or(std::ptr::null(), |&p| p as This);
+    match op {
+        o if o == Plain::SET_PIPELINE as u64 => (!crate::pipeline::is_compute(first())).then_some(Cut::Pipeline),
+        o if o == Plain::COPY_RESOURCE as u64 || o == Plain::COPY_RESOURCE_X as u64 => {
+            let (dst, src) = (first(), w.get(1).map_or(std::ptr::null(), |&p| p as This));
+            let buffers = crate::resource::buffer_bytes(dst).is_some() && crate::resource::buffer_bytes(src).is_some();
+            (!buffers).then_some(Cut::TextureCopy)
+        }
+        o if o == Plain::EXECUTE_INDIRECT as u64 => {
+            // Dispatches, with constants and root views at most.
+            const DISPATCH: u32 = 2;
+            const ROOT: [u32; 4] = [5, 6, 7, 8];
+            let of_dispatches = crate::signature::layout(first()).is_some_and(|(_, args)| {
+                args.iter().any(|a| a[0] == DISPATCH) && args.iter().all(|a| a[0] == DISPATCH || ROOT.contains(&a[0]))
+            });
+            (!of_dispatches).then_some(Cut::Indirect)
+        }
+        BARRIER => {
+            let n = w.first().map_or(0, |&n| n as usize);
+            let barriers: *const super::Barrier = at_or(w, 1);
+            // SAFETY: `n` barriers written down by `barrier`.
+            let barriers = if n == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(barriers, n) } };
+            // Transitions (kind 0) to a state a compute list may not name.
+            let drawing = barriers
+                .iter()
+                .any(|b| b.kind == 0 && !compute_legal(compute_state(crate::host::texture_state(b.last as u32))));
+            drawing.then_some(Cut::State)
+        }
+        o if o == Plain::BEGIN_QUERY as u64 || o == Plain::END_QUERY as u64 || o == Plain::RESOLVE_QUERIES as u64 => {
+            Some(Cut::Query)
+        }
+        EXTERNAL => Some(Cut::External),
+        COPY_TEXTURE => Some(Cut::TextureCopy),
+        o if o == Plain::CLEAR_STATE as u64 => Some(Cut::Other),
+        o if o < Plain::END as u64 || (VIEWPORTS..=CLEAR_DSV).contains(&o) => Some(Cut::Graphics),
+        _ => Some(Cut::Other),
+    }
+}
+
 /// Ends [`super::QUIET`] when a stream is done, also if it unwinds.
 struct Quiet;
 
@@ -1243,6 +1331,20 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
     let share = super::wait_share();
+    // `DARNER_ASYNC_QUEUE=serial`: a recording in a host compute list is cut
+    // to a direct one before the first call that a compute list cannot hold.
+    #[cfg(not(test))]
+    let compute = crate::host::q2::compute_lists();
+    #[cfg(test)]
+    let compute = false;
+    let cut_if = |op: u64, w: &[u64]| {
+        if compute
+            && super::in_compute_list(list)
+            && let Some(why) = compute_cut(op, w, list)
+        {
+            super::type_cut(list, why);
+        }
+    };
     let _quiet = share.then(|| {
         super::QUIET.set(Some(0));
         Quiet
@@ -1271,6 +1373,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             }
             // (A recording let go of drops it unrun.)
             if !skip {
+                cut_if(op, w);
                 super::run_external(list, work);
             }
             continue;
@@ -1278,6 +1381,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if skip && op != CLOSE && op != RESET {
             continue;
         }
+        cut_if(op, w);
         if share && !binds_only(op) && !waits(op) {
             super::QUIET.set(Some(0));
         }

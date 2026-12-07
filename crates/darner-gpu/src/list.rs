@@ -525,6 +525,37 @@ fn fresh_list() -> Option<crate::host::HostList> {
     }
 }
 
+/// Host compute lists that have run, reset and ready to record
+/// (`DARNER_ASYNC_QUEUE=serial`, `crate::host::q2`), as [`IDLE`] keeps
+/// direct ones.
+#[cfg(windows)]
+static IDLE_COMPUTE: std::sync::Mutex<Vec<Idle>> = std::sync::Mutex::new(Vec::new());
+
+/// The most host compute lists kept idle.
+#[cfg(windows)]
+const IDLE_COMPUTE_MOST: usize = 128;
+
+/// [`fresh_list`] of `engine`'s type (`crate::host::q2`).
+#[cfg(windows)]
+fn fresh_list_of(engine: crate::host::q2::Engine) -> Option<crate::host::HostList> {
+    if engine == crate::host::q2::Engine::Direct {
+        return fresh_list();
+    }
+    let idle = IDLE_COMPUTE.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    match idle {
+        Some(Idle(list, _, _)) => Some(list),
+        None => crate::host::host().and_then(|h| h.new_list_closed_on(engine).ok()),
+    }
+}
+
+/// The type of host list a title list of type `kind` records into (direct
+/// unless `DARNER_ASYNC_QUEUE=serial`, `crate::host::q2::engine_for`).
+#[cfg(windows)]
+fn engine_of(this: This) -> crate::host::q2::Engine {
+    // SAFETY: one of our lists.
+    crate::host::q2::engine_for(unsafe { (*this.cast::<List>()).kind })
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are reset and
@@ -544,6 +575,20 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         drop(_state);
         drop(_uploads);
         if !ran.contains(&i) {
+            continue;
+        }
+        // A compute list (`crate::host::q2`) to its own pool, reset as below.
+        if host.engine() != crate::host::q2::Engine::Direct {
+            if IDLE_COMPUTE.lock().unwrap_or_else(|e| e.into_inner()).len() >= IDLE_COMPUTE_MOST {
+                host.give_prelude();
+                host.recycle_read_backs();
+                continue;
+            }
+            host.reset_landed();
+            let mut idle = IDLE_COMPUTE.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.len() < IDLE_COMPUTE_MOST {
+                idle.push(Idle(host, 0, crate::host::now_ms()));
+            }
             continue;
         }
         if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
@@ -610,7 +655,8 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    // (Of the type the recording is in now, `crate::host::q2`.)
+    let Some(fresh) = fresh_list_of(current.engine()) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -636,6 +682,97 @@ fn cut(this: This, wait: ValueWait) {
             .unwrap_or_else(|e| e.into_inner())
             .replay(host);
     }
+}
+
+/// The type of host list a recording of a title list of type `kind`, reset
+/// with `pipeline` bound, begins in (`crate::host::q2`): a compute list's
+/// begins in a direct one if a pipeline other than a compute pipeline is
+/// bound at its reset.
+#[cfg(windows)]
+fn reset_engine(kind: u32, pipeline: This) -> crate::host::q2::Engine {
+    use crate::host::q2::{self, Engine};
+    let engine = q2::engine_for(kind);
+    if engine == Engine::Compute && !pipeline.is_null() && !crate::pipeline::is_compute(pipeline) {
+        q2::cut(q2::Cut::Pipeline);
+        return Engine::Direct;
+    }
+    engine
+}
+
+/// `DARNER_ASYNC_QUEUE=serial` (`crate::host::q2`): the recording of `this`
+/// in a host compute list goes on in a direct one, from the title's call
+/// about to be translated, which a compute list cannot hold (`why`). Called
+/// at the call's start, before anything of it is recorded: the part so far
+/// is closed and kept, as at a wait for a memory value ([`cut`]) but with no
+/// wait before the next part, which runs right behind it in the same
+/// submission ([`detach_parts`]); the twins the part wrote go with the
+/// recording (`crate::host::HostList::hand_twins_to`), and what the title
+/// set so far is set again on the new list. Nothing if the recording is not
+/// in a compute list.
+#[cfg(windows)]
+pub(crate) fn type_cut(this: This, why: crate::host::q2::Cut) {
+    use crate::host::q2::{self, Engine};
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: one of our lists; a list is recorded by one thread at a time
+    // and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let Some(current) = list.host.as_ref() else {
+        return;
+    };
+    if current.engine() != Engine::Compute {
+        return;
+    }
+    let Some(fresh) = fresh_list_of(Engine::Direct) else {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!("DARNER_ASYNC_QUEUE=serial: no direct host list to go on in; the call records into the compute list")
+        });
+        return;
+    };
+    q2::cut(why);
+    // (Also a part with no work in it: what it recorded, a barrier before
+    // any work, stays where it was in the order.)
+    current.hand_twins_to(&fresh);
+    current.close();
+    // (After the close: it may take the allocator the part just closed.)
+    fresh.open_for_recording();
+    if let Some(done) = list.host.replace(fresh) {
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done });
+    }
+    // What the title set so far, on the new host list.
+    if let Some(host) = list.host.as_ref() {
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay(host);
+    }
+}
+
+/// Whether the recording of `this` is in a host compute list
+/// (`crate::host::q2`).
+#[cfg(windows)]
+pub(crate) fn in_compute_list(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: one of our lists, recorded by this thread.
+    let list = unsafe { &*this.cast::<List>() };
+    list.host.as_ref().is_some_and(|h| h.engine() == crate::host::q2::Engine::Compute)
+}
+
+/// Whether the recording of `this`, in a host compute list, has a twin
+/// ahead of its depth texture (`crate::host::HostList::twins_ahead`).
+#[cfg(windows)]
+pub(crate) fn compute_twins_ahead(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: one of our lists, recorded by this thread.
+    let list = unsafe { &*this.cast::<List>() };
+    list.host.as_ref().is_some_and(|h| h.twins_ahead())
 }
 
 /// The host lists of `this` (a list translated whole, which nobody else has
@@ -718,7 +855,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let spare = if lazy() {
             None
         } else {
-            let Some(fresh) = fresh_list() else {
+            let Some(fresh) = fresh_list_of(engine_of(this)) else {
                 continue;
             };
             // A new host list is open; the title's next call on its list is a
@@ -798,7 +935,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let spare = if lazy() {
             None
         } else {
-            let Some(fresh) = fresh_list() else {
+            let Some(fresh) = fresh_list_of(engine_of(this)) else {
                 continue;
             };
             // A new host list is open; the title's next call on its list is a
@@ -1081,10 +1218,28 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // Left without a host list at its submission (`lazy`): it takes one
         // now, as a submission would have left it.
         if list.host.is_none()
-            && let Some(fresh) = fresh_list()
+            && let Some(fresh) = fresh_list_of(crate::host::q2::engine_for(list.kind))
         {
             fresh.leave_open();
             list.host = Some(fresh);
+        }
+        // `DARNER_ASYNC_QUEUE=serial` (`crate::host::q2`): a recording of a
+        // compute list records into a compute host list, any other into a
+        // direct one; a list kept from another kind of recording, or cut to
+        // a direct list last time, is changed for one of the right type here,
+        // where nothing is recorded into it. (Always direct without the switch.)
+        let engine = reset_engine(list.kind, pipeline);
+        if list.host.as_ref().is_some_and(|h| h.engine() != engine)
+            && let Some(fresh) = fresh_list_of(engine)
+        {
+            fresh.leave_open();
+            if let Some(old) = list.host.replace(fresh) {
+                old.close_if_left_open();
+                drop(old);
+            }
+        }
+        if engine == crate::host::q2::Engine::Compute {
+            crate::host::q2::recorded();
         }
     }
     #[cfg(windows)]
@@ -4642,7 +4797,7 @@ fn value_written(this: This, address: u64, value: u64) {
         let Some(current) = list.host.as_ref() else {
             return;
         };
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_list_of(current.engine()) else {
             return;
         };
         current.close();

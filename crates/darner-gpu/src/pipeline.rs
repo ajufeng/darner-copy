@@ -654,6 +654,18 @@ pub(crate) fn may_write_depth(this: This) -> Option<bool> {
     pipeline(this).host.graphics.as_deref().map(host::GraphicsState::may_write_depth)
 }
 
+/// Whether the title pipeline `this` is a compute pipeline: a compute
+/// stage alone, and no graphics state (`DARNER_ASYNC_QUEUE=serial`,
+/// `crate::host::q2`: what a host compute list may bind).
+#[cfg(windows)]
+pub(crate) fn is_compute(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let p = pipeline(this);
+    p.host.graphics.is_none() && !p.shaders.is_empty() && p.shaders.iter().all(|s| s.stage == "compute")
+}
+
 /// The render stage of the title's pipeline `this` for `DARNER_GPU_SKIP` (`crate::gpuskip`); with
 /// none, the other draws or dispatches by `compute`.
 #[cfg(windows)]
