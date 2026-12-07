@@ -1,8 +1,8 @@
-//! The mesh pre-pass (`DARNER_MESH_PREPASS=1`, off by default): a mesh program that is a
-//! console vertex program wrapped as one (`_Wrapped`: one vertex and one primitive a lane, no
-//! group memory) is translated as two programs, a compute twin that runs its whole body and
+//! The mesh pre-pass (`DARNER_MESH_PREPASS=1` or `=auto`, off by default): a mesh program that
+//! is a console vertex program wrapped as one (`_Wrapped`: one vertex and one primitive a lane,
+//! no group memory) is translated as two programs, a compute twin that runs its whole body and
 //! stores its outputs to a record per group, and a thin mesh program that copies that record
-//! to its outputs and does nothing else.
+//! to its outputs where there is one, and otherwise does the program's own work.
 //!
 //! Why (study `mesh-study-20261207`, RTX 5080): the game's heaviest mesh programs
 //! (`MS_VS_TransformTerrainNormalTint` `df4b2c7798c14c90`, `MSNC_VS_PropFoliageSkinDeferred`
@@ -19,31 +19,44 @@
 //!   `u<SLOT_MESH_PREPASS>` (raw, [`ROOT_CBV_SPACE`]), dispatched with the mesh draw's group
 //!   count in x (the console numbers mesh groups in x only), before the draw;
 //! * the thin program ([`translate_mesh_prepass_thin`], keyed apart too; the mesh program's
-//!   place in the pipeline) binds only the root SRV `t<SLOT_MESH_PREPASS>` over the same bytes
-//!   and the user-data dword below;
+//!   place in the pipeline) is the mesh program itself with a copy in front of its work (the
+//!   "dual" thin program, `lower/prepass.rs`): after the counts it declares, a group below the
+//!   user-data dword [`RootType::Other`]`(`[`USER_MESH_PREPASS_SLOTS`](super::shader::USER_MESH_PREPASS_SLOTS)`)`
+//!   whose record's header carries the twin's mark reads its record through the root SRV
+//!   `t<SLOT_MESH_PREPASS>` over the same bytes, copies it to its outputs ([`copy_record`]) and
+//!   returns; any other group runs the program's own work. So an indirect draw's group past
+//!   its slot of records (the host gives each a fixed number, [`USER_MESH_PREPASS_SLOTS`](super::shader::USER_MESH_PREPASS_SLOTS))
+//!   draws exactly as without the pre-pass, with no second draw. Its registers are the
+//!   program's (the copy is never the larger part); on an RTX 5080 a thin program that keeps
+//!   the whole work behind a branch no group takes cost nothing more than the copy alone
+//!   (`phaseb-study-20261207`);
 //! * both read the user-data dword of [`RootType::Other`]`(`[`USER_MESH_PREPASS_BASE`]`)`:
 //!   the byte offset of the draw's group 0's record, a multiple of 16; that entry's `dword`
 //!   is the bytes of a group's record ([`record_bytes`]), so the host sizes the buffer as
 //!   groups times that. Group `g`'s record starts at base + `g` * record bytes.
 //!
 //! A record ([`Layout`], all offsets from its start): a header of 16 bytes (dword 0 the vertex
-//! count, dword 1 the primitive count the group declares, dword 2 the console's own output
-//! request where the program sends one (`GS_ALLOC_REQ`'s m0: vertices in bits 0-11, primitives
-//! from bit 12) with bit 31 set, for the host's meshlet census, dword 3 the mark: the draw's
-//! base with bit 0 set), then the vertex rows, row-major so
-//! that the lanes' 16-byte rows of one output lie side by side, then the primitive rows, then
-//! one dword a primitive of its three vertex indices ([`Layout::INDEX_BITS`] bits each; a
-//! culled primitive is three zeros).
+//! count, dword 1 the primitive count the group declares, dword 2 the console's own request
+//! (`GS_ALLOC_REQ`'s m0: vertices in bits 0-11, primitives from bit 12) with bit 31 set, where
+//! the program sent one (the host's meshlet census reads it), dword 3 the mark, the record's
+//! base with bit 0 set), then the vertex rows, row-major so that the lanes' 16-byte rows of one
+//! output lie side by side, then the primitive rows, then one dword a primitive of its three
+//! vertex indices ([`Layout::INDEX_BITS`] bits each; a culled primitive is three zeros).
+//!
+//! The mark guards the copy against a record the twin did not write (the host binds the twin
+//! and the thin draw of a draw together, so it is never met); it does not tell a record of an
+//! earlier run at the same place from this run's.
 //!
 //! The counts are the declared maxima, as the mesh program declares them today (its lowering
 //! culls every primitive first, then each lane writes its own): the console's own request
 //! (`GS_ALLOC_REQ`) is tracked only under `DARNER_MESH_COUNTS=exact`, which needs group
 //! memory, and such a program is not taken.
 
+use super::HostShader;
 use super::bitcode::{Attr, Bin, Cast, Term, V, pred};
+use super::container::SigElement;
 use super::lower::prepass;
-use super::shader::{SLOT_MESH_PREPASS, Shader, USER_MESH_PREPASS_BASE};
-use super::{HostShader, UserData};
+use super::shader::{Shader, USER_MESH_PREPASS_BASE};
 use crate::dxbc::Container;
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
@@ -55,15 +68,16 @@ thread_local! {
     static ASKED: std::cell::Cell<Option<Role>> = const { std::cell::Cell::new(None) };
 }
 
-/// `DARNER_MESH_PREPASS=1` (off by default): the host runs the mesh draws of the programs it
-/// picks as their twins and thin programs. No translation reads it: [`translate`] gives the
+/// `DARNER_MESH_PREPASS=1` or `=auto` (off by default): the host runs the mesh draws of the
+/// programs it picks as their twins and thin programs (`=auto`: picked by their measured group
+/// lifetime, the host's `mesh_prepass.rs`). No translation reads it: [`translate`] gives the
 /// mesh program as it is whatever it says, the twin and the thin program are asked for by name
 /// ([`translate_mesh_prepass_twin`], [`translate_mesh_prepass_thin`]) and the shader cache keys
-/// them apart, so a draw the host does not take (an indirect one, one whose twin is not made
-/// yet) still has the mesh program to run.
+/// them apart, so a draw the host does not take (one whose twin is not made yet) still has the
+/// mesh program to run.
 pub fn mesh_prepass() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_MESH_PREPASS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_MESH_PREPASS").is_some_and(|v| v == "1" || v == "auto"))
 }
 
 /// Where the outputs of one group lie in its record. See the module notes.
@@ -201,29 +215,29 @@ pub(super) enum Role {
     Thin,
 }
 
-/// The thin mesh program of a lowered twin: the group's record to its outputs.
-pub(super) fn thin(t: &prepass::Thin) -> HostShader {
-    let l = t.layout;
-    let mut s = Shader::new(false);
-    s.threads = Some([l.lanes, 1, 1]);
-    s.mesh = Some(t.mesh);
-    s.outputs = t.outputs.clone();
-    s.prims = t.prims.clone();
-    s.user_data = t.base_index + 1;
-    let e = s.entry;
+/// Where the thin program's copy reads ([`copy_record`]): the root SRV's handle, the group's
+/// record's first byte, the lane's number in the group, and the record's layout.
+pub(super) struct Record {
+    pub h: V,
+    pub record: V,
+    pub flat: V,
+    pub layout: Layout,
+}
+
+/// The group's record copied to the program's outputs (`outputs`, `prims`: its signatures with
+/// the channels its own work writes), from block `e` on: the lane's vertex if it is below `v`,
+/// and the lane's primitives n, n + lanes, ... below `p` with their indices. The counts were
+/// declared before (the dual program's own `setMeshOutputCounts`, which dominates both its
+/// paths). The block it ends in, unterminated.
+pub(super) fn copy_record(
+    s: &mut Shader,
+    e: usize,
+    at: &Record,
+    (outputs, prims): (&[SigElement], &[SigElement]),
+    (v, p): (V, V),
+) -> usize {
+    let (l, record, h, flat) = (at.layout, at.record, at.h, at.flat);
     let (i32t, void, res) = (s.t.i32, s.t.void, s.t.res_ret);
-    let h = s.root_srv_handle(SLOT_MESH_PREPASS);
-    let ud = s.user_data_handle();
-    let row = s.m.i32(t.base_index / 4);
-    let cbuf = s.t.cbuf_ret;
-    let r = s.op(e, "cbufferLoadLegacy.i32", Attr::ReadOnly, cbuf, 59, &[ud, row]);
-    let base = s.m.extract(e, r, t.base_index % 4);
-    let z = s.m.i32(0);
-    let group = s.op(e, "groupId.i32", Attr::ReadNone, i32t, 94, &[z]);
-    let bytes = s.m.i32(l.record_bytes());
-    let first = s.m.bin(e, Bin::Mul, group, bytes);
-    let record = s.m.bin(e, Bin::Add, base, first);
-    let flat = s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
     // `n` dwords at `record + offset + index * stride`.
     let load = |s: &mut Shader, b: usize, offset: u32, index: Option<(V, u32)>, n: u8, align: u32| -> V {
         let o = s.m.i32(offset);
@@ -237,21 +251,10 @@ pub(super) fn thin(t: &prepass::Thin) -> HostShader {
         s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[h, at, iu, mask, align])
     };
     let int = |s: &mut Shader, b: usize, f: V| s.m.cast(b, Cast::Bitcast, f, i32t);
-    // The counts the twin wrote, within the declared maxima.
-    let head = load(&mut s, e, 0, None, 2, 16);
-    let mut within = |k: u32, max: u32| {
-        let x = s.m.extract(e, head, k);
-        let x = int(&mut s, e, x);
-        let max = s.m.i32(max);
-        let below = s.m.cmp(e, pred::IULT, x, max);
-        s.m.select(e, below, x, max)
-    };
-    let (v, p) = (within(0, t.mesh.max_vertices), within(1, t.mesh.max_primitives));
-    s.op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
     // Each output row the program writes, from a lane's row in the record: `index` the lane's
     // vertex or primitive, `b` the block.
     let rows = |s: &mut Shader, b: usize, primitive: bool, index: V| {
-        let els = if primitive { &t.prims } else { &t.outputs };
+        let els = if primitive { prims } else { outputs };
         for (id, el) in els.iter().enumerate() {
             if el.usage == 0 {
                 continue;
@@ -277,7 +280,7 @@ pub(super) fn thin(t: &prepass::Thin) -> HostShader {
     let inside = s.m.cmp(e, pred::IULT, flat, v);
     let (then, mut join) = (s.m.new_block(), s.m.new_block());
     s.m.terminate(e, Term::CondBr(inside, then, join));
-    rows(&mut s, then, false, flat);
+    rows(s, then, false, flat);
     s.m.terminate(then, Term::Br(join));
     // The lane's primitives: n, n + lanes, ... below the count.
     for pass in 0..l.prim_slots.div_ceil(l.lanes.max(1)) {
@@ -292,9 +295,9 @@ pub(super) fn thin(t: &prepass::Thin) -> HostShader {
         let then = s.m.new_block();
         join = s.m.new_block();
         s.m.terminate(b, Term::CondBr(inside, then, join));
-        let word = load(&mut s, then, l.indices(0), Some((index, 4)), 1, 4);
+        let word = load(s, then, l.indices(0), Some((index, 4)), 1, 4);
         let word = s.m.extract(then, word, 0);
-        let word = int(&mut s, then, word);
+        let word = int(s, then, word);
         let mut args = vec![index];
         for k in 0..3 {
             let (shift, mask) = (s.m.i32(Layout::INDEX_BITS * k), s.m.i32((1 << Layout::INDEX_BITS) - 1));
@@ -302,31 +305,10 @@ pub(super) fn thin(t: &prepass::Thin) -> HostShader {
             args.push(s.m.bin(then, Bin::And, i, mask));
         }
         s.op(then, "emitIndices", Attr::NoUnwind, void, 169, &args);
-        rows(&mut s, then, true, index);
+        rows(s, then, true, index);
         s.m.terminate(then, Term::Br(join));
     }
-    s.m.terminate(join, Term::Ret);
-    // (linked to its pixel program as the mesh program would be, `mesh_link`)
-    super::mesh_link::apply(&mut s);
-    HostShader {
-        stage: HwStage::Ms,
-        dxil: s.finish(),
-        user_data: vec![UserData {
-            index: t.base_index,
-            slot: 0,
-            root: RootType::Other(USER_MESH_PREPASS_BASE),
-            dword: l.record_bytes(),
-        }],
-        samplers: Vec::new(),
-        static_samplers: Vec::new(),
-        root_cbvs: Vec::new(),
-        root_srvs: vec![SLOT_MESH_PREPASS],
-        root_uavs: Vec::new(),
-        root_indexed_views: Vec::new(),
-        ray_queries: Default::default(),
-        table_cbvs: Vec::new(),
-        table_reads: Vec::new(),
-    }
+    join
 }
 
 #[cfg(test)]

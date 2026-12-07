@@ -2,8 +2,11 @@
 //! twin. The body is the mesh program's, instruction for instruction, up to its outputs: where
 //! the mesh program sets its counts, writes a vertex or primitive row or emits a primitive's
 //! indices, the twin stores the same dwords to its group's record in the root UAV
-//! `u<SLOT_MESH_PREPASS>` ([`Layout`]); its thin mesh program
-//! (`mesh_prepass::thin`) copies the record to the outputs and does nothing else.
+//! `u<SLOT_MESH_PREPASS>` ([`Layout`]), and its header the mark and the console's own output
+//! request. Its thin mesh program is the mesh program lowered again as the "dual" ([`as_dual`]):
+//! after its prologue (counts declared, primitives culled), a group with a marked record
+//! copies it to the outputs (`mesh_prepass::copy_record`) and returns, any other runs the
+//! program's own work.
 //!
 //! Only a program with no group memory of its own or of the translation's is taken: its lanes
 //! share nothing, so every lane's outputs are its own work and a compute group computes them
@@ -11,12 +14,15 @@
 //! which the mesh lowering leaves out too: `no_barrier`.)
 
 use super::*;
-use crate::emit::mesh_prepass::Layout;
-use crate::emit::shader::{Mesh, SLOT_MESH_PREPASS, USER_MESH_PREPASS_BASE};
+use crate::emit::mesh_prepass::{Layout, Record, copy_record};
+use crate::emit::shader::{SLOT_MESH_PREPASS, USER_MESH_PREPASS_BASE, USER_MESH_PREPASS_SLOTS};
 
 thread_local! {
     /// The mesh program lowered on this thread is lowered as its compute twin ([`as_twin`]).
     static TWIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The mesh program lowered on this thread is lowered as the dual thin program of the
+    /// twin of this layout ([`as_dual`]).
+    static DUAL: std::cell::Cell<Option<Layout>> = const { std::cell::Cell::new(None) };
 }
 
 /// Runs `f` (a lowering on this thread) with mesh programs lowered as their compute twins.
@@ -27,12 +33,24 @@ pub(in crate::emit) fn as_twin<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Runs `f` (a lowering on this thread) with mesh programs lowered as the dual thin program of
+/// the twin whose records are laid out as `layout`: the program itself, with the copy of a
+/// group's record in front of its work.
+pub(in crate::emit) fn as_dual<R>(layout: Layout, f: impl FnOnce() -> R) -> R {
+    let was = DUAL.replace(Some(layout));
+    let r = f();
+    DUAL.set(was);
+    r
+}
+
 /// What a program the pre-pass does not take stops with: every reason starts with it.
 pub(in crate::emit) const NOT_TAKEN: Why = "the mesh pre-pass does not take it";
 const NOT_MESH: Why = "the mesh pre-pass does not take it: not a mesh program";
 const GROUP_MEMORY: Why = "the mesh pre-pass does not take it: group memory";
 const EXACT_COUNTS: Why = "the mesh pre-pass does not take it: exact counts (DARNER_MESH_COUNTS)";
 const ADDED_MEMORY: Why = "the mesh pre-pass does not take it: group memory of the translation";
+const DUAL_LAYOUT: Why = "the mesh pre-pass does not take it: the thin program's records are not its twin's";
+const NO_COPY: Why = "the mesh pre-pass does not take it: the thin program has no place for its copy";
 
 /// Whether `what` (an `Unsupported` reason) says the pre-pass does not take the program.
 pub(in crate::emit) fn not_taken(what: &str) -> bool {
@@ -42,6 +60,17 @@ pub(in crate::emit) fn not_taken(what: &str) -> bool {
 /// A program that is not a mesh program, while its twin was asked for.
 pub(in crate::emit) fn not_a_mesh() -> ShaderError {
     ShaderError::Unsupported { offset: 0, what: NOT_MESH }
+}
+
+/// The records' layout of a mesh program as `Lower::new_with` made `s`.
+fn layout_of(s: &Shader) -> Option<Layout> {
+    let mesh = s.mesh?;
+    Some(Layout {
+        lanes: s.threads?[0],
+        vertex_rows: s.outputs.len() as u32,
+        prim_rows: s.prims.len() as u32,
+        prim_slots: mesh.max_primitives,
+    })
 }
 
 /// The twin being lowered: where its records lie.
@@ -58,30 +87,31 @@ impl Twin {
         if !TWIN.get() {
             return None;
         }
-        let mesh = s.mesh?;
-        let lanes = s.threads?[0];
-        Some(Twin {
-            layout: Layout {
-                lanes,
-                vertex_rows: s.outputs.len() as u32,
-                prim_rows: s.prims.len() as u32,
-                prim_slots: mesh.max_primitives,
-            },
-            record: None,
-        })
+        Some(Twin { layout: layout_of(s)?, record: None })
     }
 }
 
-/// What the thin mesh program of a twin is made of.
+/// What the thin mesh program of a twin is made of: the twin's records.
 pub(crate) struct Thin {
     pub layout: Layout,
-    /// The mesh program's signatures, as its lowering left them (written channels included).
-    pub outputs: Vec<SigElement>,
-    pub prims: Vec<SigElement>,
-    /// Its declared maxima and topology.
-    pub mesh: Mesh,
-    /// The user-data dword of [`USER_MESH_PREPASS_BASE`].
-    pub base_index: u32,
+}
+
+/// The dual thin program being lowered ([`as_dual`]).
+pub(crate) struct Dual {
+    layout: Layout,
+    /// Whether this lowering's program lays its records out as the twin did.
+    same: bool,
+    /// The copy's first block and where it reads, once the prologue branched to it.
+    copy: Option<(usize, Record)>,
+}
+
+impl Dual {
+    /// For a mesh program lowered inside [`as_dual`] (`s` as `Lower::new_with` made it).
+    pub(super) fn wanted(s: &Shader) -> Option<Self> {
+        let layout = DUAL.get()?;
+        let own = layout_of(s)?;
+        Some(Dual { layout, same: own == layout, copy: None })
+    }
 }
 
 impl<'a> Lower<'a> {
@@ -147,8 +177,7 @@ impl<'a> Lower<'a> {
     }
 
     /// The mesh program's counts (`setMeshOutputCounts`): the group's first lane writes them to
-    /// the record's header, and its fourth dword, the mark: the draw's base with bit 0 set,
-    /// which tells a record of the draw from one an earlier draw left there.
+    /// the record's header, and the mark (the base with bit 0 set) its thin program looks for.
     pub(super) fn twin_counts(&mut self, vertices: V, primitives: V) {
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
@@ -165,7 +194,7 @@ impl<'a> Lower<'a> {
     }
 
     /// The console's output request (`s_sendmsg` GS_ALLOC_REQ, m0: vertices in bits 0-11,
-    /// primitives from bit 12): the header's third dword with bit 31 set, for the host's
+    /// primitives from bit 12): the header's third dword, with bit 31 set, for the host's
     /// meshlet census (`DARNER_MESH_CENSUS=1`). Every lane that sends it stores the same word.
     /// Nothing where m0 is not known.
     pub(super) fn twin_request(&mut self, inst: &Inst) -> Result<(), Why> {
@@ -221,20 +250,75 @@ impl<'a> Lower<'a> {
         }
         let layout = self.twin_layout();
         // (the prologue wrote the counts: the record's base is asked for)
-        let base_index = self
-            .user_reads
-            .values()
-            .find(|u| u.root == RootType::Other(USER_MESH_PREPASS_BASE))
-            .map(|u| u.index)
-            .ok_or(NOT_TAKEN)?;
-        let mesh = self.s.mesh.take().ok_or(NOT_MESH)?;
+        if !self.user_reads.values().any(|u| u.root == RootType::Other(USER_MESH_PREPASS_BASE)) {
+            return Err(NOT_TAKEN);
+        }
+        self.s.mesh.take().ok_or(NOT_MESH)?;
         self.s.inputs.clear();
-        Ok(Thin {
-            layout,
-            outputs: std::mem::take(&mut self.s.outputs),
-            prims: std::mem::take(&mut self.s.prims),
-            mesh,
-            base_index,
-        })
+        self.s.outputs.clear();
+        self.s.prims.clear();
+        Ok(Thin { layout })
+    }
+
+    /// The dual thin program ([`as_dual`]), at the end of the mesh prologue (its counts declared,
+    /// every primitive culled): a group below the draw's slots
+    /// ([`USER_MESH_PREPASS_SLOTS`]) whose record carries its twin's mark goes to the copy
+    /// ([`Lower::dual_finish`] fills it), any other on to the program's work. Both tests are of
+    /// the group alike (its number, its record), so every lane of a group goes one way; the
+    /// record is read only below the slots, inside the run's buffer.
+    pub(super) fn dual_branch(&mut self) -> Result<(), Why> {
+        let Some(dual) = self.dual.as_ref() else {
+            return Ok(());
+        };
+        if !dual.same {
+            return Err(DUAL_LAYOUT);
+        }
+        let l = dual.layout;
+        let bytes = l.record_bytes();
+        let base = self.host_word(RootType::Other(USER_MESH_PREPASS_BASE), 0, bytes);
+        let slots = self.host_word(RootType::Other(USER_MESH_PREPASS_SLOTS), 0, 0);
+        let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else {
+            unreachable!()
+        };
+        let flat = self.mesh_thread();
+        let h = self.s.root_srv_handle(SLOT_MESH_PREPASS);
+        let c = self.cur;
+        let (k, one, twelve) = (self.s.m.i32(bytes), self.s.m.i32(1), self.s.m.i32(12));
+        let first = self.s.m.bin(c, Bin::Mul, group, k);
+        let record = self.s.m.bin(c, Bin::Add, base, first);
+        let mark = self.s.m.bin(c, Bin::Or, base, one);
+        let inside = self.s.m.cmp(c, pred::IULT, group, slots);
+        let (check, copy, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(inside, check, join));
+        // The header's mark (its fourth dword).
+        let at = self.s.m.bin(check, Bin::Add, record, twelve);
+        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let (iu, mask, align) = (self.s.m.undef(i32t), self.s.m.i8(1), self.s.m.i32(4));
+        let word = self.s.op(check, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[h, at, iu, mask, align]);
+        let word = self.s.m.extract(check, word, 0);
+        let word = self.s.m.cast(check, Cast::Bitcast, word, i32t);
+        let marked = self.s.m.cmp(check, pred::EQ, word, mark);
+        self.s.m.terminate(check, Term::CondBr(marked, copy, join));
+        self.cur = join;
+        let dual = self.dual.as_mut().expect("the dual");
+        dual.copy = Some((copy, Record { h, record, flat, layout: l }));
+        Ok(())
+    }
+
+    /// After the dual's lowering: its copy block, the record to the outputs the program's own
+    /// work writes (its signatures as that left them, before they are linked), then a return.
+    /// The counts are the ones the prologue declared, the declared maxima, which are what its
+    /// twin wrote.
+    pub(super) fn dual_finish(&mut self) -> Result<(), Why> {
+        let Some(dual) = self.dual.as_mut() else {
+            return Ok(());
+        };
+        let (copy, at) = dual.copy.take().ok_or(NO_COPY)?;
+        let mesh = self.s.mesh.ok_or(NOT_MESH)?;
+        let (v, p) = (self.s.m.i32(mesh.max_vertices), self.s.m.i32(mesh.max_primitives));
+        let (outputs, prims) = (self.s.outputs.clone(), self.s.prims.clone());
+        let end = copy_record(&mut self.s, copy, &at, (&outputs, &prims), (v, p));
+        self.s.m.terminate(end, Term::Ret);
+        Ok(())
     }
 }

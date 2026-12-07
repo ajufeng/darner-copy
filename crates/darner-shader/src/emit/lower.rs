@@ -805,6 +805,10 @@ struct Lower<'a> {
     /// `DARNER_MESH_PREPASS=1`: the mesh program lowered as its compute twin, which stores its
     /// outputs to a record ([`prepass`]); `None` for every other lowering.
     prepass: Option<prepass::Twin>,
+    /// The mesh program lowered as its twin's dual thin program, which copies a group's record
+    /// where there is one and does its own work otherwise ([`prepass::as_dual`]); `None` for
+    /// every other lowering.
+    dual: Option<prepass::Dual>,
 }
 
 /// One look in the directory of title memory ([`Lower::memory_near`]): what
@@ -2086,6 +2090,7 @@ impl<'a> Lower<'a> {
             }
         }
         let prepass = prepass::Twin::wanted(&s);
+        let dual = prepass::Dual::wanted(&s);
         Lower {
             s,
             x,
@@ -2283,6 +2288,7 @@ impl<'a> Lower<'a> {
             lds_batch: None,
             cube_arrays: cube_arrays(p, x.res),
             prepass,
+            dual,
         }
     }
 
@@ -3135,6 +3141,8 @@ impl<'a> Lower<'a> {
         let prepass = match self.prepass.is_some() {
             true => Some(self.twin_finish().map_err(|w| unsupported(0, w))?),
             false => {
+                // (the dual's copy writes what the program's work writes, linked with it)
+                self.dual_finish().map_err(|w| unsupported(0, w))?;
                 super::mesh_link::apply(&mut self.s);
                 None
             }
@@ -6317,7 +6325,8 @@ impl<'a> Lower<'a> {
             }
             self.end_guarded(at, &[]);
         }
-        Ok(())
+        // (the dual thin program: a group with its twin's record copies it from here)
+        self.dual_branch()
     }
 
     /// `DARNER_MESH_COUNTS=exact`: the requesting thread keeps its request (m0: vertices in

@@ -47,6 +47,10 @@ pub(crate) enum Kind {
     /// With [`times`] only: a list of ours, or a stretch of ours inside a
     /// title's list, the totals above do not name ([`Own`]).
     Own(Own),
+    /// `DARNER_MESH_PREPASS=auto`: one mesh draw of a program being measured
+    /// (its key, and its groups, 0 for an indirect draw's), timed alone
+    /// (`crate::mesh_prepass::probe_read`); in no total.
+    Probe(u32, u32),
 }
 
 /// What the layer's own lists and stretches timed with [`times`] are.
@@ -917,7 +921,7 @@ pub(crate) fn collect() {
             continue;
         }
         let us = micros(begin, end, m.frequency);
-        if timing && !matches!(kind, Kind::Pipeline) && us > 0 {
+        if timing && !matches!(kind, Kind::Pipeline | Kind::Probe(..)) && us > 0 {
             spans.push((begin, end));
         }
         if let Some(by_step) = by_step.as_mut()
@@ -926,6 +930,7 @@ pub(crate) fn collect() {
             by_step.push((recorded, us, matches!(kind, Kind::Lists)));
         }
         match kind {
+            Kind::Probe(key, groups) => crate::mesh_prepass::probe_read(key, groups, us),
             Kind::Sync => {
                 TOTALS[0].fetch_add(us, Relaxed);
                 TOTALS[1].fetch_add(1, Relaxed);

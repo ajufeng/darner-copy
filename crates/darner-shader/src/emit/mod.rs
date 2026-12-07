@@ -168,7 +168,7 @@ pub use shader::{
     VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, view_start_remainder,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRUCTURE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     USER_TABLE_INDEX, TABLE_BUFFER_SLOTS, SLOT_HIT_ARRAYS, SLOT_HIT_POOL, USER_HIT_POSITIONS, set_table_buffers, table_buffers,
-    SLOT_MESH_PREPASS, USER_MESH_PREPASS_BASE,
+    SLOT_MESH_PREPASS, USER_MESH_PREPASS_BASE, USER_MESH_PREPASS_SLOTS,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
     SLOT_TABLE_CBV_BASE, SLOT_TABLE_CBV_MAX, TABLE_CBV_STAGE_MAX, table_cbv_root,
 };
@@ -2854,7 +2854,9 @@ fn emit_program_plain(
         mesh_stride,
     };
     // The mesh pre-pass's compute twin or thin mesh program, where one is asked for on this
-    // thread (`mesh_prepass`); one the pre-pass does not take is translated as before.
+    // thread (`mesh_prepass`); one the pre-pass does not take is translated as before. The thin
+    // program is the mesh program lowered again with the copy of its twin's record in front
+    // (`lower::prepass::as_dual`), on the twin's layout: only where the twin lowers.
     match mesh_prepass::role() {
         Some(mesh_prepass::Role::Twin) if native.stage != HwStage::Ms => return Err(lower::prepass::not_a_mesh()),
         Some(role) if native.stage == HwStage::Ms => {
@@ -2862,12 +2864,21 @@ fn emit_program_plain(
             match lower::prepass::as_twin(|| lower::lower_container(&parts, c.digest)) {
                 Ok(l) => {
                     lower::set_needs(needs);
-                    let thin = l.prepass.as_ref().expect("a twin lowered");
-                    if role == mesh_prepass::Role::Thin {
-                        return Ok((mesh_prepass::thin(thin), None));
+                    if role == mesh_prepass::Role::Twin {
+                        let wave_size = l.wave_size;
+                        return Ok((host_shader(HwStage::Cs, l, res), wave_size));
                     }
-                    let wave_size = l.wave_size;
-                    return Ok((host_shader(HwStage::Cs, l, res), wave_size));
+                    let layout = l.prepass.as_ref().expect("a twin lowered").layout;
+                    // (what the dual's lowering wanted is kept, as the program's own would be)
+                    let needs = lower::take_needs();
+                    lower::set_needs(needs.clone());
+                    match lower::prepass::as_dual(layout, || lower::lower_container(&parts, c.digest)) {
+                        Ok(l) => {
+                            let wave_size = l.wave_size;
+                            return Ok((host_shader(HwStage::Ms, l, res), wave_size));
+                        }
+                        Err(_) => lower::set_needs(needs),
+                    }
                 }
                 Err(e) if role == mesh_prepass::Role::Twin => return Err(e),
                 Err(_) => lower::set_needs(needs),

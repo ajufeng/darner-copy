@@ -3,7 +3,10 @@
 use super::*;
 use crate::dxbc::FourCC;
 use crate::emit::container::{self, SigElement};
-use crate::emit::shader::{SLOT_HIT_POOL, SLOT_MEET, SLOT_TABLE_CBV_MAX, SLOT_TLAS_MAX, USER_HIT_POSITIONS};
+use crate::emit::shader::{
+    SLOT_HIT_POOL, SLOT_MEET, SLOT_MESH_PREPASS, SLOT_TABLE_CBV_MAX, SLOT_TLAS_MAX, USER_HIT_POSITIONS,
+    USER_MESH_PREPASS_SLOTS,
+};
 use crate::native::{MeshIo, StageIo};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
@@ -133,29 +136,67 @@ fn a_wrapped_vertex_program_becomes_a_twin_and_a_thin_mesh_program() {
         assert_eq!(calls(&twin_calls, "rawBufferStore.i32"), 8, "{twin_calls:?}");
         assert_eq!(calls(&twin_calls, "barrier"), 0, "{twin_calls:?}");
 
+        // The dual thin program: the program itself, and the copy in front of its work.
         let (thin, thin_calls) = translated(&native, Way::On);
         let thin = thin.expect("thin");
         assert_eq!(thin.stage, HwStage::Ms);
-        assert_eq!(thin.root_srvs, vec![SLOT_MESH_PREPASS]);
-        assert!(thin.root_uavs.is_empty() && thin.root_cbvs.is_empty());
-        assert_eq!(calls(&thin_calls, "setMeshOutputCounts"), 1);
-        assert_eq!(calls(&thin_calls, "emitIndices"), 1);
-        assert_eq!(calls(&thin_calls, "storeVertexOutput.f32"), 4, "{thin_calls:?}");
-        assert_eq!(calls(&thin_calls, "storePrimitiveOutput"), 0);
-        // (header, the position's row, the primitive's indices)
-        assert_eq!(calls(&thin_calls, "rawBufferLoad.f32"), 3, "{thin_calls:?}");
+        assert!(thin.root_srvs.contains(&SLOT_MESH_PREPASS), "{:?}", thin.root_srvs);
+        assert!(!thin.root_uavs.contains(&SLOT_MESH_PREPASS));
+        assert_eq!(calls(&thin_calls, "setMeshOutputCounts"), 1, "one, before both ways");
+        for (op, more) in [("emitIndices", 1), ("storeVertexOutput.f32", 4), ("storePrimitiveOutput", 0)] {
+            assert_eq!(calls(&thin_calls, op), calls(&plain_calls, op) + more, "{op}: {thin_calls:?}");
+        }
+        // (the mark, the position's row, the primitive's indices)
+        let loads = calls(&thin_calls, "rawBufferLoad.f32") - calls(&plain_calls, "rawBufferLoad.f32");
+        assert_eq!(loads, 3, "{thin_calls:?}");
 
-        // Both read the record's base from the same user-data dword, with the same size.
+        // Both read the record's base with the same size; the thin program its slots too.
         let layout = Layout { lanes: 32, vertex_rows: 1, prim_rows: 0, prim_slots: 32 };
-        let base = |s: &HostShader| {
-            s.user_data
-                .iter()
-                .find(|u| u.root == RootType::Other(USER_MESH_PREPASS_BASE))
-                .map(|u| (u.index, u.dword))
+        let word = |s: &HostShader, code: u32| {
+            s.user_data.iter().find(|u| u.root == RootType::Other(code)).map(|u| (u.index, u.dword))
         };
-        assert_eq!(base(&twin), Some((0, layout.record_bytes())));
-        assert_eq!(base(&thin), base(&twin));
+        assert_eq!(word(&twin, USER_MESH_PREPASS_BASE), Some((0, layout.record_bytes())));
+        assert_eq!(word(&thin, USER_MESH_PREPASS_BASE).map(|w| w.1), Some(layout.record_bytes()));
+        assert!(word(&thin, USER_MESH_PREPASS_SLOTS).is_some());
+        assert_eq!(word(&twin, USER_MESH_PREPASS_SLOTS), None);
         assert_eq!(record_bytes(&thin), Some(layout.record_bytes()));
+        assert_eq!(record_bytes(&thin), record_bytes(&twin));
+    }
+}
+
+/// The three programs the study measured, from a folder of the title's containers
+/// (`DARNER_MESH_PREPASS_SAMPLES=<folder of <hash>.mesh.cdxil>`; nothing without it): each has a
+/// twin and a dual thin program that validate and agree on the record, and the program as it
+/// is translates as before around them.
+#[test]
+fn the_measured_programs_have_a_twin_and_a_dual() {
+    let Some(folder) = std::env::var_os("DARNER_MESH_PREPASS_SAMPLES") else {
+        return;
+    };
+    for hash in ["df4b2c7798c14c90", "89a622617919c92a", "fee9ff4dc2e5a1ff"] {
+        let path = std::path::Path::new(&folder).join(format!("{hash}.mesh.cdxil"));
+        let Ok(bytes) = std::fs::read(&path) else {
+            eprintln!("{hash}: no {}", path.display());
+            continue;
+        };
+        let plain = crate::emit::translate(&bytes).expect("the program translates");
+        let twin = translate_mesh_prepass_twin(&bytes).expect("twin").unwrap_or_else(|| panic!("{hash}: no twin"));
+        let thin = translate_mesh_prepass_thin(&bytes).expect("thin").unwrap_or_else(|| panic!("{hash}: no thin"));
+        validate(&twin.dxil);
+        validate(&thin.dxil);
+        assert_eq!(twin.stage, HwStage::Cs);
+        assert_eq!(thin.stage, HwStage::Ms);
+        assert!(record_bytes(&twin).is_some() && record_bytes(&twin) == record_bytes(&thin), "{hash}");
+        assert!(thin.user_data.iter().any(|u| u.root == RootType::Other(USER_MESH_PREPASS_SLOTS)));
+        // (asked for in between, the program as it is is the same)
+        assert_eq!(crate::emit::translate(&bytes).expect("again").dxil, plain.dxil, "{hash}");
+        eprintln!(
+            "{hash}: record {} bytes, program {} bytes, twin {}, dual {}",
+            record_bytes(&thin).unwrap_or(0),
+            plain.dxil.len(),
+            twin.dxil.len(),
+            thin.dxil.len()
+        );
     }
 }
 
@@ -227,7 +268,7 @@ fn a_compute_program_has_no_twin() {
 }
 
 #[test]
-fn the_switch_is_off_unless_set_to_one() {
+fn the_switch_is_off_unless_set() {
     if std::env::var_os("DARNER_MESH_PREPASS").is_none() {
         assert!(!mesh_prepass());
     }
@@ -266,4 +307,5 @@ fn the_bindings_are_free() {
     assert!(SLOT_MESH_PREPASS < SLOT_MEET && SLOT_MESH_PREPASS < SLOT_HIT_POOL);
     assert!(SLOT_MESH_PREPASS < crate::emit::SLOT_PAIR_MISSES);
     assert_eq!(USER_MESH_PREPASS_BASE, USER_HIT_POSITIONS + 1);
+    assert_eq!(USER_MESH_PREPASS_SLOTS, USER_MESH_PREPASS_BASE + 1);
 }

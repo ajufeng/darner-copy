@@ -1304,9 +1304,13 @@ pub(crate) struct State {
     pub(crate) bar: crate::barstat::Track,
     /// `DARNER_MESH_PREPASS=1`: the list's mesh draws held back for the pre-pass ([`prepass`]).
     mesh_run: Option<prepass::Run>,
-    /// While a run is recorded: the GPU address of its records' buffer and the base of the draw
-    /// whose twin or thin program is bound ([`State::host_word`], [`State::bind`]).
-    prepass_bind: Option<(u64, u32)>,
+    /// While a run is recorded: the GPU address of its records' buffer, the base of the draw
+    /// whose twin or thin program is bound, and its groups with records ([`State::host_word`],
+    /// [`State::bind`]).
+    prepass_bind: Option<(u64, u32, u32)>,
+    /// `DARNER_MESH_PREPASS=1`: the recording's buffer of records, which its runs take in turn
+    /// ([`prepass`]).
+    mesh_records: Option<prepass::Records>,
 }
 
 impl Drop for State {
@@ -3309,6 +3313,7 @@ impl State {
         // (The reset is a title call: the run was recorded before it, `crate::list::host_list`.)
         self.mesh_run = None;
         self.prepass_bind = None;
+        self.mesh_records = None;
     }
 
     /// Clears guest and cached host bindings within a recording, retaining
@@ -3754,7 +3759,11 @@ impl State {
         }
         // `DARNER_MESH_PREPASS`: the byte of the draw's group 0's record (`prepass`).
         if kind == darner_shader::emit::USER_MESH_PREPASS_BASE {
-            return self.prepass_bind.map_or(0, |(_, base)| base);
+            return self.prepass_bind.map_or(0, |(_, base, _)| base);
+        }
+        // (and the groups of the draw that have a record: the thin program's)
+        if kind == darner_shader::emit::USER_MESH_PREPASS_SLOTS {
+            return self.prepass_bind.map_or(0, |(.., slots)| slots);
         }
         // All of every group, unless the dispatch says otherwise.
         if kind == darner_shader::emit::USER_DISPATCH_THREADS_X {
@@ -4413,7 +4422,7 @@ impl State {
                     if srv && slot == darner_shader::emit::SLOT_MESH_PREPASS {
                         // Ours (`DARNER_MESH_PREPASS`): the records the run's twins wrote, for
                         // its thin program (`prepass`; the list holds the buffer).
-                        let Some((gpu, _)) = self.prepass_bind else {
+                        let Some((gpu, ..)) = self.prepass_bind else {
                             once!("a mesh pre-pass program bound outside its run: the draw is dropped");
                             return false;
                         };
@@ -4541,7 +4550,7 @@ impl State {
             for &RootViewBinding { slot, param, .. } in &stage.root_uavs {
                 if slot == darner_shader::emit::SLOT_MESH_PREPASS {
                     // Ours (`DARNER_MESH_PREPASS`): where a twin writes its draw's records.
-                    let Some((gpu, _)) = self.prepass_bind else {
+                    let Some((gpu, ..)) = self.prepass_bind else {
                         once!("a mesh pre-pass program bound outside its run: the dispatch is dropped");
                         return false;
                     };
@@ -9771,14 +9780,12 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
-        // `DARNER_MESH_PREPASS=1`: after the run (`crate::list` recorded it before), and not
-        // taken itself (`crate::mesh_prepass`'s shortcut).
-        if crate::mesh_prepass::on() {
+        // `DARNER_MESH_PREPASS=1`: a mesh execution of one record with no count may join the
+        // list's run (`prepass`, `mesh_hold_indirect`: if its record is clamped in a batch);
+        // any other is recorded after the run.
+        let may_hold = crate::mesh_prepass::on() && prepass::holdable(signature, count.is_some());
+        if crate::mesh_prepass::on() && !may_hold {
             self.flush_mesh_run(list, crate::mesh_prepass::End::Indirect);
-            const MESH: u32 = 10;
-            if signature.0 == MESH && crate::pipeline::prepass_taken(self.pipeline as This) {
-                crate::mesh_prepass::not_taken(crate::mesh_prepass::Not::Indirect);
-            }
         }
         // (`DARNER_ROOT_ARG_SKIP`, `_RANGE`: the passes of ours an indirect execution
         // records around it are not followed argument by argument, so what
@@ -9789,7 +9796,11 @@ impl State {
         if ref_stats() {
             note_ref(REF_INDIRECT, arguments, 16, false);
         }
-        let ran = self.execute_indirect_inner(list, signature, arguments, count);
+        let ran = self.execute_indirect_inner(list, signature, arguments, count, may_hold);
+        if may_hold && !ran {
+            // (what it recorded before it failed goes after the run's draws: none of theirs)
+            self.flush_mesh_run(list, crate::mesh_prepass::End::Indirect);
+        }
         self.root_args.clear();
         ran
     }
@@ -9800,6 +9811,7 @@ impl State {
         (kind, stride, max): (u32, u32, u32),
         arguments: u64,
         count: Option<u64>,
+        may_hold: bool,
     ) -> bool {
         #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
@@ -9959,6 +9971,9 @@ impl State {
             }
             (args.buffer.clone(), offset, stride, waited)
         });
+        // (`DARNER_MESH_PREPASS`: only a record clamped in a batch has its place to itself and
+        // its twin's dispatch beside it, `crate::indirect::batch::TWIN_AT`)
+        let in_batch = direct_record.is_none() && batch.is_some();
         let (bounded, at, step, clamped) = match direct_record.or(batch).or(hit) {
             Some(hit) => hit,
             None => {
@@ -10032,6 +10047,17 @@ impl State {
         // clamp it reads from; nothing recorded or held back.
         if crate::gpuskip::skip_guarded(self.pipeline as This, kind == DISPATCH, !direct) {
             return true;
+        }
+        // `DARNER_MESH_PREPASS`: held in the list's run, recorded when it ends (`prepass`);
+        // else the run is recorded first, before this execution's binding and draw.
+        if may_hold {
+            if in_batch && self.mesh_hold_indirect(list, &bounded, at) {
+                return true;
+            }
+            if crate::pipeline::prepass_taken(self.pipeline as This) {
+                crate::mesh_prepass::not_taken(crate::mesh_prepass::Not::Indirect);
+            }
+            self.flush_mesh_run(list, crate::mesh_prepass::End::Indirect);
         }
         // Joined to the run before it, or weighed for the frame line
         // (`crate::indirect::merge`).
@@ -13713,3 +13739,11 @@ void cs(uint3 tid : SV_DispatchThreadID) {
 
 /// The mesh pre-pass's runs (`DARNER_MESH_PREPASS=1`): after `once!`, which it uses.
 mod prepass;
+pub(crate) use prepass::SetState;
+
+/// `DARNER_MESH_PREPASS=1`: whether an indirect execution of `signature` (kind, stride,
+/// records; with a count buffer if `counted`) may join its list's run of mesh draws
+/// (`prepass`), so that `crate::list` does not record the run before it.
+pub(crate) fn mesh_holdable(signature: (u32, u32, u32), counted: bool) -> bool {
+    crate::mesh_prepass::on() && prepass::holdable(signature, counted)
+}

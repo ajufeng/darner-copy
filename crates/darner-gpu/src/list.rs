@@ -184,10 +184,38 @@ fn with_set_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate:
     let list = host_list_held(this);
     if let Some(list) = list {
         // (The mesh draws held back draw under the state they were made under.)
-        flush_mesh_run(this, list, crate::mesh_prepass::End::State);
+        flush_mesh_run(this, list, crate::mesh_prepass::End::Targets);
         list.title_call_keeping_mesh();
     }
     with_state_on(list, this, std::any::type_name_of_val(&f), f);
+}
+
+/// As [`with_set_state`], for state a mesh pre-pass run holds in its place among its draws
+/// (`DARNER_MESH_PREPASS=1`, `crate::draw::SetState`): with a run held, kept for its end, which
+/// sets it between the draws before and after it as the title did; else set now.
+#[cfg(windows)]
+fn set_state(this: This, set: crate::draw::SetState) {
+    let list = host_list_held(this);
+    if let Some(list) = list {
+        list.title_call_keeping_mesh();
+    }
+    with_state_on(list, this, "set_state", |list, s| {
+        if let Err(set) = s.mesh_hold_set(list, set) {
+            set.apply(list, s);
+        }
+        mesh_held(this, s);
+    });
+}
+
+/// `DARNER_MESH_PREPASS=1`: after a call that may have joined title list `this`'s run, whether
+/// `state` holds one, for the calls that do not take its lock to ask ([`flush_mesh_run`]).
+#[cfg(windows)]
+fn mesh_held(this: This, state: &crate::draw::State) {
+    if crate::mesh_prepass::on() {
+        // SAFETY: the title passes one of our lists.
+        let list = unsafe { &*this.cast::<List>() };
+        list.mesh_held.store(state.mesh_run_held(), Ordering::Release);
+    }
 }
 
 /// `DARNER_MESH_PREPASS=1`: the mesh draws of title list `this` held back
@@ -215,11 +243,9 @@ fn mesh_draw(this: This, groups: [u32; 3]) {
         return;
     };
     host.title_call();
-    // SAFETY: the title passes one of our lists.
-    let list = unsafe { &*this.cast::<List>() };
     with_state_on(Some(host), this, "dispatch_mesh", |host, s| {
         s.dispatch_mesh(host, groups);
-        list.mesh_held.store(s.mesh_run_held(), Ordering::Release);
+        mesh_held(this, s);
     });
 }
 
@@ -3371,7 +3397,7 @@ extern "system" fn shading_rate(_: This, rate: u32, combiners: *const [u32; 2]) 
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
 mod state {
-    use super::{This, mesh_draw, with_binding, with_set_state, with_state};
+    use super::{This, mesh_draw, set_state, with_binding, with_set_state, with_state};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -3418,7 +3444,12 @@ mod state {
         }
     }
 
+    // (`DARNER_MESH_PREPASS=1`: these join a run held back, `set_state`.)
+    use crate::draw::SetState;
     pub(super) extern "system" fn topology(this: This, topology: u32) {
+        if crate::mesh_prepass::on() {
+            return set_state(this, SetState::Topology(topology));
+        }
         with_set_state(this, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
@@ -3426,23 +3457,39 @@ mod state {
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
+        if crate::mesh_prepass::on() {
+            return set_state(this, SetState::Viewports(items(viewports, count).to_vec()));
+        }
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
         with_set_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
+        if crate::mesh_prepass::on() {
+            return set_state(this, SetState::Scissors(items(rects, count).to_vec()));
+        }
         with_set_state(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+        if crate::mesh_prepass::on() {
+            // SAFETY: the title passes four floats or null.
+            return set_state(this, SetState::BlendFactor(unsafe { factor.as_ref() }.copied()));
+        }
         with_set_state(this, |list, s| {
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
+        if crate::mesh_prepass::on() {
+            return set_state(this, SetState::StencilRef(reference));
+        }
         with_set_state(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+        if crate::mesh_prepass::on() {
+            return set_state(this, SetState::DepthBounds(min, max));
+        }
         with_set_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
@@ -3701,12 +3748,16 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         let host = host_list_held(this);
-        // (`DARNER_MESH_PREPASS`: the mesh draws held back go first.)
-        if let Some(host) = host {
+        // (`DARNER_MESH_PREPASS`: the mesh draws held back go first, unless it may join them:
+        // `crate::draw::State::execute_indirect` decides.)
+        if let Some(host) = host
+            && !crate::draw::mesh_holdable((kind, stride, max), !count.is_null())
+        {
             flush_mesh_run(this, host, crate::mesh_prepass::End::Indirect);
         }
         with_state_on(host, this, "execute_indirect", |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            mesh_held(this, s);
         });
     } else {
         #[cfg(all(windows, feature = "diagnostics"))]

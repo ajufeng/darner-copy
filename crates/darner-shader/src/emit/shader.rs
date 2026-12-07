@@ -266,6 +266,10 @@ pub const USER_HIT_POSITIONS: u32 = 0x10A;
 /// (`mesh_prepass.rs`): the byte offset, in the buffer bound at [`SLOT_MESH_PREPASS`], of the
 /// record of the draw's group 0. The metadata's `dword` is the bytes of one group's record.
 pub const USER_MESH_PREPASS_BASE: u32 = 0x10B;
+/// `RootType::Other` code of a user-data dword the host computes for the mesh pre-pass's thin
+/// program (`mesh_prepass.rs`): the groups of the draw that have a record (all of a direct
+/// draw's, at most the slot of an indirect one's); a group past them runs the program's own work.
+pub const USER_MESH_PREPASS_SLOTS: u32 = 0x10C;
 /// With `DARNER_MESH_PREPASS=1` (`mesh_prepass.rs`): the records a mesh program's compute twin
 /// writes and its thin mesh program reads, the root UAV `u<SLOT_MESH_PREPASS>` of the twin and
 /// the root SRV `t<SLOT_MESH_PREPASS>` of the thin one, in [`ROOT_CBV_SPACE`]. Between the

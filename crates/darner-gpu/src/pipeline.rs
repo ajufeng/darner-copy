@@ -290,7 +290,7 @@ impl Shader {
 
     /// The console instructions of this shader's mesh program (0 without one, or when its code
     /// does not decode): what the mesh pre-pass weighs a program by
-    /// (`crate::mesh_prepass::selected`).
+    /// (`crate::mesh_prepass::verdict`).
     pub(crate) fn mesh_instructions(&self) -> usize {
         self.programs()
             .and_then(|programs| {
@@ -590,6 +590,10 @@ struct Pipeline {
     /// ([`host_prepass`]); `None` for a pipeline the pre-pass does not take.
     #[cfg(windows)]
     prepass: OnceLock<Option<[Arc<make::Pending>; 2]>>,
+    /// `DARNER_MESH_PREPASS=auto`: its mesh program's key among those measured
+    /// (`crate::mesh_prepass::auto_key`); `None` without one.
+    #[cfg(windows)]
+    prepass_key: OnceLock<Option<u32>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -752,10 +756,27 @@ type PrepassPrograms = HashMap<usize, Option<(Arc<Shader>, Arc<make::Pending>)>>
 static PREPASS_PROGRAMS: Mutex<Option<PrepassPrograms>> = Mutex::new(None);
 
 /// Whether the mesh pre-pass takes the draws of the title's pipeline `this`
-/// (`crate::mesh_prepass::selected`; false with the switch off).
+/// (`crate::mesh_prepass::verdict`; false with the switch off, and with `=auto` while its mesh
+/// program is measured).
 #[cfg(windows)]
 pub(crate) fn prepass_taken(this: This) -> bool {
     !this.is_null() && pipeline(this).prepass().is_some()
+}
+
+/// `DARNER_MESH_PREPASS=auto`: the key of the mesh program of the title's pipeline `this` when
+/// this draw of it is to be timed (`crate::mesh_prepass::wants_probe`: its program undecided,
+/// one draw in a few); `None` otherwise.
+#[cfg(windows)]
+pub(crate) fn prepass_probe(this: This) -> Option<u32> {
+    if this.is_null() || !crate::mesh_prepass::auto() {
+        return None;
+    }
+    let p = pipeline(this);
+    let key = (*p.prepass_key.get_or_init(|| {
+        let ms = p.shaders.iter().find(|s| s.stage == "mesh")?;
+        crate::mesh_prepass::auto_key(&ms.hash)
+    }))?;
+    crate::mesh_prepass::wants_probe(key).then_some(key)
 }
 
 /// The hash of the mesh program of the title's pipeline `this` (the mesh pre-pass's census).
@@ -789,12 +810,20 @@ pub(crate) fn host_prepass(this: This) -> Option<HostPrepass> {
 #[cfg(windows)]
 impl Pipeline {
     /// `DARNER_MESH_PREPASS=1`: the pending thin pipeline and twin pipeline of a mesh pipeline
-    /// the pre-pass takes, made ready to be made on the first ask.
+    /// the pre-pass takes, made ready to be made on the first ask. With `=auto`, nothing is
+    /// settled while its mesh program is measured (`crate::mesh_prepass::verdict` says `None`).
     fn prepass(&self) -> Option<&[Arc<make::Pending>; 2]> {
+        if let Some(settled) = self.prepass.get() {
+            return settled.as_ref();
+        }
+        let taken = match self.shaders.iter().find(|s| s.stage == "mesh") {
+            Some(ms) if crate::mesh_prepass::on() => crate::mesh_prepass::verdict(&ms.hash, || ms.mesh_instructions())?,
+            _ => false,
+        };
         self.prepass
             .get_or_init(|| {
                 use crate::shader_cache::Prepass;
-                if !crate::mesh_prepass::on() {
+                if !taken {
                     return None;
                 }
                 let at = self.shaders.iter().position(|s| s.stage == "mesh")?;
@@ -805,10 +834,8 @@ impl Pipeline {
                     programs
                         .entry(Arc::as_ptr(ms) as usize)
                         .or_insert_with(|| {
-                            crate::mesh_prepass::selected(&ms.hash, || ms.mesh_instructions()).then(|| {
-                                let twin = vec![ms.prepass_of(Prepass::Twin)];
-                                (ms.prepass_of(Prepass::Thin), Arc::new(make::Pending::new(twin, None)))
-                            })
+                            let twin = vec![ms.prepass_of(Prepass::Twin)];
+                            Some((ms.prepass_of(Prepass::Thin), Arc::new(make::Pending::new(twin, None))))
                         })
                         .clone()?
                 };
@@ -1029,6 +1056,8 @@ fn hand_out(
         masked_noted: std::sync::atomic::AtomicBool::new(false),
         #[cfg(windows)]
         prepass: OnceLock::new(),
+        #[cfg(windows)]
+        prepass_key: OnceLock::new(),
         #[cfg(windows)]
         builder,
         shaders,

@@ -391,8 +391,14 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
 
 /// [`make_from`], with [`fits`]' shortcut if `fits`.
 fn make_with(device: &ID3D12Device, source: &str, fits: bool) -> windows::core::Result<Clamp> {
+    // (`DARNER_MESH_PREPASS`: the batched clamp writes mesh records' twin dispatches too,
+    // `batch::TWIN_AT`; off, not a byte of the source changes)
+    let twin = match crate::mesh_prepass::on() {
+        true => format!("#define TWIN_SLOT {}u\n#define TWIN_AT {}u\n", crate::mesh_prepass::slot(), batch::TWIN_AT),
+        false => String::new(),
+    };
     let source = &format!(
-        "#define WIDEST {}u\n#define REST {}\n#define FITS {}\n{source}",
+        "#define WIDEST {}u\n#define REST {}\n#define FITS {}\n{twin}{source}",
         widest(wide_card(device)),
         rest(),
         u32::from(fits)
