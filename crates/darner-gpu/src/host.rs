@@ -4414,6 +4414,60 @@ fn budget_pack() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_BUDGET_PACK").is_some_and(|v| v == "1"))
 }
 
+/// `DARNER_BUDGET_RING=1` (off by default; read once, so a list keeps the way
+/// its budget was made): a list's indirect-work budget is a 256-byte slot of
+/// a buffer in the card's own memory that the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`,
+/// [`Host::mapped_card_buffer`]), made for unordered access and never moved
+/// between states, instead of the card's copy ([`card_budget`]) that each
+/// list running clamps zeroes in the list (common -> copy destination,
+/// `WriteBufferImmediate`, -> unordered access: "card budget zeroed") and
+/// copies out at its close (-> copy source, a 16-byte copy into the mapped
+/// words, -> common: "close: card budget out"): 53 lists a frame, about
+/// 0.66 ms of the card with the drains around them (`ngfx-20261207c`).
+///
+/// Exactness: the clamps (`crate::indirect`, `crate::indirect::batch`) reach
+/// the words through a root view of their address and order them by UAV
+/// barriers on the buffer that holds them, as they do with the mapped words
+/// today (`DARNER_INDIRECT_CARD_BUDGET=0`, and packed with [`budget_pack`]):
+/// their atomics now land in the card's memory, not across the bus. The
+/// buffer stays common; a buffer is promoted to unordered access by its use
+/// and decays at the end of its submission, so no list's barrier moves it
+/// and slots of one buffer can serve many lists (UAV barriers change no
+/// state). The words are zeroed by the CPU before each submission of the
+/// list (a step on the CPU, as for the mapped words: written before the
+/// submission is given to the queue, which D3D12 makes visible to it), and
+/// the clamp's notes (words 1 to 4) are read by the CPU when the list is
+/// reset, after its last submission has run (the fence: every write of the
+/// card is done and visible), and zeroed again, instead of being copied out
+/// in the list. A slot stays with its list for the list's life and goes back
+/// behind the submissions running when the list goes ([`retire`]).
+///
+/// Fallback: no such memory (no Resizable BAR or GPU upload heaps,
+/// `DARNER_GPU_UPLOAD=0`), or the buffer not made: the card's copy as
+/// before, said once in the log.
+fn budget_ring() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("DARNER_BUDGET_RING").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "DARNER_BUDGET_RING=1: indirect budgets in card memory the CPU maps (a 256-byte slot a host list, zeroed by the 
+                 CPU, never moved between states; no zeroing or copy out in the lists)"
+            );
+        }
+        on
+    })
+}
+
+/// [`budget_ring`]'s buffers (buffer, mapping), and the free slots, as
+/// [`BUDGET_SLABS`].
+#[allow(clippy::type_complexity)]
+static RING_SLABS: Mutex<(Vec<(ID3D12Resource, usize)>, Vec<(usize, u64)>)> = Mutex::new((Vec::new(), Vec::new()));
+
+/// Lists whose budget is a slot of [`RING_SLABS`], and those that asked for
+/// one and fell back to the card's copy, since the start.
+static RING_MADE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// The bytes of one budget, and of one buffer of [`BUDGET_SLABS`].
 const BUDGET_SLOT: u64 = 256;
 const BUDGET_SLAB: u64 = 64 << 10;
@@ -4428,6 +4482,8 @@ static BUDGET_SLABS: Mutex<(Vec<(ID3D12Resource, usize)>, Vec<(usize, u64)>)> = 
 enum Budget {
     Own(ID3D12Resource, usize),
     Packed(BudgetSlot),
+    /// A slot of [`RING_SLABS`] ([`budget_ring`]).
+    Ring(BudgetSlot),
 }
 
 /// A slot of [`BUDGET_SLABS`]: its buffer (held, for the copy of the
@@ -4438,26 +4494,47 @@ struct BudgetSlot {
     slab: usize,
     offset: u64,
     data: usize,
+    /// A slot of [`RING_SLABS`], not of [`BUDGET_SLABS`].
+    ring: bool,
 }
 
 /// Gives a slot back when dropped ([`retire`] drops it once the
 /// submissions running at its list's end have finished).
-struct BudgetFree(usize, u64);
+struct BudgetFree(usize, u64, bool);
 
 impl Drop for BudgetFree {
     fn drop(&mut self) {
-        BUDGET_SLABS.lock().unwrap_or_else(|e| e.into_inner()).1.push((self.0, self.1));
+        let slabs = if self.2 { &RING_SLABS } else { &BUDGET_SLABS };
+        slabs.lock().unwrap_or_else(|e| e.into_inner()).1.push((self.0, self.1));
     }
 }
 
 impl Drop for BudgetSlot {
     fn drop(&mut self) {
-        retire(BudgetFree(self.slab, self.offset));
+        retire(BudgetFree(self.slab, self.offset, self.ring));
     }
 }
 
 impl Budget {
     fn new() -> Option<Budget> {
+        if budget_ring() {
+            match Budget::ring() {
+                Some(slot) => {
+                    RING_MADE[0].fetch_add(1, Ordering::Relaxed);
+                    return Some(Budget::Ring(slot));
+                }
+                None => {
+                    RING_MADE[1].fetch_add(1, Ordering::Relaxed);
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        tracing::warn!(
+                            "DARNER_BUDGET_RING=1: no buffer in card memory the CPU maps for the indirect budgets; the card's own 
+                             copy, zeroed and copied out by each list, as without the switch (logged once)"
+                        );
+                    });
+                }
+            }
+        }
         if !budget_pack() {
             let (b, d) = host()?.shared_buffer(BUDGET_SLOT)?;
             return Some(Budget::Own(b, d as usize));
@@ -4480,7 +4557,35 @@ impl Budget {
         // SAFETY: the slot's 256 mapped bytes, ours alone now (its last
         // list's submissions have run).
         unsafe { std::ptr::write_bytes(data as *mut u8, 0, BUDGET_SLOT as usize) };
-        Some(Budget::Packed(BudgetSlot { buffer, slab, offset, data }))
+        Some(Budget::Packed(BudgetSlot { buffer, slab, offset, data, ring: false }))
+    }
+
+    /// A slot of [`RING_SLABS`], zeroed ([`budget_ring`]); none without card
+    /// memory the CPU maps.
+    fn ring() -> Option<BudgetSlot> {
+        let mut slabs = RING_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        if slabs.1.is_empty() {
+            let (buffer, data) = host()?.mapped_card_buffer(BUDGET_SLAB, true)?;
+            name(&buffer, || "indirect budgets (card memory the CPU maps)".into());
+            crate::cardledger::retag(&buffer, crate::cardledger::Kind::Indirect);
+            let at = slabs.0.len();
+            slabs.0.push((buffer, data as usize));
+            slabs.1.extend((0..BUDGET_SLAB / BUDGET_SLOT).rev().map(|k| (at, k * BUDGET_SLOT)));
+        }
+        let (slab, offset) = slabs.1.pop()?;
+        let (buffer, data) = &slabs.0[slab];
+        let (buffer, data) = (buffer.clone(), data + offset as usize);
+        drop(slabs);
+        // (Written only: a write-combined mapping, nothing read back here.)
+        // SAFETY: the slot's 256 mapped bytes, ours alone now (its last
+        // list's submissions have run).
+        unsafe { std::ptr::write_bytes(data as *mut u8, 0, BUDGET_SLOT as usize) };
+        Some(BudgetSlot { buffer, slab, offset, data, ring: true })
+    }
+
+    /// Whether it is a slot of [`RING_SLABS`].
+    fn is_ring(&self) -> bool {
+        matches!(self, Budget::Ring(_))
     }
 
     /// The mapped address of the budget's first word.
@@ -4488,6 +4593,7 @@ impl Budget {
         match self {
             Budget::Own(_, data) => *data,
             Budget::Packed(slot) => slot.data,
+            Budget::Ring(slot) => slot.data,
         }
     }
 
@@ -4496,6 +4602,7 @@ impl Budget {
         match self {
             Budget::Own(buffer, _) => (buffer, 0),
             Budget::Packed(slot) => (&slot.buffer, slot.offset),
+            Budget::Ring(slot) => (&slot.buffer, slot.offset),
         }
     }
 }
@@ -14979,6 +15086,7 @@ impl HostList {
             coming.wait();
         }
         self.recycle_read_backs();
+        self.ring_notes();
         self.deferred().clear();
         self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
         if crate::query::enabled() {
@@ -16719,7 +16827,9 @@ impl HostList {
         let budget = self.budget.get_or_init(Budget::new).as_ref()?;
         let (buffer, offset) = budget.place();
         let data = budget.data();
-        let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
+        // (A ring slot is the card's memory already: no copy of it.)
+        let ring = budget.is_ring();
+        let card = if ring { None } else { self.card_budget.get_or_init(|| self.make_card_budget()).as_ref() };
         if let Some(card) = card {
             // The clamp's notes are written through it (`crate::indirect`): a
             // use, for the card ledger's list of the largest. The list keeps it
@@ -16730,6 +16840,21 @@ impl HostList {
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
             let at = data;
+            if ring {
+                // [`budget_ring`]: the words zeroed, written only (the notes
+                // are read at the list's reset, [`HostList::ring_notes`]).
+                // SAFETY: the list's own mapped words, written before it runs.
+                let zero = Box::new(move || unsafe {
+                    let words = at as *mut u32;
+                    for k in 0..5 {
+                        words.add(k).write_volatile(0);
+                    }
+                });
+                deferred.copies.push(Step::Host(zero, (0, 0)));
+                drop(deferred);
+                // SAFETY: a live buffer; the slot lies `offset` into it.
+                return Some((buffer, unsafe { buffer.GetGPUVirtualAddress() } + offset));
+            }
             // SAFETY: the list's own mapped words, written before it runs.
             // The words after the budget hold what the clamp noted about the
             // list's last run (mesh dispatches: the largest group count
@@ -16762,6 +16887,48 @@ impl HostList {
             )
         };
         Some((resource, gpu))
+    }
+
+    /// [`budget_ring`]: the clamp's notes of the recording that ran (words 1
+    /// to 4 of the slot: the largest mesh group count asked for, the groups
+    /// asked in all, the records refused, the largest cost) are read and
+    /// zeroed, at the list's reset, after its last submission has run. Two
+    /// 16-byte reads of the mapping (each crossing the bus once).
+    fn ring_notes(&self) {
+        if !self.deferred().budget_zeroed {
+            return;
+        }
+        let Some(Some(Budget::Ring(slot))) = self.budget.get() else {
+            return;
+        };
+        let at = slot.data;
+        // SAFETY: the slot's first 32 bytes, 256-byte aligned, mapped; the
+        // card's writes are done (the list's submissions have run).
+        let words: [u32; 8] = unsafe {
+            #[cfg(target_arch = "x86_64")]
+            {
+                use std::arch::x86_64::{__m128i, _mm_load_si128};
+                let lo = _mm_load_si128(at as *const __m128i);
+                let hi = _mm_load_si128((at + 16) as *const __m128i);
+                std::mem::transmute::<[__m128i; 2], [u32; 8]>([lo, hi])
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                std::ptr::read_volatile(at as *const [u32; 8])
+            }
+        };
+        MESH_GROUPS[0].fetch_max(u64::from(words[1]), Ordering::Relaxed);
+        MESH_GROUPS[1].fetch_add(u64::from(words[2]), Ordering::Relaxed);
+        BUDGET_NOTES[0].fetch_add(u64::from(words[3]), Ordering::Relaxed);
+        BUDGET_NOTES[1].fetch_max(u64::from(words[4]), Ordering::Relaxed);
+        // SAFETY: as above; nothing of the card reads them until the next
+        // submission, whose step zeroes them again.
+        unsafe {
+            let words = at as *mut u32;
+            for k in 0..5 {
+                words.add(k).write_volatile(0);
+            }
+        }
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if
