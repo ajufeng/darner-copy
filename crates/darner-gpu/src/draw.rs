@@ -1302,6 +1302,11 @@ pub(crate) struct State {
     pub(crate) root_binds: [u64; 2],
     /// `DARNER_BARRIER_STATS`: the title's waits and dispatches in this list.
     pub(crate) bar: crate::barstat::Track,
+    /// `DARNER_MESH_PREPASS=1`: the list's mesh draws held back for the pre-pass ([`prepass`]).
+    mesh_run: Option<prepass::Run>,
+    /// While a run is recorded: the GPU address of its records' buffer and the base of the draw
+    /// whose twin or thin program is bound ([`State::host_word`], [`State::bind`]).
+    prepass_bind: Option<(u64, u32)>,
 }
 
 impl Drop for State {
@@ -3301,6 +3306,9 @@ impl State {
         if crate::tablefill::active() {
             self.tablefill.reset();
         }
+        // (The reset is a title call: the run was recorded before it, `crate::list::host_list`.)
+        self.mesh_run = None;
+        self.prepass_bind = None;
     }
 
     /// Clears guest and cached host bindings within a recording, retaining
@@ -3744,6 +3752,10 @@ impl State {
         if kind == darner_shader::emit::USER_PIXEL_MASK {
             return self.pixel_mask().unwrap_or(0xf);
         }
+        // `DARNER_MESH_PREPASS`: the byte of the draw's group 0's record (`prepass`).
+        if kind == darner_shader::emit::USER_MESH_PREPASS_BASE {
+            return self.prepass_bind.map_or(0, |(_, base)| base);
+        }
         // All of every group, unless the dispatch says otherwise.
         if kind == darner_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
@@ -3966,6 +3978,12 @@ impl State {
         let Some(p) = masked.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This)) else {
             return false;
         };
+        self.prepare_pipeline(list, p, indexed, mesh)
+    }
+
+    /// [`State::prepare_for`] with the host pipeline `p` (the mesh pre-pass's thin pipeline in
+    /// place of the title's, `prepass`).
+    fn prepare_pipeline(&mut self, list: &HostList, p: &HostPipeline, indexed: bool, mesh: bool) -> bool {
         // The tracking of what the host list already has (`host_roots` and the
         // rest) is valid for one recording of one host list: another list, or
         // the same list after a reset began a new recording, has none of it
@@ -4392,6 +4410,16 @@ impl State {
             let mut hit_arrays = [None; (darner_shader::emit::SLOT_TLAS_MAX - darner_shader::emit::SLOT_TLAS_BASE + 1) as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &RootViewBinding { slot, param, biased, one_view } in views {
+                    if srv && slot == darner_shader::emit::SLOT_MESH_PREPASS {
+                        // Ours (`DARNER_MESH_PREPASS`): the records the run's twins wrote, for
+                        // its thin program (`prepass`; the list holds the buffer).
+                        let Some((gpu, _)) = self.prepass_bind else {
+                            once!("a mesh pre-pass program bound outside its run: the draw is dropped");
+                            return false;
+                        };
+                        self.root_arg(l, compute, param, crate::root_args::Kind::Srv, gpu);
+                        continue;
+                    }
                     if srv && crate::pipeline::host::table_cbv_register(slot) {
                         // Ours (`DARNER_TABLE_CBV_ROOT`): a table's constant
                         // buffer, as its record is now.
@@ -4511,6 +4539,15 @@ impl State {
                 }
             }
             for &RootViewBinding { slot, param, .. } in &stage.root_uavs {
+                if slot == darner_shader::emit::SLOT_MESH_PREPASS {
+                    // Ours (`DARNER_MESH_PREPASS`): where a twin writes its draw's records.
+                    let Some((gpu, _)) = self.prepass_bind else {
+                        once!("a mesh pre-pass program bound outside its run: the dispatch is dropped");
+                        return false;
+                    };
+                    self.root_arg(l, compute, param, crate::root_args::Kind::Uav, gpu);
+                    continue;
+                }
                 #[cfg(windows)]
                 if slot == darner_shader::emit::SLOT_HIT_POOL
                     || (darner_shader::emit::SLOT_HIT_ARRAYS..=darner_shader::emit::SLOT_TLAS_MAX).contains(&slot)
@@ -7816,8 +7853,18 @@ impl State {
         }
     }
 
-    /// Records the three group counts supplied by the command list.
+    /// Records the three group counts supplied by the command list: with
+    /// `DARNER_MESH_PREPASS=1`, held back in the list's run if the pre-pass takes the draw, else
+    /// after the run (`prepass`).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, groups: [u32; 3]) {
+        if crate::mesh_prepass::on() && self.mesh_join(list, groups) {
+            return;
+        }
+        self.dispatch_mesh_plain(list, groups);
+    }
+
+    /// [`State::dispatch_mesh`] with the pipeline the title bound.
+    fn dispatch_mesh_plain(&mut self, list: &HostList, groups: [u32; 3]) {
         self.window = None;
         let grid = direct_mesh_grid(groups);
         if grid.map(|(dims, _)| dims) != Some(groups) {
@@ -9724,6 +9771,15 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        // `DARNER_MESH_PREPASS=1`: after the run (`crate::list` recorded it before), and not
+        // taken itself (`crate::mesh_prepass`'s shortcut).
+        if crate::mesh_prepass::on() {
+            self.flush_mesh_run(list, crate::mesh_prepass::End::Indirect);
+            const MESH: u32 = 10;
+            if signature.0 == MESH && crate::pipeline::prepass_taken(self.pipeline as This) {
+                crate::mesh_prepass::not_taken(crate::mesh_prepass::Not::Indirect);
+            }
+        }
         // (`DARNER_ROOT_ARG_SKIP`, `_RANGE`: the passes of ours an indirect execution
         // records around it are not followed argument by argument, so what
         // the host list held before it and after it is not known.)
@@ -13654,3 +13710,6 @@ void cs(uint3 tid : SV_DispatchThreadID) {
         }
     }
 }
+
+/// The mesh pre-pass's runs (`DARNER_MESH_PREPASS=1`): after `once!`, which it uses.
+mod prepass;

@@ -127,6 +127,10 @@ struct List {
     host: Option<crate::host::HostList>,
     #[cfg(windows)]
     state: std::sync::Mutex<crate::draw::State>,
+    /// `DARNER_MESH_PREPASS=1`: `state` holds mesh draws back ([`flush_mesh_run`]), so the
+    /// other calls do not take its lock to ask.
+    #[cfg(windows)]
+    mesh_held: AtomicBool,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     #[cfg(windows)]
@@ -179,9 +183,44 @@ fn with_binding(this: This, f: impl FnOnce(&mut crate::draw::State)) {
 fn with_set_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let list = host_list_held(this);
     if let Some(list) = list {
+        // (The mesh draws held back draw under the state they were made under.)
+        flush_mesh_run(this, list, crate::mesh_prepass::End::State);
         list.title_call_keeping_mesh();
     }
     with_state_on(list, this, std::any::type_name_of_val(&f), f);
+}
+
+/// `DARNER_MESH_PREPASS=1`: the mesh draws of title list `this` held back
+/// (`crate::draw::State::flush_mesh_run`) are recorded into its host list `host`, for `end`,
+/// before what the caller records. Only a list that holds some takes its state's lock here.
+#[cfg(windows)]
+fn flush_mesh_run(this: This, host: &crate::host::HostList, end: crate::mesh_prepass::End) {
+    // SAFETY: the title passes one of our lists.
+    let list = unsafe { &*this.cast::<List>() };
+    if list.mesh_held.swap(false, Ordering::AcqRel) {
+        list.state.lock().unwrap_or_else(|e| e.into_inner()).flush_mesh_run(host, end);
+    }
+}
+
+/// A mesh draw of `groups` on title list `this`: with `DARNER_MESH_PREPASS=1` a title call
+/// that does not record the list's mesh draws held back, as the draw may join them
+/// (`crate::draw::State::dispatch_mesh`).
+#[cfg(windows)]
+fn mesh_draw(this: This, groups: [u32; 3]) {
+    if !crate::mesh_prepass::on() {
+        with_state(this, |list, s| s.dispatch_mesh(list, groups));
+        return;
+    }
+    let Some(host) = host_list_held(this) else {
+        return;
+    };
+    host.title_call();
+    // SAFETY: the title passes one of our lists.
+    let list = unsafe { &*this.cast::<List>() };
+    with_state_on(Some(host), this, "dispatch_mesh", |host, s| {
+        s.dispatch_mesh(host, groups);
+        list.mesh_held.store(s.mesh_run_held(), Ordering::Release);
+    });
 }
 
 /// As [`with_state`], with `list`, the host list of `this` as it was taken.
@@ -295,6 +334,8 @@ pub(crate) fn tables_done(lists: &[This]) {
 #[cfg(windows)]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     let list = host_list_held(this)?;
+    // (`DARNER_MESH_PREPASS`: the mesh draws held back go first too.)
+    flush_mesh_run(this, list, crate::mesh_prepass::End::Recorded);
     list.title_call();
     Some(list)
 }
@@ -908,6 +949,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
             state.set_pipeline(pipeline);
             std::sync::Mutex::new(state)
         },
+        #[cfg(windows)]
+        mesh_held: AtomicBool::new(false),
         #[cfg(windows)]
         earlier: Vec::new(),
         #[cfg(windows)]
@@ -3169,7 +3212,7 @@ extern "system" fn shading_rate(_: This, rate: u32, combiners: *const [u32; 2]) 
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
 mod state {
-    use super::{This, with_binding, with_set_state, with_state};
+    use super::{This, mesh_draw, with_binding, with_set_state, with_state};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -3341,7 +3384,7 @@ mod state {
     /// `DispatchMesh(x, y, z)` (the PC method of List6).
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         super::count_draw();
-        with_state(this, |list, s| s.dispatch_mesh(list, [x, y, z]));
+        mesh_draw(this, [x, y, z]);
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -3362,7 +3405,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, [x, 1, 1]));
+        mesh_draw(this, [x, 1, 1]);
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -3498,7 +3541,12 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_state_on(host_list_held(this), this, "execute_indirect", |list, s| {
+        let host = host_list_held(this);
+        // (`DARNER_MESH_PREPASS`: the mesh draws held back go first.)
+        if let Some(host) = host {
+            flush_mesh_run(this, host, crate::mesh_prepass::End::Indirect);
+        }
+        with_state_on(host, this, "execute_indirect", |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
     } else {

@@ -112,7 +112,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `DARNER_HDR_CLAMP=0`, `DARNER_SAMPLED_MARKS=1` or `DARNER_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 75] = [
+const KEYED: [&str; 74] = [
     "DARNER_QUAD_HELPERS",
     "DARNER_EXACT64",
     "DARNER_HWRT_MIN_T",
@@ -194,8 +194,6 @@ const KEYED: [&str; 75] = [
     "DARNER_HW_RT_FORM",
     // (the lifted ray queries' corrections; 0: as before them)
     "DARNER_HW_RT_LIFT_FIXES",
-    // (a mesh program the pre-pass takes translated as its thin mesh program, `mesh_prepass.rs`)
-    "DARNER_MESH_PREPASS",
     // (M0-relative moves folded, `fold.rs`: `CS_WriteRasterClassificationResults` folds)
     "DARNER_FOLD_MOVREL",
     // (`CS_ShadowTileBalanceRTCost`'s tile loop bounded by its array, `emit/tile_balance.rs`)
@@ -455,6 +453,44 @@ fn shader_variant(container: &[u8], link: Option<MeshLink<'_>>) -> Result<HostSh
     shader_variant_as(container, link, false, false)
 }
 
+/// The mesh pre-pass's two programs of a mesh program (`DARNER_MESH_PREPASS=1`,
+/// `crate::mesh_prepass`): the thin mesh program a pipeline draws with, and the compute twin
+/// dispatched before it (`darner_shader::emit::mesh_prepass`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Prepass {
+    Thin,
+    Twin,
+}
+
+/// The translation of the mesh program in `container` as the pre-pass's `which` program, cached
+/// apart from the program's own ([`prepass_key`]); an error where the pre-pass does not take it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn host_shader_prepass(container: &[u8], which: Prepass) -> Result<HostShader, String> {
+    shader_variant_with(container, None, (false, false), Some(which))
+}
+
+/// The pre-pass's thin program of the mesh program in `container`, linked to the pixel program
+/// `pixel` as [`linked_shader`] links the program (`pipeline::host`, a mesh program whose
+/// outputs pass D3D12's limit).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn linked_shader_thin(container: &[u8], pixel: Option<&[u8]>) -> Result<HostShader, String> {
+    shader_variant_with(container, Some(MeshLink::Mesh(pixel)), (false, false), Some(Prepass::Thin))
+}
+
+/// The key of a pre-pass program: apart from the program's own, which stays as it was.
+fn prepass_key(key: [u8; 32], prepass: Option<Prepass>) -> [u8; 32] {
+    let Some(which) = prepass else {
+        return key;
+    };
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&key);
+    hasher.update(match which {
+        Prepass::Thin => b"mesh pre-pass: thin".as_slice(),
+        Prepass::Twin => b"mesh pre-pass: twin".as_slice(),
+    });
+    *hasher.finalize().as_bytes()
+}
+
 /// The key of the conservative translation: apart from the plain one, which stays as it was,
 /// and with whether the host's waves are all of one size, which decides what it leaves out
 /// (`darner_shader::emit::pin_droppable`; CNF-Larp has those two bits in every key, here they
@@ -552,6 +588,16 @@ fn shader_variant_as(
     masked: bool,
     conservative: bool,
 ) -> Result<HostShader, String> {
+    shader_variant_with(container, link, (masked, conservative), None)
+}
+
+/// [`shader_variant_as`], or as one of the mesh pre-pass's programs (`prepass`).
+fn shader_variant_with(
+    container: &[u8],
+    link: Option<MeshLink<'_>>,
+    (masked, conservative): (bool, bool),
+    prepass: Option<Prepass>,
+) -> Result<HostShader, String> {
     let masked = variant_masked(link.as_ref(), masked);
     use darner_shader::emit;
     let strips = emit::postfx_strips_for(container, postfx_asked());
@@ -562,10 +608,19 @@ fn shader_variant_as(
     let translate = |c: &[u8]| {
         let _turn = worker_turn();
         let hash = blake3::hash(c).to_hex();
-        let run = || match &link {
+        let as_is = || match &link {
             None => emit::translate(c),
             Some(MeshLink::Pixel { .. }) => emit::link_pixel(c),
             Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
+        };
+        // (A program the pre-pass does not take has neither of its programs: an error, so the
+        // host draws it as it is.)
+        let not_taken = || darner_shader::ShaderError::Unsupported { offset: 0, what: "the mesh pre-pass does not take it" };
+        let run = || match prepass {
+            None => as_is(),
+            Some(Prepass::Thin) => emit::with_mesh_prepass_thin(as_is)
+                .and_then(|s| if emit::mesh_prepass_record_bytes(&s).is_some() { Ok(s) } else { Err(not_taken()) }),
+            Some(Prepass::Twin) => emit::translate_mesh_prepass_twin(c).and_then(|s| s.ok_or_else(not_taken)),
         };
         emit::with_program(&hash[..16], || {
             let variant = || if masked { emit::with_pixel_mask(run) } else { run() };
@@ -585,7 +640,10 @@ fn shader_variant_as(
         })
         .map_err(|e| e.to_string())
     };
-    let key = conservative_key(postfx_key(variant_key(build(), link.as_ref(), masked), strips), conservative);
+    let key = prepass_key(
+        conservative_key(postfx_key(variant_key(build(), link.as_ref(), masked), strips), conservative),
+        prepass,
+    );
     let shader = match CACHE.get() {
         // A program with a loop limit of its own (`DARNER_SHADER_LOOP_LIMIT_OF`) has its own
         // key, the variant's with the limit; every other program keeps the one it had.
@@ -1150,6 +1208,17 @@ mod tests {
         assert_ne!(conservative_key(base, true), variant_key(base, None, true));
     }
 
+    /// The mesh pre-pass's two programs have entries of their own; the program's key is as it was.
+    #[test]
+    fn mesh_prepass_programs_are_keyed_apart() {
+        let base = [9u8; 32];
+        assert_eq!(prepass_key(base, None), base);
+        let (thin, twin) = (prepass_key(base, Some(Prepass::Thin)), prepass_key(base, Some(Prepass::Twin)));
+        assert!(thin != base && twin != base && thin != twin);
+        assert_ne!(thin, conservative_key(base, true));
+        assert_ne!(thin, variant_key(base, Some(&MeshLink::Mesh(None)), false));
+    }
+
     #[test]
     fn nv06_linked_pixel_mask_cache_identity() {
         let base = [7u8; 32];
@@ -1492,6 +1561,9 @@ mod tests {
             "DARNER_EXACT64_SHADERS",
             // (a ray query test's: where a console program is)
             "DARNER_HWRT_SHADER",
+            // (the host's: the mesh pre-pass's thin and twin programs are asked for by name and
+            // keyed apart, `Prepass`; no translation reads it)
+            "DARNER_MESH_PREPASS",
         ];
         let read: Vec<&str> = darner_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();
         assert!(read.contains(&"DARNER_WAVE_WIDE"), "the translator's switches are listed: {read:?}");

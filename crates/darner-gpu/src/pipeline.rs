@@ -75,6 +75,10 @@ pub(crate) struct Shader {
     masked: bool,
     #[cfg(windows)]
     masked_twin: OnceLock<Arc<Shader>>,
+    /// One of the mesh pre-pass's two programs of a mesh program ([`Shader::prepass_of`],
+    /// `crate::mesh_prepass`); `None` for the program as the title gave it.
+    #[cfg(windows)]
+    prepass: Option<crate::shader_cache::Prepass>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -135,6 +139,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 masked: false,
                 #[cfg(windows)]
                 masked_twin: OnceLock::new(),
+                #[cfg(windows)]
+                prepass: None,
             })
         })
         .clone()
@@ -176,7 +182,7 @@ impl Shader {
                 // Time spent here is part of a slow pipeline's time
                 // (`slow-pipelines.txt`); this tells it from the driver's.
                 let began = std::time::Instant::now();
-                let mut done = translate(&self.container, self.masked);
+                let mut done = translate(&self.container, self.masked, self.prepass);
                 let ms = began.elapsed().as_millis() as u64;
                 // `DARNER_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -193,7 +199,10 @@ impl Shader {
                 // translation's, with the translation's bindings (`replace`). After the save, so
                 // the save keeps the translator's output. A masked twin keeps its translation: a
                 // replacement does not read the sample mask the twin is translated for.
+                // (Nor do the mesh pre-pass's programs, which are not the program a replacement
+                // is written for.)
                 if !self.masked
+                    && self.prepass.is_none()
                     && let Ok(t) = &mut done
                 {
                     t.replaced = replace::apply(&self.hash, self.stage, &mut t.host);
@@ -250,9 +259,50 @@ impl Shader {
                     translated: OnceLock::new(),
                     masked: true,
                     masked_twin: OnceLock::new(),
+                    prepass: None,
                 })
             })
             .clone()
+    }
+
+    /// The mesh pre-pass's `which` program of this mesh program (`crate::mesh_prepass`):
+    /// another shader to pipelines and the pipeline library (its hash ends in "-thin" or
+    /// "-twin"); the twin is a compute shader. Made anew at each call: each pipeline the
+    /// pre-pass takes asks once ([`Pipeline::prepass`]).
+    pub(crate) fn prepass_of(&self, which: crate::shader_cache::Prepass) -> Arc<Shader> {
+        use crate::shader_cache::Prepass;
+        let (stage, suffix) = match which {
+            Prepass::Thin => (self.stage, "thin"),
+            Prepass::Twin => ("compute", "twin"),
+        };
+        Arc::new(Shader {
+            stage,
+            hash: format!("{}-{suffix}", self.hash),
+            container: self.container.clone(),
+            ambient: None,
+            mirror: None,
+            translated: OnceLock::new(),
+            masked: false,
+            masked_twin: OnceLock::new(),
+            prepass: Some(which),
+        })
+    }
+
+    /// The console instructions of this shader's mesh program (0 without one, or when its code
+    /// does not decode): what the mesh pre-pass weighs a program by
+    /// (`crate::mesh_prepass::selected`).
+    pub(crate) fn mesh_instructions(&self) -> usize {
+        self.programs()
+            .and_then(|programs| {
+                let p = programs.iter().find(|p| p.stage == darner_shader::HwStage::Ms)?;
+                darner_shader::gfx10::decode(&p.code).ok()
+            })
+            .map_or(0, |code| code.len())
+    }
+
+    /// One of the mesh pre-pass's thin programs ([`Shader::prepass_of`]).
+    pub(crate) fn prepass_thin(&self) -> bool {
+        self.prepass == Some(crate::shader_cache::Prepass::Thin)
     }
 
     /// The console programs of the container; `None` if they are not known.
@@ -265,7 +315,11 @@ impl Shader {
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
+fn translate(
+    container: &[u8],
+    masked: bool,
+    prepass: Option<crate::shader_cache::Prepass>,
+) -> Result<Translated, String> {
     use darner_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -274,7 +328,9 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         Some(part) => darner_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if masked {
+    let host = if let Some(which) = prepass {
+        crate::shader_cache::host_shader_prepass(container, which)?
+    } else if masked {
         crate::shader_cache::host_shader_masked(container)?
     } else {
         crate::shader_cache::host_shader(container)?
@@ -527,6 +583,11 @@ struct Pipeline {
     /// A draw asked for the masked variant (noted for the next run once).
     #[cfg(windows)]
     masked_noted: std::sync::atomic::AtomicBool,
+    /// `DARNER_MESH_PREPASS=1`: the pipeline with the mesh pre-pass's thin program in its mesh
+    /// program's place, and the twin's compute pipeline, made from its first draw on
+    /// ([`host_prepass`]); `None` for a pipeline the pre-pass does not take.
+    #[cfg(windows)]
+    prepass: OnceLock<Option<[Arc<make::Pending>; 2]>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -650,8 +711,93 @@ pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipel
     make::made_or_start(masked)
 }
 
+/// `DARNER_MESH_PREPASS=1`: what a mesh draw the pre-pass takes runs ([`host_prepass`]): the
+/// pipeline with the thin program in its mesh program's place and the twin's compute pipeline,
+/// each with the pending pipeline that holds it, and the bytes of a group's record.
+#[cfg(windows)]
+pub(crate) struct HostPrepass {
+    pub(crate) thin: Arc<make::Pending>,
+    pub(crate) twin: Arc<make::Pending>,
+    pub(crate) record_bytes: u32,
+}
+
+#[cfg(windows)]
+impl HostPrepass {
+    /// The two host pipelines (made: [`host_prepass`] gave them).
+    pub(crate) fn pipelines(&self) -> Option<(&host::HostPipeline, &host::HostPipeline)> {
+        Some((make::made_or_start(&self.thin)?, make::made_or_start(&self.twin)?))
+    }
+}
+
+/// The mesh pre-pass's programs of each mesh shader, by the shader's address (shaders are never
+/// let go): for one it takes, its thin shader and its twin's pending compute pipeline, which
+/// every pipeline of that program shares; `None` for one it does not.
+#[cfg(windows)]
+type PrepassPrograms = HashMap<usize, Option<(Arc<Shader>, Arc<make::Pending>)>>;
+#[cfg(windows)]
+static PREPASS_PROGRAMS: Mutex<Option<PrepassPrograms>> = Mutex::new(None);
+
+/// Whether the mesh pre-pass takes the draws of the title's pipeline `this`
+/// (`crate::mesh_prepass::selected`; false with the switch off).
+#[cfg(windows)]
+pub(crate) fn prepass_taken(this: This) -> bool {
+    !this.is_null() && pipeline(this).prepass().is_some()
+}
+
+/// `DARNER_MESH_PREPASS=1`: what a mesh draw of the title's pipeline `this` runs in the
+/// pre-pass, once both host pipelines are made; the first ask starts them, and the draw takes
+/// its own pipeline meanwhile. `None` for a pipeline the pre-pass does not take, while they are
+/// made, or where one was refused or the two disagree on the record.
+#[cfg(windows)]
+pub(crate) fn host_prepass(this: This) -> Option<HostPrepass> {
+    if this.is_null() {
+        return None;
+    }
+    let [thin, twin] = pipeline(this).prepass()?;
+    let (t, w) = (make::made_or_start(thin), make::made_or_start(twin));
+    let (t, w) = (t?, w?);
+    let bytes = |p: &host::HostPipeline| {
+        p.stages.first().and_then(|s| darner_shader::emit::mesh_prepass_record_bytes(&s.translated().host))
+    };
+    let record_bytes = bytes(t).filter(|&b| t.mesh && w.compute && b > 0 && Some(b) == bytes(w))?;
+    Some(HostPrepass { thin: thin.clone(), twin: twin.clone(), record_bytes })
+}
+
 #[cfg(windows)]
 impl Pipeline {
+    /// `DARNER_MESH_PREPASS=1`: the pending thin pipeline and twin pipeline of a mesh pipeline
+    /// the pre-pass takes, made ready to be made on the first ask.
+    fn prepass(&self) -> Option<&[Arc<make::Pending>; 2]> {
+        self.prepass
+            .get_or_init(|| {
+                use crate::shader_cache::Prepass;
+                if !crate::mesh_prepass::on() {
+                    return None;
+                }
+                let at = self.shaders.iter().position(|s| s.stage == "mesh")?;
+                let ms = &self.shaders[at];
+                let (thin, twin) = {
+                    let mut programs = PREPASS_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
+                    let programs = programs.get_or_insert_with(HashMap::new);
+                    programs
+                        .entry(Arc::as_ptr(ms) as usize)
+                        .or_insert_with(|| {
+                            crate::mesh_prepass::selected(&ms.hash, || ms.mesh_instructions()).then(|| {
+                                let twin = vec![ms.prepass_of(Prepass::Twin)];
+                                (ms.prepass_of(Prepass::Thin), Arc::new(make::Pending::new(twin, None)))
+                            })
+                        })
+                        .clone()?
+                };
+                let mut shaders = self.shaders.clone();
+                shaders[at] = thin;
+                let graphics = self.host.graphics.as_deref().map(|g| Box::new(g.clone()));
+                crate::mesh_prepass::pipeline_taken();
+                Some([Arc::new(make::Pending::new(shaders, graphics)), twin])
+            })
+            .as_ref()
+    }
+
     /// The sample-mask variant's pending host pipeline (`None` without a pixel shader). `drawn`:
     /// asked for by a draw, which notes it for the next run ([`make::masked_drawn`]).
     fn masked_pending(&self, drawn: bool) -> Option<&Arc<make::Pending>> {
@@ -858,6 +1004,8 @@ fn hand_out(
         masked: OnceLock::new(),
         #[cfg(windows)]
         masked_noted: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(windows)]
+        prepass: OnceLock::new(),
         #[cfg(windows)]
         builder,
         shaders,

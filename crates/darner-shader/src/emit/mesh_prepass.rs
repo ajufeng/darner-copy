@@ -12,15 +12,15 @@
 //! card time with the cores 4-5 % busy. A compute program keeps the cores full; the thin mesh
 //! program lives a few loads long.
 //!
-//! What the host binds (the host side is a task of its own; nothing schedules the twin yet,
-//! so the switch must stay off until it does):
+//! What the host binds (`darner-gpu`'s `mesh_prepass.rs` and `draw/prepass.rs` schedule them):
 //!
-//! * the twin ([`translate_mesh_prepass_twin`], keyed by the host as `<hash>:prepass`) is a
+//! * the twin ([`translate_mesh_prepass_twin`], keyed by the host apart from the program) is a
 //!   compute program with the mesh program's own bindings plus the root UAV
 //!   `u<SLOT_MESH_PREPASS>` (raw, [`ROOT_CBV_SPACE`]), dispatched with the mesh draw's group
 //!   count in x (the console numbers mesh groups in x only), before the draw;
-//! * the thin program ([`translate`] with the switch on, the mesh program's place) binds only
-//!   the root SRV `t<SLOT_MESH_PREPASS>` over the same bytes and the user-data dword below;
+//! * the thin program ([`translate_mesh_prepass_thin`], keyed apart too; the mesh program's
+//!   place in the pipeline) binds only the root SRV `t<SLOT_MESH_PREPASS>` over the same bytes
+//!   and the user-data dword below;
 //! * both read the user-data dword of [`RootType::Other`]`(`[`USER_MESH_PREPASS_BASE`]`)`:
 //!   the byte offset of the draw's group 0's record, a multiple of 16; that entry's `dword`
 //!   is the bytes of a group's record ([`record_bytes`]), so the host sizes the buffer as
@@ -45,25 +45,20 @@ use crate::dxbc::Container;
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
-#[cfg(test)]
 thread_local! {
-    /// For a test's thread alone: [`mesh_prepass`].
-    pub(crate) static TEST_ON: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// The program of the two a translation on this thread gives: the twin
+    /// ([`translate_mesh_prepass_twin`]), the thin one ([`with_mesh_prepass_thin`]), or the
+    /// mesh program as it is (`None`).
+    static ASKED: std::cell::Cell<Option<Role>> = const { std::cell::Cell::new(None) };
 }
 
-thread_local! {
-    /// [`translate_mesh_prepass_twin`] asks for the twin on this thread.
-    static TWIN_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// `DARNER_MESH_PREPASS=1` (off by default): a mesh program the pre-pass takes is translated as
-/// its thin mesh program ([`translate`] gives that one); its twin is [`translate_mesh_prepass_twin`].
-/// Part of the translation: the shader cache keys on the switch.
+/// `DARNER_MESH_PREPASS=1` (off by default): the host runs the mesh draws of the programs it
+/// picks as their twins and thin programs. No translation reads it: [`translate`] gives the
+/// mesh program as it is whatever it says, the twin and the thin program are asked for by name
+/// ([`translate_mesh_prepass_twin`], [`translate_mesh_prepass_thin`]) and the shader cache keys
+/// them apart, so a draw the host does not take (an indirect one, one whose twin is not made
+/// yet) still has the mesh program to run.
 pub fn mesh_prepass() -> bool {
-    #[cfg(test)]
-    if let Some(on) = TEST_ON.get() {
-        return on;
-    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_MESH_PREPASS").is_some_and(|v| v == "1"))
 }
@@ -141,27 +136,60 @@ pub fn emit_mesh_prepass_twin(
     twin(|| super::emit(c, native, p, st, io, res))
 }
 
+/// The thin mesh program of the mesh program in `container`; `None` when the pre-pass does not
+/// take it. Whatever `DARNER_MESH_PREPASS` says.
+pub fn translate_mesh_prepass_thin(container: &[u8]) -> Result<Option<HostShader>, ShaderError> {
+    let shader = with_mesh_prepass_thin(|| super::translate(container))?;
+    Ok(record_bytes(&shader).is_some().then_some(shader))
+}
+
+/// [`translate_mesh_prepass_thin`] with the earlier stages already run, as [`super::emit`].
+pub fn emit_mesh_prepass_thin(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<Option<HostShader>, ShaderError> {
+    if native.stage != HwStage::Ms {
+        return Ok(None);
+    }
+    let shader = with_mesh_prepass_thin(|| super::emit(c, native, p, st, io, res))?;
+    Ok(record_bytes(&shader).is_some().then_some(shader))
+}
+
+/// Runs `f`, which translates on this thread ([`super::translate`], [`super::link_mesh`]), with
+/// a mesh program the pre-pass takes given as its thin program; one it does not take is given
+/// as it is ([`record_bytes`] tells them apart).
+pub fn with_mesh_prepass_thin<R>(f: impl FnOnce() -> R) -> R {
+    asked(Role::Thin, f)
+}
+
 fn twin(f: impl FnOnce() -> Result<HostShader, ShaderError>) -> Result<Option<HostShader>, ShaderError> {
-    let was = TWIN_ASKED.replace(true);
-    let r = f();
-    TWIN_ASKED.set(was);
-    match r {
+    match asked(Role::Twin, f) {
         Ok(shader) => Ok(Some(shader)),
         Err(ShaderError::Unsupported { what, .. }) if prepass::not_taken(what) => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-/// Which of the two `emit` makes of the program it lowers: the twin when asked, the thin
-/// program with the switch on, neither (`None`) otherwise.
-pub(super) fn role() -> Option<Role> {
-    if TWIN_ASKED.get() {
-        Some(Role::Twin)
-    } else if mesh_prepass() {
-        Some(Role::Thin)
-    } else {
-        None
+/// `f` with `role` asked on this thread ([`ASKED`]), the caller's restored after.
+fn asked<R>(role: Role, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Role>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ASKED.set(self.0);
+        }
     }
+    let _restore = Restore(ASKED.replace(Some(role)));
+    f()
+}
+
+/// Which of the two `emit` makes of the program it lowers: the one asked for on this thread,
+/// neither (`None`) otherwise.
+pub(super) fn role() -> Option<Role> {
+    ASKED.get()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

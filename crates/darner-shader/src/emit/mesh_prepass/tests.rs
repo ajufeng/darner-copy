@@ -67,9 +67,10 @@ fn holding() -> Vec<u8> {
 /// Which way the program is translated.
 #[derive(Clone, Copy)]
 enum Way {
-    /// `emit` with the switch off.
+    /// `emit`: the mesh program as it is.
     Off,
-    /// `emit` with the switch on: the thin program where the pre-pass takes it.
+    /// `emit` asked for the thin program ([`with_mesh_prepass_thin`]): the thin program where
+    /// the pre-pass takes it.
     On,
     /// The twin ([`emit_mesh_prepass_twin`]).
     Twin,
@@ -83,12 +84,11 @@ fn translated(native: &NativeProgram, way: Way) -> (Option<HostShader>, Vec<Stri
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, &native).expect("io::raise");
-    let before = TEST_ON.replace(Some(matches!(way, Way::On)));
     let (shader, names) = crate::emit::shader::recording(|| match way {
         Way::Twin => emit_mesh_prepass_twin(&c, native, &p, &st, &io, &res).expect("twin"),
-        Way::Off | Way::On => Some(super::super::emit(&c, native, &p, &st, &io, &res).expect("emit")),
+        Way::Off => Some(super::super::emit(&c, native, &p, &st, &io, &res).expect("emit")),
+        Way::On => Some(with_mesh_prepass_thin(|| super::super::emit(&c, native, &p, &st, &io, &res)).expect("emit")),
     });
-    TEST_ON.set(before);
     // (Not the programs with group memory: they declare group memory no instruction of theirs
     // uses, which the validator refuses in any translation, the pre-pass's or not.)
     if let Some(s) = shader.as_ref().filter(|_| matches!(&native.io, StageIo::Ms(ms) if ms.lds_bytes == 0)) {
@@ -160,7 +160,8 @@ fn a_wrapped_vertex_program_becomes_a_twin_and_a_thin_mesh_program() {
 }
 
 /// A program with group memory (here with the barriers that order it) shares data between its
-/// lanes: the pre-pass does not take it, and with the switch on it is translated as before.
+/// lanes: the pre-pass does not take it, and asked for its thin program it is translated as it
+/// is.
 #[test]
 fn a_program_with_group_memory_is_not_taken() {
     for barrier in [false, true] {
@@ -196,11 +197,15 @@ fn a_compute_program_has_no_twin() {
     // (and through `emit`: asked for a twin, a compute program is not taken)
     let twin = twin(|| super::super::emit(&c, &native, &p, &st, &io, &res)).expect("twin");
     assert!(twin.is_none());
+    // (nor has it a thin program: asked for one, it is translated as it is)
+    let as_is = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+    let thin = emit_mesh_prepass_thin(&c, &native, &p, &st, &io, &res).expect("thin");
+    assert!(thin.is_none());
+    assert_eq!(with_mesh_prepass_thin(|| super::super::emit(&c, &native, &p, &st, &io, &res)).expect("emit"), as_is);
 }
 
 #[test]
 fn the_switch_is_off_unless_set_to_one() {
-    TEST_ON.set(None);
     if std::env::var_os("DARNER_MESH_PREPASS").is_none() {
         assert!(!mesh_prepass());
     }

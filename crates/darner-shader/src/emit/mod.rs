@@ -1201,8 +1201,9 @@ mod mesh_link;
 pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};
 mod mesh_prepass;
 pub use mesh_prepass::{
-    Layout as MeshPrepassLayout, emit_mesh_prepass_twin, mesh_prepass, record_bytes as mesh_prepass_record_bytes,
-    translate_mesh_prepass_twin,
+    Layout as MeshPrepassLayout, emit_mesh_prepass_thin, emit_mesh_prepass_twin, mesh_prepass,
+    record_bytes as mesh_prepass_record_bytes, translate_mesh_prepass_thin, translate_mesh_prepass_twin,
+    with_mesh_prepass_thin,
 };
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
@@ -2673,8 +2674,8 @@ fn emit_program_plain(
         prims,
         mesh_stride,
     };
-    // `DARNER_MESH_PREPASS=1`: the mesh program as its compute twin and its thin mesh program
-    // (`mesh_prepass`); one the pre-pass does not take is translated as before.
+    // The mesh pre-pass's compute twin or thin mesh program, where one is asked for on this
+    // thread (`mesh_prepass`); one the pre-pass does not take is translated as before.
     match mesh_prepass::role() {
         Some(mesh_prepass::Role::Twin) if native.stage != HwStage::Ms => return Err(lower::prepass::not_a_mesh()),
         Some(role) if native.stage == HwStage::Ms => {
