@@ -497,6 +497,7 @@ pub fn keep(base: usize) -> Result<(), String> {
         AsyncSlots::COMPUTE_FIRST + AsyncSlots::COMPUTE - 1,
         AsyncSlots::INDICES
     ));
+    watch();
     Ok(())
 }
 
@@ -537,6 +538,42 @@ pub fn queue_made(this: usize) {
         rows.write(new);
         count.write(AsyncSlots::COMPUTE as u32);
         free(old);
+    }
+}
+
+/// A line every 5 s: indices and compute ids in use and at most, the
+/// canaries, the records made and those past 16 bits.
+fn watch() {
+    let spawned = std::thread::Builder::new().name("darner-async-watch".into()).spawn(|| {
+        let Some(live) = LIVE.get() else { return };
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let indices = AsyncSlots::INDICES as u32 - INDICES.load(Ordering::Relaxed).count_ones();
+            let ids = AsyncSlots::COMPUTE as u32 - COMPUTE_IDS.load(Ordering::Relaxed).count_ones();
+            // SAFETY: the canaries' places in our block, as written.
+            let broken: Vec<String> = (0..live.homes.len())
+                .filter(|&i| unsafe { (canary_at(live, i) as *const u64).read_unaligned() } != CANARY)
+                .map(|i| format!("title+{:#x}", arrays(live.slots).nth(i).map_or(0, |t| t.rva)))
+                .collect();
+            let line = format!(
+                "async compute: indices {indices} in use (at most {}), compute ids {ids} in use (at most {}), canaries {}, records {} made ({} KiB), {} past {} subresources",
+                INDICES_PEAK.load(Ordering::Relaxed),
+                COMPUTE_PEAK.load(Ordering::Relaxed),
+                if broken.is_empty() { "intact".to_owned() } else { format!("BROKEN at {}", broken.join(", ")) },
+                RECORDS[1].load(Ordering::Relaxed),
+                RECORDS[0].load(Ordering::Relaxed) / 1024,
+                RECORDS[2].load(Ordering::Relaxed),
+                most_subresources()
+            );
+            if broken.is_empty() && RECORDS[2].load(Ordering::Relaxed) == 0 {
+                log::info(format_args!("{line}"));
+            } else {
+                log::say(true, format_args!("{line}"));
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        log::say(true, format_args!("async compute: no watch thread: {e}"));
     }
 }
 
