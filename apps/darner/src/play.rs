@@ -208,6 +208,17 @@ const SETTINGS: &[(&str, &str)] = &[
     // 1440p, in every cycle of the in-run A/B (`card2-*`, 2026-12-07); no change at a
     // standstill (`sab-clamp_fits`). `DARNER_CLAMP_FITS=0` restores the walk.
     ("DARNER_CLAMP_FITS", "1"),
+    // The translator's exact trims (2026-12-07): legacy products as one multiply-add where a
+    // factor is provably finite (exact under the card's fused multiply-add), buffer accesses
+    // bounded by the card's own view (the view ends where the console's does), the view-start
+    // table read once and out of loops, and the card's own min/max where a startup probe finds
+    // it orders the zeros as the console (`auto`). Together at native 1440p: card -1.5 ms at a
+    // standstill (`nat-*`), -3.3 ms on the route (`rn-*`), frames over 40 ms 193-273 -> 54-73
+    // per 1000; pictures as base against base. Each `=0` restores its old form.
+    ("DARNER_LEGACY_FMA", "1"),
+    ("DARNER_VIEW_END_BOUND", "1"),
+    ("DARNER_META_HOIST", "1"),
+    ("DARNER_NATIVE_MAX_MIN", "auto"),
     // Pipelines the title makes are written down, for `darner warm`
     ("DARNER_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
