@@ -3513,7 +3513,84 @@ struct PreludePlan {
 
 struct PreludeJob {
     list: *const HostList,
-    plan: PreludePlan,
+    /// What its list records, in order: its run's plan, and with
+    /// `DARNER_FEW_LISTS=carry` the plans of later runs recorded behind it
+    /// and barriers carried from title lists left out ([`few`]).
+    items: Vec<PreludeItem>,
+}
+
+/// What a prelude list records ([`HostList::record_prelude`]).
+enum PreludeItem {
+    Plan(PreludePlan),
+    /// A barrier on every resource, carried from a title list left out
+    /// ([`few`]): a UAV one, and an aliasing one with `alias`.
+    Carry { alias: bool },
+}
+
+impl PreludeJob {
+    fn of(list: *const HostList, plan: PreludePlan) -> PreludeJob {
+        PreludeJob { list, items: vec![PreludeItem::Plan(plan)] }
+    }
+
+    /// What its list records, as `q2::PRE_` bits: every plan's, and a carried
+    /// barrier as states; legal on a compute list only if all of it is.
+    fn q2_kind(&self) -> u8 {
+        let mut kind = 0;
+        let mut legal = true;
+        for item in &self.items {
+            let k = match item {
+                PreludeItem::Plan(p) => p.q2_kind(),
+                PreludeItem::Carry { .. } => q2::PRE_STATES | q2::PRE_LEGAL,
+            };
+            legal &= k & q2::PRE_STATES == 0 || k & q2::PRE_LEGAL != 0;
+            kind |= k;
+        }
+        if legal { kind } else { kind & !q2::PRE_LEGAL }
+    }
+
+    fn plans(&self) -> impl Iterator<Item = &PreludePlan> {
+        self.items.iter().filter_map(|i| match i {
+            PreludeItem::Plan(p) => Some(p),
+            PreludeItem::Carry { .. } => None,
+        })
+    }
+
+    /// Whether it holds all of what it records ([`prelude_send`]).
+    fn whole(&self) -> bool {
+        self.plans().all(PreludePlan::whole)
+    }
+}
+
+/// `DARNER_FEW_LISTS=carry`: the jobs of `jobs` (by run, in order) as `plan`
+/// puts them into prelude lists: each list the job of its first run, with
+/// the plans of the runs recorded behind it and the barriers carried.
+fn merge_preludes(jobs: Vec<(usize, PreludeJob)>, plan: &few::Plan) -> Vec<(usize, PreludeJob)> {
+    let mut by_run: std::collections::HashMap<usize, PreludeJob> = jobs.into_iter().collect();
+    let mut out = Vec::with_capacity(plan.preludes.len());
+    for (head, items) in &plan.preludes {
+        let Some(list) = by_run.get(head).map(|j| j.list) else {
+            continue;
+        };
+        let mut merged = Vec::new();
+        for item in items {
+            match *item {
+                few::Item::Plan(k) => {
+                    if let Some(job) = by_run.remove(&k) {
+                        merged.extend(job.items);
+                    }
+                }
+                few::Item::Carry { alias, .. } => merged.push(PreludeItem::Carry { alias }),
+            }
+        }
+        out.push((*head, PreludeJob { list, items: merged }));
+    }
+    // (None left: every run's prelude is in the plan; kept in their places if one were.)
+    let mut left: Vec<(usize, PreludeJob)> = by_run.into_iter().collect();
+    if !left.is_empty() {
+        out.append(&mut left);
+        out.sort_by_key(|(run, _)| *run);
+    }
+    out
 }
 
 // SAFETY: D3D12 allocators, lists, resources and barriers are free-threaded;
@@ -3660,7 +3737,7 @@ fn record_preludes(jobs: &[(usize, PreludeJob)]) -> Vec<Option<ID3D12CommandList
     }
     let min_parallel = if async_preludes_on() { 2 } else { 4 };
     let detiles_serial = crate::gpudetile::detiler().is_some()
-        && jobs.iter().any(|(_, j)| !j.plan.detiles.is_empty() || !j.plan.uploads.is_empty());
+        && jobs.iter().any(|(_, j)| j.plans().any(|p| !p.detiles.is_empty() || !p.uploads.is_empty()));
     let parallel = jobs.len() >= min_parallel && !detiles_serial && {
         let ptrs: Vec<usize> = jobs.iter().map(|(_, j)| j.list as usize).collect();
         all_unique_ptrs(&ptrs)
@@ -3670,7 +3747,7 @@ fn record_preludes(jobs: &[(usize, PreludeJob)]) -> Vec<Option<ID3D12CommandList
             .iter()
             .map(|(_, job)| {
                 // SAFETY: `job.list` borrows a live `HostList` from `runs`.
-                unsafe { (*job.list).record_prelude(&job.plan) }
+                unsafe { (*job.list).record_prelude(&job.items) }
             })
             .collect();
     }
@@ -3678,7 +3755,7 @@ fn record_preludes(jobs: &[(usize, PreludeJob)]) -> Vec<Option<ID3D12CommandList
     crate::land::each_under(jobs.len(), &|i| {
         let job = &jobs[i].1;
         // SAFETY: every `job.list` pointer is unique and alive across `each_under`.
-        let cmd = unsafe { (*job.list).record_prelude(&job.plan) };
+        let cmd = unsafe { (*job.list).record_prelude(&job.items) };
         // SAFETY: index `i` is written exclusively by this worker.
         unsafe { slots.write(i, cmd) };
     });
@@ -3742,7 +3819,7 @@ fn leave_preludes(jobs: Vec<(usize, PreludeJob)>, first_title: usize, left: &mut
     if !all_unique_ptrs(&ptrs) {
         return jobs;
     }
-    let (late, now) = jobs.into_iter().partition(|(run, job)| *run >= first_title && job.plan.whole());
+    let (late, now) = jobs.into_iter().partition(|(run, job)| *run >= first_title && job.whole());
     *left = late;
     now
 }
@@ -3751,7 +3828,7 @@ fn leave_preludes(jobs: Vec<(usize, PreludeJob)>, first_title: usize, left: &mut
 fn fill_preludes(lists: &mut [Option<ID3D12CommandList>], left: Vec<(usize, PreludeJob)>) {
     for (at, job) in left {
         // SAFETY: the host list is the submission's, alive until it has run on the card.
-        lists[at] = unsafe { (*job.list).record_prelude(&job.plan) };
+        lists[at] = unsafe { (*job.list).record_prelude(&job.items) };
     }
 }
 
@@ -4440,6 +4517,26 @@ fn close_lean() -> u8 {
         Some("notes") => 1,
         Some(_) => 2,
     })
+}
+
+/// `DARNER_FEW_LISTS` ([`few::level`]); 0 while each list is timed on its own
+/// (`DARNER_GPU_TIMING`: a group per run, none of which may be empty).
+fn few_level() -> u8 {
+    if !few::tracking() {
+        return 0;
+    }
+    #[cfg(feature = "diagnostics")]
+    if timing() {
+        return 0;
+    }
+    few::level()
+}
+
+/// `DARNER_FEW_LISTS=all`: the card meter's pairs of the title's lists are
+/// resolved once a frame, in our present's list (`crate::cardmeter::resolve_sent`);
+/// not with a second queue for them (`DARNER_ASYNC_QUEUE`, `DARNER_COMPUTE_QUEUE`).
+pub(crate) fn few_resolves() -> bool {
+    few_level() >= 3 && !q2::on() && !compute_queue::on()
 }
 
 /// Whether each list of a submission runs and is timed on its own, slow
@@ -9542,6 +9639,7 @@ mod traffic;
 pub(crate) mod two_queues;
 pub(crate) mod compute_queue;
 pub(crate) mod q2;
+pub(crate) mod few;
 pub(crate) mod upcheck;
 mod uav_pool;
 mod upq;
@@ -13317,19 +13415,57 @@ impl Host {
                 uploads = claimed;
             }
             if let Some(plan) = list.prepare_prelude(uploads, this_submission, card_wait) {
-                pending_preludes.push((run_idx, PreludeJob { list: *list, plan }));
+                pending_preludes.push((run_idx, PreludeJob::of(*list, plan)));
             }
             submit_detail::list_phase(Phase::Preludes, started, refreshed, batch.detail_refresh_ns);
             card_wait |= list.card_written_any();
         }
+        // `DARNER_FEW_LISTS` ([`few`]): title lists with nothing for the card
+        // are not given to the queue, and with `carry` barrier-only ones carry
+        // their barriers into a prelude, preludes then next to each other
+        // being recorded as one list.
+        let few_keep: Option<Vec<bool>> = match few_level() {
+            0 => None,
+            level => {
+                let mut with_prelude = vec![false; runs.len()];
+                for (run, _) in &pending_preludes {
+                    with_prelude[*run] = true;
+                }
+                let few_runs: Vec<few::Run> = runs
+                    .iter()
+                    .enumerate()
+                    .map(|(k, run)| few::Run { title: run.few_class(), prelude: with_prelude[k], cut_before: parts.contains(&k) })
+                    .collect();
+                let plan = few::plan(&few_runs, level);
+                let (dropped, carried, merged) = plan.counts(&few_runs);
+                few::add(few::DROPPED_EMPTY, dropped - carried);
+                few::add(few::DROPPED_CARRIED, carried);
+                few::add(few::MERGED, merged);
+                if level >= 2 && (carried > 0 || merged > 0) {
+                    pending_preludes = merge_preludes(pending_preludes, &plan);
+                }
+                Some(plan.keep)
+            }
+        };
+        let few_keep = |run: usize| few_keep.as_ref().is_none_or(|keep| keep[run]);
+        // The card meter's pairs of the lists given to the queue, and of those
+        // left out (`DARNER_FEW_LISTS=all`, `crate::cardmeter::resolve_sent`).
+        if few::tracking() {
+            crate::cardmeter::submitted(runs.iter().enumerate().filter(|(k, _)| few_keep(*k)).map(|(_, r)| r.metered.load(Ordering::Relaxed)));
+            for (_, run) in runs.iter().enumerate().filter(|(k, _)| !few_keep(*k)) {
+                crate::cardmeter::left_out(run.metered.load(Ordering::Relaxed));
+            }
+        }
         // `DARNER_ASYNC_QUEUE=1`: each run's list and what its prelude records
-        // (`q2::Ask`), before the preludes are recorded or left.
+        // (`q2::Ask`), before the preludes are recorded or left; after
+        // `DARNER_FEW_LISTS` merged them, so a merged prelude counts with all
+        // it records ([`PreludeJob::q2_kind`]).
         let q2_leads: Vec<(usize, u8)> = if late && q2::overlap() {
             runs.iter()
                 .enumerate()
                 .map(|(i, run)| {
                     let raw = run.list.cast::<ID3D12CommandList>().map_or(0, |l| l.as_raw() as usize);
-                    let kind = pending_preludes.iter().find(|(r, _)| *r == i).map_or(0, |(_, job)| job.plan.q2_kind());
+                    let kind = pending_preludes.iter().find(|(r, _)| *r == i).map_or(0, |(_, job)| job.q2_kind());
                     (raw, kind)
                 })
                 .collect()
@@ -13355,7 +13491,9 @@ impl Host {
                     lists.push(None);
                     pend_idx += 1;
                 }
-                lists.push(list.list.cast().ok());
+                if few_keep(run_idx) {
+                    lists.push(list.list.cast().ok());
+                }
             }
             Some(AsyncPreludes::start(pending_preludes, prelude_slots))
         } else {
@@ -13379,7 +13517,9 @@ impl Host {
                 {
                     lists.push(Some(prelude));
                 }
-                lists.push(list.list.cast().ok());
+                if few_keep(run_idx) {
+                    lists.push(list.list.cast().ok());
+                }
             }
             None
         };
@@ -13554,6 +13694,9 @@ impl Host {
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
+        }
+        if few::tracking() {
+            few::add(few::EXECUTED, lists.len() as u64);
         }
         split.part(4);
         // `DARNER_LANE_PAIRS=1`: what this preparing read and wrote ([`split2::Touch`]).
@@ -14478,6 +14621,11 @@ impl HostList {
         if crate::texture::hoist::on() {
             self.deferred().upload_mark = Some(crate::texture::hoist::opened());
         }
+        // `DARNER_FEW_LISTS=all`: our present's list resolves the card meter's
+        // pairs of the lists given to the queue before it.
+        if self.mark_kind == crate::marks::ListKind::Present && few::tracking() {
+            crate::cardmeter::resolve_sent(&self.list);
+        }
         crate::cardmeter::end_pipeline(
             &self.list,
             crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)),
@@ -14501,7 +14649,7 @@ impl HostList {
             }
         }
         // (The barriers left at the end go before the list closes.)
-        crate::barstat::work(&self.list, crate::barstat::Work::Other);
+        crate::barstat::bookkeeping(&self.list);
         self.mark_closing();
         // SAFETY: our list.
         let closed = unsafe { self.list.Close() };
@@ -15863,9 +16011,10 @@ impl HostList {
         })
     }
 
-    /// Records `plan` (from [`HostList::prepare_prelude`]) into this list's
-    /// prelude command allocator and list.
-    fn record_prelude(&self, plan: &PreludePlan) -> Option<ID3D12CommandList> {
+    /// Records `items` (plans from [`HostList::prepare_prelude`], in order,
+    /// and barriers carried from title lists left out, [`few`]) into this
+    /// list's prelude command allocator and list.
+    fn record_prelude(&self, items: &[PreludeItem]) -> Option<ID3D12CommandList> {
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_none() {
             let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
@@ -15885,45 +16034,60 @@ impl HostList {
         let body = |list: &ID3D12GraphicsCommandList| unsafe {
                 let whole = crate::marks::list(list, crate::marks::ListKind::Prelude);
                 let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Own(crate::cardmeter::Own::Prelude));
-                if let Some((ring, copies)) = &plan.card {
-                    let _m = crate::marks::event(list, "prelude: card copies");
-                    card_copy::record(list, ring, copies, plan.card_wait);
-                }
-                if !plan.aliasing.is_empty() {
-                    crate::barstat::rb(list, &plan.aliasing);
-                }
-                if !plan.to_copy.is_empty() {
-                    crate::barstat::rb(list, &plan.to_copy);
-                }
-                for depth in &plan.ahead_activations {
-                    // (In the copy destination state, 0x400, after `to_copy`.)
-                    crate::alias_rt::record_activation(list, &depth.texture, depth.flags(), 0x400, true, false);
-                }
-                if !plan.syncs.is_empty() {
-                    let _m = crate::marks::event_n(list, "prelude: twin copies", plan.syncs.len() as u64);
-                    for (depth, twin, colour) in &plan.syncs {
-                        record_twin_copy(list, &depth.texture, twin, *colour, crate::twintrace::Trigger::Prelude);
+                for item in items {
+                    let plan = match item {
+                        PreludeItem::Plan(plan) => plan,
+                        PreludeItem::Carry { alias } => {
+                            // (Behind everything before it in the list, before everything after.)
+                            let _m = crate::marks::event(list, "prelude: barriers carried from a title list left out");
+                            let mut carried = vec![global_uav()];
+                            if *alias {
+                                carried.push(global_aliasing());
+                            }
+                            crate::barstat::rb(list, &carried);
+                            continue;
+                        }
+                    };
+                    if let Some((ring, copies)) = &plan.card {
+                        let _m = crate::marks::event(list, "prelude: card copies");
+                        card_copy::record(list, ring, copies, plan.card_wait);
                     }
-                }
-                if !plan.uploads.is_empty() {
-                    let _m = crate::marks::event_n(list, "prelude: texture uploads", plan.uploads.len() as u64);
-                    // Buffers only: detile before any prelude texture copy reads them.
-                    for (upload, _) in &plan.uploads {
-                        upload.staging().record_detile(list, plan.submission);
+                    if !plan.aliasing.is_empty() {
+                        crate::barstat::rb(list, &plan.aliasing);
                     }
-                    for (upload, _) in &plan.uploads {
-                        upload.record(list);
+                    if !plan.to_copy.is_empty() {
+                        crate::barstat::rb(list, &plan.to_copy);
                     }
-                }
-                if !plan.barriers.is_empty() {
-                    crate::barstat::rb(list, &plan.barriers);
-                }
-                for (copy, state, init) in &plan.activations {
-                    crate::alias_rt::record_activation(list, &copy.texture, copy.flags(), *state, true, *init);
-                }
-                // Buffers only: the textures' states above are not touched.
-                for staging in &plan.detiles {
-                    staging.record_detile(list, plan.submission);
+                    for depth in &plan.ahead_activations {
+                        // (In the copy destination state, 0x400, after `to_copy`.)
+                        crate::alias_rt::record_activation(list, &depth.texture, depth.flags(), 0x400, true, false);
+                    }
+                    if !plan.syncs.is_empty() {
+                        let _m = crate::marks::event_n(list, "prelude: twin copies", plan.syncs.len() as u64);
+                        for (depth, twin, colour) in &plan.syncs {
+                            record_twin_copy(list, &depth.texture, twin, *colour, crate::twintrace::Trigger::Prelude);
+                        }
+                    }
+                    if !plan.uploads.is_empty() {
+                        let _m = crate::marks::event_n(list, "prelude: texture uploads", plan.uploads.len() as u64);
+                        // Buffers only: detile before any prelude texture copy reads them.
+                        for (upload, _) in &plan.uploads {
+                            upload.staging().record_detile(list, plan.submission);
+                        }
+                        for (upload, _) in &plan.uploads {
+                            upload.record(list);
+                        }
+                    }
+                    if !plan.barriers.is_empty() {
+                        crate::barstat::rb(list, &plan.barriers);
+                    }
+                    for (copy, state, init) in &plan.activations {
+                        crate::alias_rt::record_activation(list, &copy.texture, copy.flags(), *state, true, *init);
+                    }
+                    // Buffers only: the textures' states above are not touched.
+                    for staging in &plan.detiles {
+                        staging.record_detile(list, plan.submission);
+                    }
                 }
                 crate::cardmeter::end(list, timed);
                 drop(whole);
@@ -15959,11 +16123,16 @@ impl HostList {
             && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
         {
             let freed = free_all_spares();
-            for (upload, _) in &plan.uploads {
-                upload.staging().unrecord_detile(plan.submission);
-            }
-            for staging in &plan.detiles {
-                staging.unrecord_detile(plan.submission);
+            for plan in items.iter().filter_map(|i| match i {
+                PreludeItem::Plan(p) => Some(p),
+                PreludeItem::Carry { .. } => None,
+            }) {
+                for (upload, _) in &plan.uploads {
+                    upload.staging().unrecord_detile(plan.submission);
+                }
+                for staging in &plan.detiles {
+                    staging.unrecord_detile(plan.submission);
+                }
             }
             if shared {
                 recorded = record_shared(crate::allocators::open_alone(crate::allocators::DIRECT, list), list);
@@ -16055,6 +16224,21 @@ impl HostList {
                 .push((what, range));
             crate::copystat::add(crate::copystat::C::NoteNs, started.elapsed().as_nanos() as u64);
         }
+    }
+
+    /// `DARNER_FEW_LISTS` ([`few`]): what the list, closed and about to be
+    /// submitted, is to its submission's plan: a title list with nothing for
+    /// the card in it, one with UAV or aliasing barriers alone, or one to keep.
+    pub(crate) fn few_class(&self) -> few::Title {
+        if self.mark_kind != crate::marks::ListKind::Title {
+            return few::Title::Keep;
+        }
+        let bits = self.bars.effects();
+        // (The cheap test first: most lists have work.)
+        if bits & (few::WORK | few::TRANSITION) != 0 {
+            return few::Title::Keep;
+        }
+        few::Title::of(true, self.untouched(), bits, self.engine == q2::Engine::Direct)
     }
 
     /// Whether nothing recorded since the list was opened does any work:
@@ -21453,6 +21637,7 @@ impl Meter {
         crate::shadow::back_line(frames);
         submit_split_line(frames);
         fresh_open_line(frames);
+        few::line(frames);
         crate::allocators::line(frames);
         crate::mesh_rest::line(frames);
         crate::mesh_prepass::line(frames);
@@ -24117,6 +24302,32 @@ pub(crate) fn uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
                 // SAFETY: a borrowed pointer; the barrier never releases it.
                 pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    }
+}
+
+/// A UAV barrier on every resource (none named).
+pub(crate) fn global_uav() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+        },
+    }
+}
+
+/// An aliasing barrier with neither resource named: any placed resource may
+/// be used after it in place of any other.
+pub(crate) fn global_aliasing() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                pResourceBefore: std::mem::ManuallyDrop::new(None),
+                pResourceAfter: std::mem::ManuallyDrop::new(None),
             }),
         },
     }

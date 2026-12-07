@@ -251,6 +251,12 @@ struct Meter {
     /// By pipeline since the last table: pixel shader invocations and
     /// primitives rasterized ([`pixels`]).
     pixels_by_pipeline: std::collections::HashMap<String, (u64, u64)>,
+    /// `DARNER_FEW_LISTS=all`: pairs whose list ended without its resolve
+    /// ([`end_named`]), and of those the ones whose list was given to the
+    /// queue since ([`submitted`]), resolved together in our present's list
+    /// ([`resolve_sent`]).
+    unresolved: std::collections::HashSet<u32>,
+    sent: std::collections::HashSet<u32>,
 }
 
 // SAFETY: host objects (free-threaded) and a mapping only read, behind a lock.
@@ -330,6 +336,8 @@ fn make() -> Option<Meter> {
             stats_open: Default::default(),
             stats_wanted: Default::default(),
             pixels_by_pipeline: Default::default(),
+            unresolved: Default::default(),
+            sent: Default::default(),
             heap,
             back,
             mapped: mapped as usize,
@@ -433,9 +441,11 @@ pub(crate) fn begin(list: &ID3D12GraphicsCommandList, kind: Kind) -> Span {
     }
     let pair = m.next;
     m.next = (m.next + 1) % pairs();
+    m.unresolved.remove(&pair);
+    m.sent.remove(&pair);
     m.pending.push_back((pair, kind, std::time::Instant::now(), crate::queue::presented()));
     let _m = crate::marks::event(list, "card meter: begin");
-    crate::barstat::work(list, crate::barstat::Work::Other);
+    crate::barstat::bookkeeping(list);
     // SAFETY: an open list and our query heap.
     unsafe { list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, pair * 2) };
     Span(pair)
@@ -452,13 +462,108 @@ pub(crate) fn end(list: &ID3D12GraphicsCommandList, span: Span) {
         return;
     };
     let _m = crate::marks::event(list, "card meter: end");
-    crate::barstat::work(list, crate::barstat::Work::Other);
+    crate::barstat::bookkeeping(list);
     // SAFETY: an open list, our heap and our read-back buffer, the pair's
     // own sixteen bytes of it.
     unsafe {
         list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, span.0 * 2 + 1);
         list.ResolveQueryData(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, span.0 * 2, 2, &m.back, u64::from(span.0) * 16);
     }
+    if crate::host::few::tracking() {
+        crate::host::few::add(crate::host::few::RESOLVES, 1);
+    }
+}
+
+/// [`end`] without the resolve: the pair waits for [`resolve_sent`]
+/// (`DARNER_FEW_LISTS=all`).
+fn end_unresolved(list: &ID3D12GraphicsCommandList, span: Span) {
+    let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(Some(m)) = meter.as_mut() else {
+        return;
+    };
+    let _m = crate::marks::event(list, "card meter: end, resolved later");
+    crate::barstat::bookkeeping(list);
+    // SAFETY: an open list and our heap.
+    unsafe { list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, span.0 * 2 + 1) };
+    m.unresolved.insert(span.0);
+}
+
+/// Whether title lists' pairs are resolved once a frame, in our present's
+/// list, rather than each by its own list (`DARNER_FEW_LISTS=all`). Only with
+/// one queue for the title's lists: the present's list then runs after every
+/// list given to the queue before it was closed (see [`resolve_sent`]).
+fn batch_resolves() -> bool {
+    crate::host::few_resolves()
+}
+
+/// The lists whose pairs are `pairs` were given to the queue (their
+/// submission was prepared under the submission lock, and is sent before any
+/// submission prepared after it: `crate::host::Host::submit`).
+pub(crate) fn submitted(pairs: impl Iterator<Item = u32>) {
+    let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(Some(m)) = meter.as_mut() else {
+        return;
+    };
+    if m.unresolved.is_empty() {
+        return;
+    }
+    for pair in pairs {
+        if m.unresolved.remove(&pair) {
+            m.sent.insert(pair);
+        }
+    }
+}
+
+/// The list of `pair` was left out of its submission (`DARNER_FEW_LISTS`):
+/// it never runs, its pair is never resolved.
+pub(crate) fn left_out(pair: u32) {
+    if pair == u32::MAX {
+        return;
+    }
+    let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(Some(m)) = meter.as_mut() {
+        m.unresolved.remove(&pair);
+    }
+}
+
+/// Our present's list, about to close: the pairs of every list given to the
+/// queue before now are resolved here, a call per run of places. Ordering:
+/// each of those lists' submissions was prepared (and its pairs noted,
+/// [`submitted`]) under the submission lock before this list closed, and the
+/// submission this list goes in is prepared after it under that lock and
+/// sent behind everything published (`wait_sent`): so every list whose pair
+/// is resolved here ran its `EndQuery` calls on the same queue before this.
+/// (Not with a second queue for the title's lists: [`batch_resolves`].)
+pub(crate) fn resolve_sent(list: &ID3D12GraphicsCommandList) {
+    let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(Some(m)) = meter.as_mut() else {
+        return;
+    };
+    if m.sent.is_empty() {
+        return;
+    }
+    let mut places: Vec<u32> = m.sent.drain().collect();
+    places.sort_unstable();
+    let _m = crate::marks::event_n(list, "card meter: resolves of the frame", places.len() as u64);
+    crate::barstat::bookkeeping(list);
+    let mut calls = 0u64;
+    let mut at = 0;
+    while at < places.len() {
+        let first = places[at];
+        let mut last = first;
+        while at + 1 < places.len() && places[at + 1] == last + 1 {
+            at += 1;
+            last = places[at];
+        }
+        at += 1;
+        // SAFETY: an open list, our heap and read-back buffer; the pairs'
+        // own bytes; every query named was ended on this queue before.
+        unsafe {
+            list.ResolveQueryData(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, first * 2, (last - first + 1) * 2, &m.back, u64::from(first) * 16);
+        }
+        calls += 1;
+    }
+    crate::host::few::add(crate::host::few::RESOLVES_BATCHED, calls);
 }
 
 /// The lists of these pairs were sent on a compute queue of the title's.
@@ -548,7 +653,7 @@ pub(crate) fn begin_named(list: &ID3D12GraphicsCommandList, name: &str) -> Span 
                 && let Some(stats) = m.stats.as_ref()
                 && unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT
             {
-                crate::barstat::work(list, crate::barstat::Work::Other);
+                crate::barstat::bookkeeping(list);
                 // SAFETY: an open list and our heap; spans of a list do not
                 // overlap (the one before ended where this one begins).
                 unsafe { list.BeginQuery(&stats.0, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, span.0) };
@@ -572,7 +677,7 @@ pub(crate) fn end_pipeline(list: &ID3D12GraphicsCommandList, span: Span, cmds: u
         if m.stats_open.remove(&span.0)
             && let Some(stats) = m.stats.as_ref()
         {
-            crate::barstat::work(list, crate::barstat::Work::Other);
+            crate::barstat::bookkeeping(list);
             // SAFETY: the query this list began ([`begin_named`]); the
             // span's own 88 bytes of our read-back buffer.
             unsafe {
@@ -803,7 +908,11 @@ pub(crate) fn end_named(list: &ID3D12GraphicsCommandList, span: Span, names: &st
     if span.0 == u32::MAX {
         return;
     }
-    end(list, span);
+    if batch_resolves() {
+        end_unresolved(list, span);
+    } else {
+        end(list, span);
+    }
     let name = name_of(names);
     let class = times().then(|| pass_class(names) as u8);
     let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
