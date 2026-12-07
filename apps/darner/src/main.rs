@@ -43,6 +43,8 @@ mod stream_pager;
 #[cfg(windows)]
 mod subrender;
 #[cfg(windows)]
+mod subrender_async;
+#[cfg(windows)]
 mod subrender_up;
 mod translate;
 #[cfg(windows)]
