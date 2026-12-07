@@ -219,6 +219,12 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_VIEW_END_BOUND", "1"),
     ("DARNER_META_HOIST", "1"),
     ("DARNER_NATIVE_MAX_MIN", "auto"),
+    // The mesh pre-pass for the mesh programs whose groups measure long (`auto`, about 20 of
+    // them): their vertex work runs as a compute twin in batches, the draw only copies its
+    // records; the same picture. Card -0.4 ms at a standstill at native 1440p (`o1-auto-*`
+    // 19.76-20.01 against `o1-base-*` 20.14-20.51, 2026-12-07), list CPU unchanged; taking
+    // every mesh program (`=1`) gains nothing. `DARNER_MESH_PREPASS=0` leaves it out.
+    ("DARNER_MESH_PREPASS", "auto"),
     // Pipelines the title makes are written down, for `darner warm`
     ("DARNER_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
