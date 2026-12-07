@@ -68,6 +68,13 @@ impl World {
     }
 }
 
+thread_local! {
+    /// What a test's volume texture holds: for a one-channel `image_load` with three
+    /// coordinates (x, y, z), the texel given the world's seed, in place of the world's value.
+    /// Unset, every image read is the world's.
+    pub(crate) static TEXELS: std::cell::Cell<Option<fn(u64, [u32; 3]) -> u32>> = const { std::cell::Cell::new(None) };
+}
+
 /// The outcome of one run.
 #[derive(Debug, Clone)]
 pub(crate) struct Run {
@@ -1210,6 +1217,10 @@ impl<'a> Wave<'a> {
                     let x = self.world.read(mem, key, at.wrapping_add(u64::from(k) << 8 | u64::from(dmask)));
                     self.vw(d + k, l, x);
                 }
+            } else if dmask == 1
+                && let Some(texel) = self.texel(name, addr, l)
+            {
+                self.vw(d, l, texel);
             } else {
                 let mut k = 0u16;
                 for c in 0..4u64 {
@@ -1226,6 +1237,19 @@ impl<'a> Wave<'a> {
             }
         }
         Ok(())
+    }
+
+    /// [`TEXELS`]' value for lane `l` of a one-channel `image_load` with three coordinates of
+    /// a dword each, when a test set it.
+    fn texel(&self, name: &str, addr: &[Operand], l: usize) -> Option<u32> {
+        let texels = TEXELS.get()?;
+        let mut at = [0u32; 3];
+        let [x, y, z] = addr else { return None };
+        for (c, op) in at.iter_mut().zip([x, y, z]) {
+            let Operand::Vector { reg, dwords: 1 } = *op else { return None };
+            *c = self.vr(reg, l);
+        }
+        name.starts_with("image_load").then(|| texels(self.world.seed, at))
     }
 
     #[allow(clippy::too_many_arguments)]

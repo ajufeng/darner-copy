@@ -108,6 +108,8 @@ mod int_image_load_tests;
 #[cfg(test)]
 mod uint_view_tests;
 #[cfg(all(test, windows))]
+mod tile_balance_tests;
+#[cfg(all(test, windows))]
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
@@ -957,7 +959,8 @@ pub fn program_loop_limits() -> &'static [(String, u32)] {
 /// run (it reached the 4,096 cap every frame by 2026-12-04), and CNF-Larp 2026-12-06e saw the
 /// sun shadow in 16 x 16 tile staircases that grew over the run with the cap on, and turned
 /// it off. The stage's 4,096 applies again; `DARNER_SHADER_LOOP_LIMIT_OF=7b2c3c1db2298f44:1024`
-/// brings the cap back.
+/// brings the cap back. Its loop is bounded by the program's own array now
+/// (`DARNER_TILE_BALANCE_CLAMP`, `tile_balance.rs`): at most 12 rounds, every lane writing.
 const PROGRAM_LOOP_LIMITS_BY_DEFAULT: &str = "";
 
 /// The loop limit of its own `DARNER_SHADER_LOOP_LIMIT_OF` names for the program in `container`.
@@ -1204,6 +1207,7 @@ pub use mesh_prepass::{
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod water_tile_append;
+pub(crate) mod tile_balance;
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
@@ -1227,6 +1231,8 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         water_tile_append::rewrite(&mut native)?;
     }
     postfx::apply(&mut native);
+    // (`CS_ShadowTileBalanceRTCost`'s tile loop bounded as the console's array bounds it)
+    tile_balance::apply(container, &mut native);
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
