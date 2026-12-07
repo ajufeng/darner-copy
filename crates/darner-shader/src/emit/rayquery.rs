@@ -383,6 +383,12 @@ pub(super) struct Query {
     pub const_ray_flags: u32,
     /// Optional dynamic `RAY_FLAG_*` value passed to `TraceRayInline`.
     pub dyn_ray_flags: Option<Value>,
+    /// The opaque test's culling a lane's own flags decide: the register,
+    /// whose culling bits (the second) join the dynamic flags.
+    pub lane_opacity: Option<(Value, u32)>,
+    /// No body, and the console takes a non-opaque candidate its flags keep
+    /// as a hit: every one is committed in the `Proceed()` loop.
+    pub commit_all: bool,
     /// Optional non-opaque candidate callback subgraph.
     pub callback: Option<Callback>,
     /// User loop-carried accumulators updated inside `callback`.
@@ -1040,6 +1046,9 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
                 if let Some(df) = other.inst_block_info.dyn_ray_flags {
                     other_seeds.push((df, other.header));
                 }
+                if let Some((lf, _)) = other.tri_info.lane_opacity {
+                    other_seeds.push((lf, other.header));
+                }
                 if let TlasKind::Heap { dynamic: Some(v), .. } = other.tlas_info.kind {
                     other_seeds.push((v, other.header));
                 }
@@ -1201,6 +1210,8 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
             instance_mask: cand.inst_block_info.mask,
             const_ray_flags: cand.const_ray_flags,
             dyn_ray_flags: cand.inst_block_info.dyn_ray_flags,
+            lane_opacity: cand.tri_info.lane_opacity,
+            commit_all: cand.tri_info.callback.is_none() && cand.tri_info.lane_opacity.is_some(),
             callback: cand.tri_info.callback,
             accumulators: fin.accumulators,
             live_outs: fin.live_outs,
@@ -1449,6 +1460,31 @@ pub(in crate::emit) fn test_body_bits(p: &Program, by_entry: bool) -> (Vec<(&'st
     (out, constant)
 }
 
+/// Tests: with `tri_dw12` the triangle's flags word on entry, where the first
+/// block of `p` branches into the non-opaque path ([`non_opaque_saveexec`]),
+/// and the culling its opaque test leaves to a lane's own register
+/// ([`lane_opacity_flags`]): that register and the bits.
+#[cfg(test)]
+pub(in crate::emit) fn test_opacity_forms(p: &Program, tri_dw12: Reg) -> (Option<usize>, Option<(Reg, u32)>) {
+    let ir = IrIndex::build(p);
+    let input = |r: Reg| p.inputs.iter().find(|i| i.0 == r).map(|i| i.1);
+    let leaf = LeafFetchInfo {
+        dw0_vals: HashSet::new(),
+        cur_inst_vals: HashSet::new(),
+        cur_tri_vals: HashSet::new(),
+        tri_dw12_vals: input(tri_dw12).into_iter().collect(),
+    };
+    let blocks: HashSet<usize> = HashSet::from([0]);
+    let branch = non_opaque_saveexec(&ir, &p.blocks[0].insts, &leaf);
+    let test = p.blocks[0].insts.iter().find(|i| {
+        i.name() == "v_cmp_eq_u32" && i.reads.iter().any(|&(_, v)| is_opaque_bits(&ir, v, &leaf))
+    });
+    let by_lane = test.and_then(|t| lane_opacity_flags(&ir, t, &blocks)).map(|(v, bits)| {
+        (p.inputs.iter().find(|i| i.1 == v).expect("an input").0, bits)
+    });
+    (branch, by_lane)
+}
+
 struct SurvivingMeta {
     tlas_shr8_lo_vals: HashSet<Value>,
     tlas_lo_vals: HashSet<Value>,
@@ -1670,6 +1706,10 @@ fn analyze_bvh64_structure(
             ray_flag::CULL_NON_OPAQUE
         } else if tri_info.cull_opaque {
             ray_flag::CULL_OPAQUE
+        } else if tri_info.lane_opacity.is_some() {
+            // (Culled by the lane's flags; a candidate that is not is a
+            // hit, `Query::commit_all`.)
+            inst_block_info.opacity_flags
         } else {
             ray_flag::FORCE_OPAQUE
         };
@@ -1981,6 +2021,10 @@ fn analyze_bvh32_structure(
             ray_flag::CULL_NON_OPAQUE
         } else if tri_info.cull_opaque {
             ray_flag::CULL_OPAQUE
+        } else if tri_info.lane_opacity.is_some() {
+            // (Culled by the lane's flags; a candidate that is not is a
+            // hit, `Query::commit_all`.)
+            inst_block_info.opacity_flags
         } else {
             ray_flag::FORCE_OPAQUE
         };
@@ -3230,6 +3274,9 @@ struct TriHitInfo {
     accept_first_hit: bool,
     cull_non_opaque: bool,
     cull_opaque: bool,
+    /// The opaque test's culling decided by a lane's own flags
+    /// ([`lane_opacity_flags`]): the register and its culling bits.
+    lane_opacity: Option<(Value, u32)>,
     hit_tri_phi: Option<Value>,
     hit_inst_phi: Option<Value>,
     hit_u_phi: Option<Value>,
@@ -3384,24 +3431,27 @@ fn find_triangle_hit_info(
     //     in `tri_block` or its immediate accepted-hit successor `tri_accept_block`!
     //     First find `tri_accept_block` (if `tri_block` branches on `s_cbranch_execz`
     //     for `t in [tmin, tmax] && !culled`).
+    // Look for which successor computes `v_and_or_b32 ..., 1, ...` or `v_cmp_lt_f32 0, inv_d`
+    // (and is NOT the box-node block `v_and_b32 ..., 14, ...`).
+    let is_accept = |b: usize| {
+        loop_blocks.contains(&b)
+            && p.blocks[b].insts.iter().any(|inst| {
+                inst.name() == "v_cmpx_ne_u32"
+                    || (inst.name() == "v_cmp_lt_f32"
+                        && matches!(&inst.fields, Fields::Valu(v) if v.src.len() >= 2 && read_op(inst, &v.src[1]) == Some(inv_d)))
+                    || (matches!(inst.name(), "v_mul_f32" | "v_mul_legacy_f32")
+                        && matches!(&inst.fields, Fields::Valu(v) if v.src.len() >= 2
+                            && (read_op(inst, &v.src[0]) == Some(inv_d)
+                                || read_op(inst, &v.src[1]) == Some(inv_d))))
+                    || (inst.name() == "v_mov_b32"
+                        && matches!(&inst.fields, Fields::Valu(v) if v.src.len() == 1 && read_op(inst, &v.src[0]) == Some(v_t)))
+            })
+    };
     let tri_accept_block = match st.exits[tri_block] {
+        // The wave-wide form keeps no branch past lanes that leave: the
+        // accepted hit's block follows the triangle block straight.
+        LaneExit::Jump(t) if super::super::hw_rt_lift_fixes() && is_accept(t) => Some(t),
         LaneExit::Branch { taken, not_taken, .. } => {
-            // Look for which successor computes `v_and_or_b32 ..., 1, ...` or `v_cmp_lt_f32 0, inv_d`
-            // (and is NOT the box-node block `v_and_b32 ..., 14, ...`).
-            let is_accept = |b: usize| {
-                loop_blocks.contains(&b)
-                    && p.blocks[b].insts.iter().any(|inst| {
-                        inst.name() == "v_cmpx_ne_u32"
-                            || (inst.name() == "v_cmp_lt_f32"
-                                && matches!(&inst.fields, Fields::Valu(v) if v.src.len() >= 2 && read_op(inst, &v.src[1]) == Some(inv_d)))
-                            || (matches!(inst.name(), "v_mul_f32" | "v_mul_legacy_f32")
-                                && matches!(&inst.fields, Fields::Valu(v) if v.src.len() >= 2
-                                    && (read_op(inst, &v.src[0]) == Some(inv_d)
-                                        || read_op(inst, &v.src[1]) == Some(inv_d))))
-                            || (inst.name() == "v_mov_b32"
-                                && matches!(&inst.fields, Fields::Valu(v) if v.src.len() == 1 && read_op(inst, &v.src[0]) == Some(v_t)))
-                    })
-            };
             if is_accept(not_taken) {
                 Some(not_taken)
             } else if is_accept(taken) {
@@ -3418,6 +3468,11 @@ fn find_triangle_hit_info(
     let nonop_idx = p.blocks[search_blk].insts.iter().position(|inst| {
         inst.name() == "v_cmpx_ne_u32"
             && matches!(&inst.fields, Fields::Valu(v) if v.src.len() >= 2 && const_u32(&v.src[0]) == Some(1))
+    });
+    // The other form of that branch: EXEC narrowed to the negation of the
+    // opaque test, then the branch past the non-opaque path.
+    let nonop_idx = nonop_idx.or_else(|| {
+        super::super::hw_rt_lift_fixes().then(|| non_opaque_saveexec(ir, &p.blocks[search_blk].insts, leaf)).flatten()
     });
 
     // Helper: identify `cand_u`, `cand_v`, `cand_ff` computed in `search_blk` (before `nonop_idx` or whole block).
@@ -3502,6 +3557,7 @@ fn find_triangle_hit_info(
     if nonop_idx.is_none() {
         let mut cull_non_opaque = false;
         let mut cull_opaque = false;
+        let mut lane_opacity = None;
         let check_blks: Vec<usize> = std::iter::once(tri_block)
             .chain(p.blocks[tri_block].preds.iter().copied().filter(|pr| loop_blocks.contains(pr)))
             .collect();
@@ -3524,7 +3580,14 @@ fn find_triangle_hit_info(
                             && uv.src.len() >= 2
                             && (const_u32(&uv.src[0]) == Some(1) || const_u32(&uv.src[1]) == Some(1))
                         {
-                            if matches!(ui.name(), "v_cmp_eq_u32" | "v_cmpx_eq_u32") {
+                            // The test picks culling bits a lane's own flags
+                            // decide: no constant culling, the flags carry it.
+                            if super::super::hw_rt_lift_fixes()
+                                && ui.name() == "v_cmp_eq_u32"
+                                && let Some(by_lane) = lane_opacity_flags(ir, ui, loop_blocks)
+                            {
+                                lane_opacity = Some(by_lane);
+                            } else if matches!(ui.name(), "v_cmp_eq_u32" | "v_cmpx_eq_u32") {
                                 cull_non_opaque = true;
                             } else if matches!(ui.name(), "v_cmp_ne_u32" | "v_cmpx_ne_u32") {
                                 cull_opaque = true;
@@ -3533,6 +3596,20 @@ fn find_triangle_hit_info(
                     }
                 }
             }
+        }
+        if lane_opacity.is_some() {
+            (cull_non_opaque, cull_opaque) = (false, false);
+        }
+        // A walk that tests opacity is never made opaque wholesale: a test
+        // none of the forms above reads is refused.
+        if super::super::hw_rt_lift_fixes()
+            && !cull_non_opaque
+            && !cull_opaque
+            && lane_opacity.is_none()
+            && has_opaque_test(ir, leaf, loop_blocks)
+        {
+            *stage = WalkRefusal::Callback;
+            return Err("an opaque test with no non-opaque path, culling or per-lane flags read".to_owned());
         }
 
         let mut hit_tri_phi = None;
@@ -3585,6 +3662,7 @@ fn find_triangle_hit_info(
             accept_first_hit: opaque_sets_state_zero,
             cull_non_opaque,
             cull_opaque,
+            lane_opacity,
             hit_tri_phi,
             hit_inst_phi,
             hit_u_phi,
@@ -4074,11 +4152,28 @@ fn find_triangle_hit_info(
     }
     hit_and_cb_blocks.extend(cb_block_set.iter().copied());
 
+    // Culling a lane's own flags decide (the walk tests the triangle's
+    // opacity against them before it takes the non-opaque path).
+    let lane_opacity = if super::super::hw_rt_lift_fixes() {
+        loop_blocks.iter().flat_map(|&b| &p.blocks[b].insts).find_map(|inst| {
+            let Fields::Valu(f) = &inst.fields else { return None };
+            let one = |a: usize, b: usize| {
+                const_u32(&f.src[a]) == Some(1) && read_op(inst, &f.src[b]).is_some_and(|x| is_opaque_bits(ir, x, leaf))
+            };
+            (inst.name() == "v_cmp_eq_u32" && f.src.len() >= 2 && (one(0, 1) || one(1, 0)))
+                .then(|| lane_opacity_flags(ir, inst, loop_blocks))
+                .flatten()
+        })
+    } else {
+        None
+    };
+
     Ok(TriHitInfo {
         tmin,
         accept_first_hit: opaque_sets_state_zero,
         cull_non_opaque: false,
         cull_opaque: false,
+        lane_opacity,
         hit_tri_phi,
         hit_inst_phi,
         hit_u_phi,
@@ -4164,6 +4259,121 @@ fn eval_pre_callback_lane_bit(
         // Default: active lane guard -> true.
         _ => PreboundLane::Const(true),
     }
+}
+
+/// Whether `v` is the triangle's opaque bit or'd with the instance's
+/// (`v_and_or_b32 dw12, 1, flags`), what the walk's opaque test compares
+/// with 1.
+fn is_opaque_bits(ir: &IrIndex<'_>, v: Value, leaf: &LeafFetchInfo) -> bool {
+    ir.def_inst.get(&v).is_some_and(|&s| {
+        let inst = ir.inst(s);
+        inst.name() == "v_and_or_b32"
+            && matches!(&inst.fields, Fields::Valu(f) if f.src.len() >= 3
+                && const_u32(&f.src[1]) == Some(1)
+                && read_op(inst, &f.src[0]).is_some_and(|x| leaf.tri_dw12_vals.contains(&x)))
+    })
+}
+
+/// In a block `insts`, the branch into the non-opaque path written as EXEC
+/// narrowed to the negation of the opaque test (`s_and_saveexec` of
+/// `s_xor -1` or `s_not` of `v_cmp_eq_u32 1, opaque`, or of `v_cmp_ne_u32 1,
+/// opaque` itself) and closed by the branch past it: its index, as the
+/// `v_cmpx_ne_u32 1, opaque` form's.
+fn non_opaque_saveexec(ir: &IrIndex<'_>, insts: &[Inst], leaf: &LeafFetchInfo) -> Option<usize> {
+    let n = insts.len();
+    let ni = n.checked_sub(2)?;
+    let save = &insts[ni];
+    if !matches!(save.name(), "s_and_saveexec_b32" | "s_and_saveexec_b64") || insts[ni + 1].name() != "s_cbranch_execz" {
+        return None;
+    }
+    let Fields::Sop { src, .. } = &save.fields else { return None };
+    let def = |v: Value| ir.def_inst.get(&v).map(|&s| ir.inst(s));
+    // `v_cmp_{eq,ne}_u32 1, opaque` (either order): whether it tests "opaque".
+    let opaque_test = |v: Value| -> Option<bool> {
+        let cmp = def(v)?;
+        let Fields::Valu(f) = &cmp.fields else { return None };
+        let eq = match cmp.name() {
+            "v_cmp_eq_u32" => true,
+            "v_cmp_ne_u32" => false,
+            _ => return None,
+        };
+        let one = |a: usize, b: usize| {
+            const_u32(&f.src[a]) == Some(1) && read_op(cmp, &f.src[b]).is_some_and(|x| is_opaque_bits(ir, x, leaf))
+        };
+        (f.src.len() >= 2 && (one(0, 1) || one(1, 0))).then_some(eq)
+    };
+    let mask = read_op(save, src.first()?)?;
+    if opaque_test(mask) == Some(false) {
+        return Some(ni);
+    }
+    let not = def(mask)?;
+    let Fields::Sop { src: ns, .. } = &not.fields else { return None };
+    let negated = match not.name() {
+        "s_not_b32" | "s_not_b64" => read_op(not, ns.first()?),
+        "s_xor_b32" | "s_xor_b64" if ns.len() >= 2 => match (const_u32(&ns[0]), const_u32(&ns[1])) {
+            (Some(u32::MAX), _) => read_op(not, &ns[1]),
+            (_, Some(u32::MAX)) => read_op(not, &ns[0]),
+            _ => None,
+        },
+        _ => None,
+    }?;
+    (opaque_test(negated) == Some(true)).then_some(ni)
+}
+
+/// Whether the walk tests a triangle's opacity anywhere.
+fn has_opaque_test(ir: &IrIndex<'_>, leaf: &LeafFetchInfo, loop_blocks: &HashSet<usize>) -> bool {
+    loop_blocks.iter().flat_map(|&b| &ir.p.blocks[b].insts).any(|inst| {
+        inst.name() == "v_and_or_b32" && primary_write(inst).is_some_and(|w| is_opaque_bits(ir, w, leaf))
+    })
+}
+
+/// The lane mask `cmp` (a VOPC) writes.
+fn cmp_write(cmp: &Inst) -> Option<Value> {
+    primary_write(cmp).or_else(|| {
+        cmp.writes.iter().find_map(|&(r, v)| matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1).then_some(v))
+    })
+}
+
+/// The opaque test `cmp` (`v_cmp_eq_u32 1, opaque`) picking the culling bit
+/// that applies to the triangle (`v_cndmask_b32 CULL_NON_OPAQUE, CULL_OPAQUE
+/// or 0, opaque`), which is then tested against a register of the lane's
+/// own (`v_and_b32 bit, flags`), its ray flags: that register and the bits
+/// it is tested for. The console culls by each lane's flags; so do the host's
+/// ray flags given per lane.
+fn lane_opacity_flags(ir: &IrIndex<'_>, cmp: &Inst, loop_blocks: &HashSet<usize>) -> Option<(Value, u32)> {
+    let opaque = cmp_write(cmp)?;
+    for &u in ir.inst_uses.get(&opaque)? {
+        let sel = ir.inst(u);
+        let Fields::Valu(f) = &sel.fields else { continue };
+        if sel.name() != "v_cndmask_b32" || f.src.len() < 3 || read_op(sel, &f.src[2]) != Some(opaque) {
+            continue;
+        }
+        // (`v_cndmask_b32 a, b, opaque`: b where opaque.)
+        let (Some(non_opaque), Some(opaque_bit)) = (const_u32(&f.src[0]), const_u32(&f.src[1])) else { continue };
+        if !matches!(non_opaque, 0 | ray_flag::CULL_NON_OPAQUE)
+            || !matches!(opaque_bit, 0 | ray_flag::CULL_OPAQUE)
+            || non_opaque | opaque_bit == 0
+        {
+            continue;
+        }
+        let picked = primary_write(sel)?;
+        for &a in ir.inst_uses.get(&picked).into_iter().flatten() {
+            let and = ir.inst(a);
+            let Fields::Valu(af) = &and.fields else { continue };
+            if and.name() != "v_and_b32" || af.src.len() < 2 {
+                continue;
+            }
+            let other = match (read_op(and, &af.src[0]), read_op(and, &af.src[1])) {
+                (Some(x), Some(y)) if x == picked => y,
+                (Some(x), Some(y)) if y == picked => x,
+                _ => continue,
+            };
+            if !ir.def_block.get(&other).is_some_and(|b| loop_blocks.contains(b)) {
+                return Some((other, non_opaque | opaque_bit));
+            }
+        }
+    }
+    None
 }
 
 /// The atoms of `of` that hold one way in every lane where `b` holds: on
@@ -7855,10 +8065,20 @@ impl<'a> Lower<'a> {
         let trace_c = self.cur;
 
         // 4. Emit `dx.op.rayQuery_TraceRayInline`!
-        let dyn_flags = match q.dyn_ray_flags {
+        let mut dyn_flags = match q.dyn_ray_flags {
             Some(df) => self.i32_of(df).map_err(fail)?,
             None => self.s.m.i32(0),
         };
+        // The lane's culling of opaque or non-opaque triangles, from its own
+        // register when the flags above are not that register.
+        if let Some((reg, bits)) = q.lane_opacity
+            && q.dyn_ray_flags != Some(reg)
+        {
+            let r = self.i32_of(reg).map_err(fail)?;
+            let k = self.s.m.i32(bits);
+            let cull = self.s.m.bin(trace_c, Bin::And, r, k);
+            dyn_flags = self.s.m.bin(trace_c, Bin::Or, dyn_flags, cull);
+        }
         self.s.ray_query_trace_inline(
             trace_c,
             rq,
@@ -8211,6 +8431,24 @@ impl<'a> Lower<'a> {
                 }
             }
             self.s.m.terminate(cb_latch, Term::Br(proceed_hdr));
+        } else if q.commit_all {
+            // Every non-opaque triangle the lane's flags keep is a hit, as an
+            // opaque one (`Query::commit_all`); one that ends the walk ends it.
+            let (check, commit, latch) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(proceed_blk, Term::CondBr(has_more, check, done_blk));
+            let ctype = self.s.ray_query_state_i32(check, rq, rq_op::CANDIDATE_TYPE);
+            let k0 = self.s.m.i32(0);
+            let is_tri = self.s.m.cmp(check, pred::EQ, ctype, k0);
+            self.s.m.terminate(check, Term::CondBr(is_tri, commit, latch));
+            self.s.ray_query_commit_non_opaque(commit, rq);
+            if q.const_ray_flags & ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH != 0 {
+                self.s.ray_query_abort(commit, rq);
+            }
+            self.s.m.terminate(commit, Term::Br(latch));
+            self.s.m.terminate(latch, Term::Br(proceed_hdr));
+            if let Some(s) = steps {
+                s.close(&mut self.s, trace_c, latch);
+            }
         } else {
             // Opaque-only: trivial `while (rayQuery_Proceed(rq)) {}` loop.
             self.s

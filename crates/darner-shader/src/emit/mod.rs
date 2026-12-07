@@ -446,8 +446,13 @@ thread_local! {
 /// (`lower/rayquery.rs`): the walk's lane bits a non-opaque body reads bound
 /// by their meaning at a candidate (what the body's entry condition fixes), so
 /// the 32-bit walk's bodies commit where the console does (and a body whose
-/// commit would be constant is refused). `=0` emits the queries as before.
-/// Part of the translation: the shader cache keys on it.
+/// commit would be constant is refused); opacity a lane's own flags decide
+/// left to those flags given per lane (no constant culling), the non-opaque
+/// path entered through EXEC narrowed to the opaque test's negation lifted,
+/// the wave-wide form's accepted hit found past a branch it dropped, and a
+/// walk that tests opacity never made opaque wholesale (refused if its test is
+/// not read). `=0` emits the queries as before. Part of the translation: the
+/// shader cache keys on it.
 pub fn hw_rt_lift_fixes() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_HW_RT_LIFT_FIXES.get() {

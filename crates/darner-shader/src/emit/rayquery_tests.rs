@@ -471,6 +471,47 @@ fn the_walks_lane_bits_in_a_body_are_what_its_entry_fixes_and_the_commit_stays_l
     assert_eq!(all_true, Some(false), "bound all true, the commit folds to false");
 }
 
+/// D2 (`DARNER_HW_RT_LIFT_FIXES`): the 32-bit walk's far form of the opaque
+/// test. The triangle's opaque bit or'd with the instance's (`v_and_or_b32
+/// dw12, 1, v2`) is tested (`v_cmp_eq_u32 1`), picks CULL_NON_OPAQUE or
+/// CULL_OPAQUE (`v_cndmask_b32 0x80, 0x40`), which the lane's flags `v14`
+/// decide; the non-opaque path is entered through EXEC narrowed to the
+/// test's negation (`s_xor_b32 vcc, -1`, `s_and_saveexec_b32`). Both are read:
+/// the branch at the saveexec, the culling as `v14`'s bits 0xC0. With the
+/// test kept positive (EXEC to the opaque lanes) it is no branch into the
+/// non-opaque path.
+#[test]
+fn opacity_a_lanes_flags_decide_and_the_negated_branch_into_the_body_are_read() {
+    use crate::fold::{Asm, Src, int, sgpr, vgpr};
+    const VCC: u8 = 106;
+    const EXEC: u8 = 126;
+    let program = |negated: bool| {
+        let mut a = Asm::default();
+        a.vop3("v_and_or_b32", 3, 0, &[vgpr(1), int(1), vgpr(2)]);
+        a.vop3("v_cmp_eq_u32", VCC, 0, &[int(1), vgpr(3)]);
+        a.vop3("v_cndmask_b32", 4, 0, &[Src::Lit(0x80), int(64), sgpr(VCC)]);
+        a.vop3("v_and_b32", 5, 0, &[vgpr(4), vgpr(14)]);
+        a.vop3("v_cmp_eq_u32", 10, 0, &[int(0), vgpr(5)]);
+        if negated {
+            a.sop2("s_xor_b32", 12, sgpr(VCC), int(-1));
+        } else {
+            a.sop2("s_and_b32", 12, sgpr(VCC), sgpr(10));
+        }
+        a.sop1("s_and_saveexec_b32", 14, sgpr(12));
+        a.sopp("s_cbranch_execz", 1);
+        a.vop1("v_mov_b32", 7, int(1));
+        a.sop2("s_or_b32", EXEC, sgpr(EXEC), sgpr(14));
+        a.sopp("s_endpgm", 0);
+        let code: Vec<u8> = a.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        ir::build(&code, false, 16).expect("ir::build")
+    };
+    let (branch, by_lane) = rayquery::test_opacity_forms(&program(true), ir::Reg::V(1));
+    assert_eq!(branch, Some(6), "the saveexec of the negated test");
+    assert_eq!(by_lane, Some((ir::Reg::V(14), 0xC0)), "culled by the lane's flags, both kinds");
+    let (branch, _) = rayquery::test_opacity_forms(&program(false), ir::Reg::V(1));
+    assert_eq!(branch, None, "EXEC to the opaque lanes is not the non-opaque path");
+}
+
 /// `cargo test -p darner-shader --features host rayquery_tests -- --ignored --nocapture`
 /// with `DARNER_KNOWN_SHADERS` the path of a local `known-shaders.bin`
 /// (`DARNER_KNOWN_SHADERS_ONLY=<hash>,...`: only the programs of those hashes).
