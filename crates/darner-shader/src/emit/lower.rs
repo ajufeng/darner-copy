@@ -5104,10 +5104,14 @@ impl<'a> Lower<'a> {
             return self.s.m.select(c, z, zero, m);
         }
         let zero = self.s.m.f32(0);
-        // `DARNER_LEGACY_FMA` (off): see `cost::Rewrite::LegacyFma`.
-        if super::cost::on(super::cost::Rewrite::LegacyFma) {
+        // `DARNER_LEGACY_FMA` (off): see `cost::Rewrite::LegacyFma`. With near-native bits
+        // (`DARNER_NATIVE_LEGACY`, `DARNER_NATIVE_OF`: `emit::native_legacy_bits`) the factors
+        // those bits take as finite count as proved.
+        let native = super::translating_native_legacy();
+        if super::cost::on(super::cost::Rewrite::LegacyFma) || native != 0 {
             let (ka, kb) = (self.s.m.float_k(a), self.s.m.float_k(b));
-            let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
+            let finite = |l: &Self, x: V| l.s.m.bounded(x, 12).is_some() || native != 0 && l.s.m.assumed_finite(x, native, 8);
+            let (fa, fb) = (finite(self, a), finite(self, b));
             match super::cost::legacy_fma_form(true, a == b, ka, kb, fa, fb) {
                 super::cost::FmaForm::No => {}
                 super::cost::FmaForm::Plain => return self.s.m.bin(c, Bin::Mul, a, b),

@@ -112,7 +112,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `DARNER_HDR_CLAMP=0`, `DARNER_SAMPLED_MARKS=1` or `DARNER_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 76] = [
+const KEYED: [&str; 78] = [
     "DARNER_QUAD_HELPERS",
     "DARNER_EXACT64",
     "DARNER_HWRT_MIN_T",
@@ -202,6 +202,10 @@ const KEYED: [&str; 76] = [
     "DARNER_UNFOLD_FIRST",
     // (the host's view metadata read once and out of loops, `emit/bitcode/opt.rs` `meta_hoist`)
     "DARNER_META_HOIST",
+    // (near-native legacy products of every program, `darner_shader::emit::native_legacy_bits`)
+    "DARNER_NATIVE_LEGACY",
+    // (the host's FMax and FMin as they are, `darner_shader::emit::native_max_min`)
+    "DARNER_NATIVE_MAX_MIN",
 ];
 
 /// What identifies a translation beside its container: the translator
@@ -651,15 +655,25 @@ fn shader_variant_with(
     let shader = match CACHE.get() {
         // A program with a loop limit of its own (`DARNER_SHADER_LOOP_LIMIT_OF`) has its own
         // key, the variant's with the limit; every other program keeps the one it had.
-        Some(cache) => match darner_shader::emit::program_loop_limit(container) {
-            Some(limit) => {
+        // So has one with near-native bits of its own (`DARNER_NATIVE_OF`).
+        Some(cache) => match (
+            darner_shader::emit::program_loop_limit(container),
+            darner_shader::emit::program_native_bits(container),
+        ) {
+            (None, None) => cached(cache, &key, container, translate),
+            (limit, native) => {
                 let mut named = blake3::Hasher::new();
                 named.update(&key);
-                named.update(b"DARNER_SHADER_LOOP_LIMIT_OF=");
-                named.update(&limit.to_le_bytes());
+                if let Some(limit) = limit {
+                    named.update(b"DARNER_SHADER_LOOP_LIMIT_OF=");
+                    named.update(&limit.to_le_bytes());
+                }
+                if let Some(bits) = native {
+                    named.update(b"DARNER_NATIVE_OF=");
+                    named.update(&bits.to_le_bytes());
+                }
                 cached(cache, named.finalize().as_bytes(), container, translate)
             }
-            None => cached(cache, &key, container, translate),
         },
         None => {
             UNSTORED.fetch_add(1, Ordering::Relaxed);
@@ -1526,6 +1540,8 @@ mod tests {
             "DARNER_TABLE_CBV_ROOT",
             // Keyed only when set, as above (program_loop_limit: the named programs' own key).
             "DARNER_SHADER_LOOP_LIMIT_OF",
+            // Keyed only when set, as above (program_native_bits: the named programs' own key).
+            "DARNER_NATIVE_OF",
             // #2156: keyed only when set, beside the fixed part (`particle_knee`).
             "DARNER_PARTICLE_KNEE",
             // Hardware ray tracing: keyed only when on, as DARNER_PORT_CBV.

@@ -1005,6 +1005,86 @@ fn translating_loop_limit() -> Option<u32> {
     PROGRAM_LOOP_LIMIT.with(std::cell::Cell::get)
 }
 
+/// Near-native legacy products, a profile by program: on hosts other than RDNA, a legacy
+/// product (`0 × anything = +0`) whose factors are taken as numbers and no infinities is one
+/// `FMad` of them and +0 (as `DARNER_LEGACY_FMA` does for factors proved finite), and where one
+/// of them is, that factor's zero test alone before it. The bits say which values are taken so
+/// ([`bitcode::Module::assumed_finite`], the bits of `DARNER_LEGACY_FINITE`): 1 constant-buffer
+/// reads, 2 texture reads, 4 buffer reads, 8 sums, products, selects, minima and maxima of such
+/// values (no overflow), 16 a loop's phi of them. Results of reciprocals, square-root
+/// reciprocals, divisions, logarithms and powers are never taken (`x × rsqrt(dot(x, x))` of a
+/// zero `x` stays the console's 0). NOT EXACT: where a value so taken is an infinity or no
+/// number and the other factor 0, the console's product is +0 and this one is not (with 31 on
+/// every program, PR #76 saw dark speckles on roads at sunset: half-float targets overflow).
+///
+/// `DARNER_NATIVE_LEGACY=<bits>`: every program's (default 0, none);
+/// `DARNER_NATIVE_OF=<hash>:<bits>,...` (the 16 hex digits a run's log names a shader by):
+/// those programs' own, in place of the first. Both are part of the translation: the first in
+/// the shader cache's key by value, the second in the named programs' own keys.
+pub fn native_legacy_bits() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| parse_set(std::env::var("DARNER_NATIVE_LEGACY").ok().as_deref(), 0, 31))
+}
+
+/// `DARNER_NATIVE_MAX_MIN=1` (off): the host's FMax and FMin as they are, without the code that
+/// orders -0 below +0 ([`rdna::MAX_MIN`] on any host). Exact on a card whose FMax and FMin
+/// already order the zeros so: an RTX 5080 does (`max(+0, -0)`, `max(-0, +0)` +0, `min` of
+/// them -0, inputs read from a constant buffer; `scarlett-results/native-20261207/probe`); a
+/// card that does not would give either zero. Part of the translation (the shader cache's key).
+pub fn native_max_min() -> bool {
+    #[cfg(test)]
+    if let Some(on) = NATIVE_MAX_MIN_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_NATIVE_MAX_MIN").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static NATIVE_MAX_MIN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`native_max_min`] `on`.
+#[cfg(test)]
+pub(crate) fn with_native_max_min<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = NATIVE_MAX_MIN_TEST.with(|l| l.replace(Some(on)));
+    let r = f();
+    NATIVE_MAX_MIN_TEST.with(|l| l.set(was));
+    r
+}
+
+/// `DARNER_NATIVE_OF`'s entries (see [`native_legacy_bits`]).
+fn program_native_profiles() -> &'static [(String, u32)] {
+    static PROFILES: std::sync::OnceLock<Vec<(String, u32)>> = std::sync::OnceLock::new();
+    PROFILES.get_or_init(|| parse_program_loop_limits(std::env::var("DARNER_NATIVE_OF").ok().as_deref()))
+}
+
+/// The near-native bits `DARNER_NATIVE_OF` names for the program in `container`, if it names it.
+pub fn program_native_bits(container: &[u8]) -> Option<u32> {
+    program_loop_limit_in(program_native_profiles(), container).map(|b| b & 31)
+}
+
+thread_local! {
+    /// [`program_native_bits`] of the program [`translate`] translates on this thread.
+    static PROGRAM_NATIVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The near-native legacy bits of the program being translated on this thread: its own, or
+/// every program's.
+pub(crate) fn translating_native_legacy() -> u32 {
+    PROGRAM_NATIVE.with(std::cell::Cell::get).unwrap_or_else(native_legacy_bits)
+}
+
+/// Runs `f` with `bits` as the near-native bits of the programs it translates.
+#[cfg(test)]
+pub(crate) fn with_native_bits<R>(bits: u32, f: impl FnOnce() -> R) -> R {
+    let was = PROGRAM_NATIVE.with(|l| l.replace(Some(bits)));
+    let r = f();
+    PROGRAM_NATIVE.with(|l| l.set(was));
+    r
+}
+
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
 /// testing.
 fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
@@ -1194,8 +1274,10 @@ pub fn conservatively<R>(f: impl FnOnce() -> R) -> R {
 /// `DARNER_SHADER_LOOP_LIMIT_OF` names for it.
 pub fn with_program_loop_limit<R>(container: &[u8], f: impl FnOnce() -> R) -> R {
     let was = PROGRAM_LOOP_LIMIT.with(|l| l.replace(program_loop_limit(container)));
+    let was_native = PROGRAM_NATIVE.with(|l| l.replace(program_native_bits(container)));
     let r = f();
     PROGRAM_LOOP_LIMIT.with(|l| l.set(was));
+    PROGRAM_NATIVE.with(|l| l.set(was_native));
     r
 }
 
