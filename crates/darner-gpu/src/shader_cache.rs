@@ -117,6 +117,8 @@ const KEYED: [&str; 71] = [
     "DARNER_EXACT64",
     "DARNER_HWRT_MIN_T",
     "DARNER_VIEW_START_REMAINDER",
+    // (accesses of a view with a start remainder bounded by the card alone, `emit::lower::viewstart::view_end_bound`)
+    "DARNER_VIEW_END_BOUND",
     "DARNER_WAVE_WIDE",
     "DARNER_WATER_VOLUME_PORTALS",
     "DARNER_WAVE_DEEP_SKIPS",
@@ -172,6 +174,8 @@ const KEYED: [&str; 71] = [
     "DARNER_PAIR_FIRST",
     "DARNER_LEGACY_FINITE",
     "DARNER_LEGACY_MIN",
+    // (the legacy product as one multiply-add of its factors and +0, `emit::cost::Rewrite::LegacyFma`)
+    "DARNER_LEGACY_FMA",
     "DARNER_MOVREL_WATERFALL",
     "DARNER_LICM_CBUF",
     "DARNER_MESH_COUNTS",

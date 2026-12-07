@@ -5103,8 +5103,24 @@ impl<'a> Lower<'a> {
             let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
             return self.s.m.select(c, z, zero, m);
         }
-        let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
+        // `DARNER_LEGACY_FMA` (off): see `cost::Rewrite::LegacyFma`.
+        if super::cost::on(super::cost::Rewrite::LegacyFma) {
+            let (ka, kb) = (self.s.m.float_k(a), self.s.m.float_k(b));
+            let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
+            match super::cost::legacy_fma_form(true, a == b, ka, kb, fa, fb) {
+                super::cost::FmaForm::No => {}
+                super::cost::FmaForm::Plain => return self.s.m.bin(c, Bin::Mul, a, b),
+                super::cost::FmaForm::Fma => return self.fmad(a, b, zero),
+                form @ (super::cost::FmaForm::TestA | super::cost::FmaForm::TestB) => {
+                    let tested = if form == super::cost::FmaForm::TestA { a } else { b };
+                    let m = self.fmad(a, b, zero);
+                    let z = self.s.m.cmp(self.cur, pred::OEQ, tested, zero);
+                    return self.s.m.select(self.cur, z, zero, m);
+                }
+            }
+        }
+        let m = self.s.m.bin(c, Bin::Mul, a, b);
         let constant = self.s.m.float_k(a).or_else(|| self.s.m.float_k(b));
         match super::cost::legacy_mul_form(super::cost::on(super::cost::Rewrite::LegacyMulForms), a == b, constant) {
             super::cost::LegacyForm::Plain => return m,
