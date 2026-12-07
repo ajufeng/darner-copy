@@ -117,12 +117,99 @@
 //!   everything on the compute queue; a synchronous one's end waits for its
 //!   compute part, so the host fence covers all of it.
 //!
+//! Measured with `=1` at a standstill (native 1440p, eight recording
+//! threads): 11 submissions a frame with compute lists, the compute queue
+//! busy 2.0 ms and 0.0 ms of it beside the direct queue's parts. Nothing
+//! overlaps by construction: a compute submission's first part is mostly a
+//! prelude on the direct queue that moves the textures its compute lists
+//! name to the states they assume (I1: 9.8 waits a frame), and its compute
+//! part waits for a signal behind that prelude, which on a queue stands
+//! behind every list given to it before; and the next direct submission
+//! with work of the layer's own waits for everything on the compute queue
+//! (I3: 8.5 a frame). A line a frame says what leads the compute
+//! submissions and which work of the layer's own the waits are for, by kind
+//! and by place ([`line`]).
+//!
+//! `DARNER_Q2_NARROW` (with `=1` or `=check`; off by default): narrower
+//! waits, each exact as argued here: `prelude` (I1'), `layer` (I3'), `all`
+//! (both), joined by commas.
+//!
+//! - I1' (`prelude`). A direct part made of one prelude that moves texture
+//!   states and nothing else (no uploads, detiles, twin copies, card copies,
+//!   aliasing or activations: [`PRE_STATES`]), right before a compute part,
+//!   with no part of its submission on the direct queue before it, of a
+//!   submission with no work of the layer's own that is not ours or
+//!   synchronous, while no work of the layer's own other than card syncs
+//!   (I3') went to the direct queue since the compute queue last waited for
+//!   all of it, runs on a third queue, of direct type (the side queue). The
+//!   side queue first waits for what the compute part would wait for if it
+//!   came first (I2 and I4 against the direct queue: the latest flight there
+//!   a title wait was passed for, or that names one of the submission's
+//!   textures; the latest card sync's mark, I3'), and for everything given
+//!   to the compute queue so far (for a prelude between two compute parts of
+//!   one submission: the part before it, I1); the compute part then waits
+//!   for the side queue's signal behind the prelude. Exact: the prelude's
+//!   barriers move textures its compute list names (the list's states) from
+//!   the state that the last work naming each, in submission order, left it
+//!   in. That work is a submission on the direct queue (I4's flight, waited
+//!   for), a part on the compute queue (waited for), or work of the layer's
+//!   own that may move or write a texture (uploads, tile mappings,
+//!   activations, any send of the layer's other than a card sync), which
+//!   sets I3's flag: the prelude then stays on the direct queue as before. A
+//!   later direct submission naming one of the textures waits for the
+//!   compute part's end (I4), which comes after the prelude. The prelude's
+//!   list comes back when its submission lands (I6), after the compute
+//!   part's end. (As I4: textures reached by views a shader picks from a
+//!   heap are not named, and are ordered by the title's own waits, I2.)
+//! - I3' (`layer`). Copies in the card's memory (`KEPT_CARD`): the list
+//!   that brings their card side up to date with what the CPU wrote and
+//!   hashes the pieces sent, sent as a send of the layer's own
+//!   ([`SendKind::CardSync`]), and the compare of the ranges a submission's
+//!   shaders declare written, in its lists. Their hazards against a compute
+//!   flight F in the air: (1) F writes a copy by a declared write, and the
+//!   "before" hashes of each 64 KiB piece, which the sync's hashing and
+//!   every compare read and write, would be hashed by two at once and lose
+//!   a change; or a sync would put the CPU's bytes under F's; (2) F reads
+//!   bytes the sync writes. (1): a flight with a declared write has work of
+//!   the layer's own (`KEPT_CARD`); its compute part either ends its
+//!   submission, and then a card sync, or a direct submission whose only
+//!   work of the layer's own is card copies, waits for the latest such
+//!   flight not landed (the compute queue runs in order); or a direct part
+//!   of it (the compare) follows, which waited for the compute part (I1) and
+//!   is on the direct queue ahead. Not for all of the compute queue. (2): a
+//!   sync sends what the CPU wrote since the submission before took what had
+//!   changed (every submission takes it); F took nothing (no work of the
+//!   layer's own), so those bytes were written after F was submitted, by a
+//!   title that did not wait for F (a CPU wait for a title fence is met
+//!   when its flight lands, and F is in the air): on the console F may read
+//!   them old or new as well. Bytes sent that the CPU did not change are the
+//!   card's already. One writer and readers of a buffer at once is legal
+//!   (buffers are simultaneous-access), as for a title direct list writing
+//!   memory a compute flight reads, which `=1` allows. The other way: a
+//!   compute part with no work of the layer's own needs of the layer's card
+//!   work only the bytes of the card syncs before it (title data it may
+//!   read): a mark is signalled on the direct queue right behind each card
+//!   sync ([`Order`]), and it waits for the latest one, not for all the
+//!   direct queue was given. A direct submission's compare reads the ranges
+//!   its own shaders wrote and the hashes, which a compute part with no
+//!   declared write does not touch (its reads of what a direct submission
+//!   wrote are the title's own order, I2). A compute part with work of the
+//!   layer's own waits for everything as before; so does every submission
+//!   and send with other work of the layer's own (uploads, steps on the
+//!   card, fills beside, blocks on the card, tile mappings, every other
+//!   send: what they touch is not known well enough here), every card sync
+//!   that is not plain (tiles mapped for it, sent from a copy queue, looked
+//!   at by the upload check), and every submission of ours.
+//!
 //! `=check` adds a check on the CPU ([`Check`]): every two flights that may
 //! run at once (no chain of waits between their parts) are looked at for a
 //! texture both name and for title memory one writes (declared writes) that
 //! the other reads (refreshes) or writes; views picked from a heap are not
 //! known there and are counted apart. A frame line says how many pairs were
-//! found; the first are logged by name. And the parts are timed on the card
+//! found; the first are logged by name. With `DARNER_Q2_NARROW=layer` it
+//! also counts the pairs that may run at once where one was narrowed (I3')
+//! and the other declares a write or has work of the layer's own on the
+//! compute queue (should be 0). And the parts are timed on the card
 //! (`DARNER_ASYNC_QUEUE_STAMPS=0`: not): a timestamp before and after each
 //! part, put on each queue's clock by its own calibration, for "the compute
 //! queue was busy X ms a frame, Y ms of it beside the direct queue's
@@ -185,6 +272,110 @@ fn named() -> &'static str {
         Mode::Check => "DARNER_ASYNC_QUEUE=check",
         _ => "DARNER_ASYNC_QUEUE=1",
     }
+}
+
+/// The narrower waits asked for with overlap (`DARNER_Q2_NARROW`; the
+/// module's notes, I1' and I3').
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct Narrow {
+    /// I1': preludes of states alone on the side queue.
+    pub(crate) prelude: bool,
+    /// I3': card copies ordered by what they touch.
+    pub(crate) layer: bool,
+}
+
+fn parse_narrow(value: Option<&str>) -> Narrow {
+    let mut narrow = Narrow::default();
+    for word in value.unwrap_or("").split(',').map(str::trim) {
+        match word {
+            "prelude" => narrow.prelude = true,
+            "layer" => narrow.layer = true,
+            "all" | "1" => {
+                narrow.prelude = true;
+                narrow.layer = true;
+            }
+            _ => {}
+        }
+    }
+    narrow
+}
+
+/// `DARNER_Q2_NARROW` as set (with overlap only; [`Queues::narrow`] is what
+/// was made of it).
+fn narrow_asked() -> Narrow {
+    static NARROW: OnceLock<Narrow> = OnceLock::new();
+    *NARROW.get_or_init(|| {
+        if overlap() { parse_narrow(std::env::var("DARNER_Q2_NARROW").ok().as_deref()) } else { Narrow::default() }
+    })
+}
+
+fn narrow_named(narrow: Narrow) -> &'static str {
+    match (narrow.prelude, narrow.layer) {
+        (true, true) => "DARNER_Q2_NARROW=all",
+        (true, false) => "DARNER_Q2_NARROW=prelude",
+        (false, true) => "DARNER_Q2_NARROW=layer",
+        _ => "DARNER_Q2_NARROW unset",
+    }
+}
+
+/// What a send of the layer's own to the direct queue is ([`order_for`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SendKind {
+    /// Anything: with overlap the direct queue waits for all of the compute
+    /// queue first, and the next compute part for everything (I3).
+    Other,
+    /// The list that brings copies in the card's memory up to date with
+    /// their CPU sides and hashes the pieces sent, alone (I3'; as `Other`
+    /// without `DARNER_Q2_NARROW=layer`).
+    CardSync,
+}
+
+/// What a prelude records (`super::Host`'s prelude plans), for [`Ask::new`]:
+/// barriers that move texture states, all of them nameable in a compute
+/// list too ([`compute_legal`]), twin copies, texture uploads, detiles,
+/// copies into the table ring, other barriers (aliasing, copy states,
+/// activations).
+pub(crate) const PRE_STATES: u8 = 1;
+pub(crate) const PRE_LEGAL: u8 = 2;
+pub(crate) const PRE_TWINS: u8 = 4;
+pub(crate) const PRE_UPLOADS: u8 = 8;
+pub(crate) const PRE_DETILES: u8 = 16;
+pub(crate) const PRE_COPIES: u8 = 32;
+pub(crate) const PRE_OTHER: u8 = 64;
+
+/// A prelude that moves texture states and does nothing else (I1').
+fn states_alone(kind: u8) -> bool {
+    kind & PRE_STATES != 0 && kind & !(PRE_STATES | PRE_LEGAL) == 0
+}
+
+/// Work of the layer's own, by kind ([`Shape::kinds`], the counts on the
+/// line): copies in the card's memory, uploads, steps on the card, fills
+/// beside, blocks left on the card, sends other than card syncs, card
+/// syncs, submissions of ours.
+const K_CARD: u8 = 1;
+const K_UPLOADS: u8 = 2;
+const K_STEPS: u8 = 4;
+const K_BESIDE: u8 = 8;
+const K_OWNED: u8 = 16;
+const K_SEND: u8 = 32;
+const K_SYNC: u8 = 64;
+const K_OURS: u8 = 128;
+const KIND_NAMES: [&str; 8] =
+    ["card copies", "uploads", "steps on the card", "fills beside", "blocks on the card", "other sends", "card syncs", "ours"];
+
+/// The kinds of the layer's work in a submission's `KEPT_` bits
+/// (`super::compute_queue`; read-backs and depth twins are not: I4).
+fn kinds_of(kept: u8) -> u8 {
+    use super::compute_queue::{KEPT_BESIDE, KEPT_CARD, KEPT_OWNED, KEPT_STEPS, KEPT_UPLOADS};
+    let mut kinds = 0;
+    for (bit, kind) in
+        [(KEPT_CARD, K_CARD), (KEPT_UPLOADS, K_UPLOADS), (KEPT_STEPS, K_STEPS), (KEPT_BESIDE, K_BESIDE), (KEPT_OWNED, K_OWNED)]
+    {
+        if kept & bit != 0 {
+            kinds |= kind;
+        }
+    }
+    kinds
 }
 
 /// Whether a title compute list's recording goes to a host compute list:
@@ -405,9 +596,24 @@ pub(crate) enum Why {
     Texture,
     /// The end of a synchronous submission (I8).
     End,
+    /// I3': a card sync, for the latest compute flight with work of the
+    /// layer's own; a compute part, for the latest card sync's mark.
+    Sync,
+    /// I1': a compute part, for its prelude on the side queue.
+    Side,
 }
-const WHYS: usize = 7;
-const WHY_NAMES: [&str; WHYS] = ["within a submission", "the layer's sends", "layer work", "ours", "a value or fence", "a texture", "a synchronous end"];
+const WHYS: usize = 9;
+const WHY_NAMES: [&str; WHYS] = [
+    "within a submission",
+    "the layer's sends",
+    "layer work",
+    "ours",
+    "a value or fence",
+    "a texture",
+    "a synchronous end",
+    "card syncs (narrowed)",
+    "a prelude on the side queue",
+];
 
 /// Where a flight is done: the queue it ended on, the value of the signal
 /// behind it there (the host fence's on the direct queue, the compute
@@ -447,6 +653,16 @@ pub(crate) enum Op {
     ComputeWaitsHost(u64, Why),
     /// The compute queue waits for a mark.
     ComputeWaitsMark(u64, Why),
+    /// I1': the lists of the range on the side queue.
+    RunSide(std::ops::Range<usize>),
+    /// The side queue signals its fence with the value.
+    SignalSide(u64),
+    /// The side queue waits for the host fence, the compute fence, a mark.
+    SideWaitsHost(u64, Why),
+    SideWaitsCompute(u64, Why),
+    SideWaitsMark(u64, Why),
+    /// The compute queue waits for the side queue's fence.
+    ComputeWaitsSide(u64, Why),
 }
 
 /// What the planner is told of a submission.
@@ -459,10 +675,14 @@ pub(crate) struct Shape<'a> {
     pub(crate) title: Option<u32>,
     /// Work of the layer's own in its lists (I3).
     pub(crate) layer: bool,
+    /// Its kinds (`K_` bits; 0 with `layer`: not known, as anything).
+    pub(crate) kinds: u8,
     /// Waited for on the host fence by the CPU (I8).
     pub(crate) sync: bool,
     /// The host textures its lists name.
     pub(crate) textures: &'a [usize],
+    /// By call: a prelude of states alone before a compute call (I1').
+    pub(crate) side: &'a [bool],
 }
 
 /// A planned submission.
@@ -471,6 +691,44 @@ pub(crate) struct Planned {
     pub(crate) ops: Vec<Op>,
     pub(crate) parts: Vec<Part>,
     pub(crate) end: End,
+    /// Its card copies were ordered by I3' (for [`Check`]).
+    pub(crate) narrowed: bool,
+}
+
+/// The planner's counts since the last line ([`Planner::counts`]).
+const N_SIDE_RUNS: usize = 0;
+/// Compute submissions led on the side queue (I1').
+const N_SIDE_LEAD: usize = 1;
+/// Direct waits for all of the compute queue that I3' made narrower, and of
+/// them those left out.
+const N_DIRECT_NARROWED: usize = 2;
+const N_DIRECT_SKIPPED: usize = 3;
+/// Compute parts that had layer work before them and waited for a card
+/// sync's mark or nothing, not for all of the direct queue (I3').
+const N_COMPUTE_NARROWED: usize = 4;
+/// Card syncs whose wait for the compute queue I3' made narrower, and of
+/// them those left out.
+const N_SYNC_NARROWED: usize = 5;
+const N_SYNC_SKIPPED: usize = 6;
+/// Compute submissions led by a direct part, with no layer work on the
+/// direct queue since the compute queue last waited for all of it, none of
+/// their own, not ours.
+const N_LEAD_CLEAN: usize = 7;
+/// By `K_` bit: what the direct queue waited for all of the compute queue
+/// for (I3, I8), what the compute queue waited for all of the direct queue
+/// for (I3, I8), and what was on the direct queue (and of their own) when a
+/// compute submission led by a direct part came.
+const N_KD: usize = 8;
+const N_KC: usize = N_KD + 8;
+const N_KP: usize = N_KC + 8;
+const COUNTS: usize = N_KP + 8;
+
+fn count_kinds(counts: &mut [u64; COUNTS], at: usize, kinds: u8) {
+    for bit in 0..8 {
+        if kinds & (1 << bit) != 0 {
+            counts[at + bit] += 1;
+        }
+    }
 }
 
 /// How many submissions the planner remembers by number (a frame has some
@@ -505,9 +763,34 @@ pub(crate) struct Planner {
     host: u64,
     /// Something went to the direct queue since the last mark.
     direct_new: bool,
-    /// Work of the layer's own went to the direct queue since the compute
-    /// queue last waited for everything there.
-    layer_since: bool,
+    /// Work of the layer's own that a compute part waits for all of the
+    /// direct queue for (I3; with I3' not card copies) went to the direct
+    /// queue since the compute queue last waited for everything there.
+    layer_full: bool,
+    /// The narrower waits (I1', I3').
+    narrow: Narrow,
+    /// I3': the kinds of the layer's work on the direct queue since the
+    /// compute queue last waited for everything there (for the counts), and
+    /// whether card work went there since the compute queue last waited for
+    /// it.
+    layer_kinds: u8,
+    narrow_since: bool,
+    /// I3': the mark behind the latest card sync, and the host value and
+    /// direct parts given by then.
+    sync_mark: u64,
+    sync_mark_host: u64,
+    sync_mark_at: u64,
+    /// I3': the latest submission with work of the layer's own that ended on
+    /// the compute queue: number and end.
+    layer_compute: Option<(u64, End)>,
+    /// I1': the side queue's signals, what it waits behind already (the
+    /// host fence, the compute fence, the marks) and the direct parts that
+    /// is.
+    side_seq: u64,
+    s_waited_host: u64,
+    s_waited_compute: u64,
+    s_waited_mark: u64,
+    side_behind: u64,
     /// What each queue waits behind already: the direct queue the compute
     /// fence at this value; the compute queue the host fence and the marks.
     d_waited: u64,
@@ -515,6 +798,8 @@ pub(crate) struct Planner {
     c_waited_mark: u64,
     /// The other queue's parts each queue waits behind (for [`Check`]).
     behind: [u64; 2],
+    /// Counts since the last line (`N_`).
+    pub(crate) counts: [u64; COUNTS],
     /// Submissions that ended on the compute queue: value, and the compute
     /// fence's value behind them; ascending in both.
     book: VecDeque<(u64, u64)>,
@@ -575,7 +860,54 @@ impl Planner {
             let behind = &mut self.behind[Engine::Compute as usize];
             *behind = (*behind).max(self.mark_at);
         }
-        self.layer_since = false;
+        self.layer_full = false;
+        self.layer_kinds = 0;
+        self.narrow_since = false;
+    }
+
+    /// I3': the compute queue waits for the latest card sync's mark.
+    fn compute_waits_sync(&mut self, ops: &mut Vec<Op>) {
+        if self.sync_mark > self.c_waited_mark {
+            ops.push(Op::ComputeWaitsMark(self.sync_mark, Why::Sync));
+            self.c_waited_mark = self.sync_mark;
+            self.c_waited_host = self.c_waited_host.max(self.sync_mark_host);
+            let behind = &mut self.behind[Engine::Compute as usize];
+            *behind = (*behind).max(self.sync_mark_at);
+        }
+        self.narrow_since = false;
+    }
+
+    /// I1': the side queue waits for a flight's end on the direct queue (a
+    /// host value), for a mark (with the host value and direct parts it
+    /// stands behind), for the compute fence.
+    fn side_waits_host(&mut self, ops: &mut Vec<Op>, end: End, why: Why) {
+        if end.value > self.s_waited_host {
+            ops.push(Op::SideWaitsHost(end.value, why));
+            self.s_waited_host = end.value;
+        }
+        self.side_behind = self.side_behind.max(end.at);
+    }
+
+    fn side_waits_mark(&mut self, ops: &mut Vec<Op>, (mark, host, at): (u64, u64, u64), why: Why) {
+        if mark > self.s_waited_mark {
+            ops.push(Op::SideWaitsMark(mark, why));
+            self.s_waited_mark = mark;
+            self.s_waited_host = self.s_waited_host.max(host);
+        }
+        self.side_behind = self.side_behind.max(at);
+    }
+
+    fn side_waits_compute(&mut self, ops: &mut Vec<Op>, end: End, why: Why) {
+        if end.value > self.s_waited_compute {
+            ops.push(Op::SideWaitsCompute(end.value, why));
+            self.s_waited_compute = end.value;
+        }
+    }
+
+    /// I3': the latest flight with work of the layer's own that ended on the
+    /// compute queue, if it has not landed (those before it ran before it).
+    fn layer_compute(&self, finished: u64) -> Option<End> {
+        self.layer_compute.filter(|(n, _)| *n > finished).map(|(_, e)| e)
     }
 
     /// The end of the remembered submission `number`.
@@ -583,19 +915,67 @@ impl Planner {
         self.recent.iter().rev().find(|r| r.0 == number).map(|r| r.1)
     }
 
-    /// A send of the layer's own to the direct queue (I3): the compute
-    /// fence's value the direct queue waits for first, if it has to.
+    /// A planner with the narrower waits `narrow`.
+    pub(crate) fn new(narrow: Narrow) -> Planner {
+        Planner { narrow, ..Default::default() }
+    }
+
+    /// A send of the layer's own to the direct queue (I3).
+    #[cfg(test)]
     pub(crate) fn layer_send(&mut self) -> Option<u64> {
+        self.layer_send_as(SendKind::Other, 0).map(|w| w.0)
+    }
+
+    /// A send of the layer's own of `kind` to the direct queue (I3, I3'),
+    /// with the submissions up to `finished` landed: the compute fence's
+    /// value the direct queue waits for first, if it has to, and why. A card
+    /// sync narrowed is followed by [`Planner::sync_sent`] once it is on the
+    /// queue.
+    pub(crate) fn layer_send_as(&mut self, kind: SendKind, finished: u64) -> Option<(u64, Why)> {
         let mut ops = Vec::new();
-        if let Some(all) = self.all_compute() {
-            self.direct_waits(&mut ops, all, Why::Send);
+        let all = self.all_compute();
+        if self.narrow.layer && kind == SendKind::CardSync {
+            // I3': behind the compute flights that may write the copies.
+            let fresh = all.is_some_and(|a| a.value > self.d_waited);
+            if let Some(end) = self.layer_compute(finished) {
+                self.direct_waits(&mut ops, end, Why::Sync);
+            }
+            if fresh && all.is_some_and(|a| a.value > self.d_waited) {
+                self.counts[N_SYNC_NARROWED] += 1;
+                if ops.is_empty() {
+                    self.counts[N_SYNC_SKIPPED] += 1;
+                }
+            }
+            self.layer_kinds |= K_SYNC;
+        } else {
+            if let Some(all) = all {
+                self.direct_waits(&mut ops, all, Why::Send);
+            }
+            if !ops.is_empty() {
+                count_kinds(&mut self.counts, N_KD, if kind == SendKind::CardSync { K_SYNC } else { K_SEND });
+            }
+            self.layer_full = true;
+            self.layer_kinds |= if kind == SendKind::CardSync { K_SYNC } else { K_SEND };
         }
-        self.layer_since = true;
         self.direct_new = true;
         ops.into_iter().find_map(|op| match op {
-            Op::DirectWaits(value, _) => Some(value),
+            Op::DirectWaits(value, why) => Some((value, why)),
             _ => None,
         })
+    }
+
+    /// I3': a card sync narrowed is on the direct queue; the mark to signal
+    /// there behind it, which the next compute part waits for.
+    pub(crate) fn sync_sent(&mut self) -> u64 {
+        self.marks += 1;
+        self.mark_host = self.host;
+        self.mark_at = self.sent[Engine::Direct as usize];
+        self.direct_new = false;
+        self.sync_mark = self.marks;
+        self.sync_mark_host = self.mark_host;
+        self.sync_mark_at = self.mark_at;
+        self.narrow_since = true;
+        self.marks
     }
 
     /// Plans submission `value` of the calls `calls` (each a range of its
@@ -621,7 +1001,33 @@ impl Planner {
         self.passed_through = self.passed_through.max(passed.through);
         let ours = s.title.is_none();
         let first = calls.first().map_or(Engine::Direct, |c| c.1);
-        let away = other(first);
+        // I3': work of the layer's own of card copies alone.
+        let narrowable = self.narrow.layer && !ours && !s.sync && s.kinds != 0 && s.kinds & !K_CARD == 0;
+        let full = ours || (s.layer && !narrowable);
+        let ours_kind = if ours { K_OURS } else { 0 };
+        // I1': the calls that are preludes of states alone run on the side
+        // queue, if nothing asks the compute part to wait for all of the
+        // direct queue.
+        let side_allowed = self.narrow.prelude && !ours && !s.sync && !s.layer && !self.layer_full;
+        let side_at = |i: usize| {
+            side_allowed
+                && calls[i].1 == Engine::Direct
+                && s.side.get(i) == Some(&true)
+                && calls.get(i + 1).is_some_and(|c| c.1 == Engine::Compute)
+        };
+        let lead_side = !calls.is_empty() && side_at(0);
+        // The queue its first part waits on.
+        let lead = if lead_side { Engine::Compute } else { first };
+        let away = other(lead);
+        // (What led a compute submission, for the line.)
+        if first == Engine::Direct && calls.iter().any(|c| c.1 == Engine::Compute) {
+            let kinds = self.layer_kinds | s.kinds | ours_kind | if s.layer && s.kinds == 0 { K_SEND } else { 0 };
+            if kinds == 0 {
+                self.counts[N_LEAD_CLEAN] += 1;
+            } else {
+                count_kinds(&mut self.counts, N_KP, kinds);
+            }
+        }
         // What its first part comes behind on the other queue (I2, I4): the
         // latest such end.
         let mut need: Option<(End, Why)> = None;
@@ -658,32 +1064,114 @@ impl Planner {
                 behind(end, Why::Texture);
             }
         }
-        match first {
+        // I1': what the side queue waits for ahead of the first prelude, in
+        // the compute part's stead.
+        let mut side_need: Option<(End, Why)> = None;
+        let mut side_sync = false;
+        let mut narrowed = false;
+        match lead {
             Engine::Direct => {
-                // Everything on the compute queue covers the rest (I3, I8).
-                if (ours || s.layer)
-                    && let Some(all) = self.all_compute()
-                {
-                    need = Some((all, if ours { Why::Ours } else { Why::Layer }));
+                if full {
+                    // Everything on the compute queue covers the rest (I3, I8).
+                    if let Some(all) = self.all_compute() {
+                        need = Some((all, if ours { Why::Ours } else { Why::Layer }));
+                    }
+                } else if s.layer {
+                    // I3': behind the latest compute flight with work of the
+                    // layer's own, not landed.
+                    narrowed = true;
+                    if let Some(end) = self.layer_compute(finished)
+                        && need.is_none_or(|(e, _)| end.value > e.value)
+                    {
+                        need = Some((end, Why::Layer));
+                    }
+                    if let Some(all) = self.all_compute()
+                        && all.value > self.d_waited
+                    {
+                        let to = need.map_or(0, |(e, _)| e.value);
+                        if to < all.value {
+                            self.counts[N_DIRECT_NARROWED] += 1;
+                            if to <= self.d_waited {
+                                self.counts[N_DIRECT_SKIPPED] += 1;
+                            }
+                        }
+                    }
                 }
                 if let Some((end, why)) = need {
+                    if matches!(why, Why::Layer | Why::Ours) && end.value > self.d_waited {
+                        count_kinds(&mut self.counts, N_KD, s.kinds | ours_kind);
+                    }
                     self.direct_waits(&mut ops, end, why);
                 }
             }
             Engine::Compute => {
-                if ours || s.layer || self.layer_since {
+                if ours || s.layer || self.layer_full {
+                    let kinds = self.layer_kinds | s.kinds | ours_kind | if s.layer && s.kinds == 0 { K_SEND } else { 0 };
+                    let was = self.c_waited_mark;
                     self.compute_waits_all(&mut ops, if ours { Why::Ours } else { Why::Layer });
+                    if self.c_waited_mark > was {
+                        count_kinds(&mut self.counts, N_KC, kinds);
+                    }
+                } else if self.narrow_since {
+                    // I3': card work alone since: the latest card sync's mark.
+                    self.counts[N_COMPUTE_NARROWED] += 1;
+                    if lead_side {
+                        side_sync = self.sync_mark > self.c_waited_mark;
+                        self.narrow_since = false;
+                    } else {
+                        self.compute_waits_sync(&mut ops);
+                    }
                 }
-                if let Some((end, why)) = need {
+                if lead_side {
+                    side_need = need;
+                } else if let Some((end, why)) = need {
                     self.compute_waits_host(&mut ops, end, why);
                 }
             }
         }
-        // The parts, each behind the one before (I1).
+        // The parts, each behind the one before (I1, I1').
         let mut parts = Vec::with_capacity(calls.len());
         let mut on: Option<Engine> = None;
-        for (range, engine) in calls {
+        // A part of it went to the direct queue (no prelude after it goes to
+        // the side queue: it would not wait for that part).
+        let mut direct_part = false;
+        for (i, (range, engine)) in calls.iter().enumerate() {
             let engine = *engine;
+            if !direct_part && side_at(i) && (i > 0 || lead_side) {
+                if i == 0 {
+                    // What the compute part would wait for, coming first,
+                    // and everything on the compute queue.
+                    if let Some((end, why)) = side_need {
+                        self.side_waits_host(&mut ops, end, why);
+                    }
+                    if side_sync {
+                        self.side_waits_mark(&mut ops, (self.sync_mark, self.sync_mark_host, self.sync_mark_at), Why::Sync);
+                    }
+                    if let Some(all) = self.all_compute() {
+                        self.side_waits_compute(&mut ops, all, Why::Part);
+                    }
+                    self.counts[N_SIDE_LEAD] += 1;
+                } else {
+                    // Behind the compute part before it (I1).
+                    let end = self.signal_compute(&mut ops);
+                    self.side_waits_compute(&mut ops, end, Why::Part);
+                }
+                self.side_seq += 1;
+                ops.push(Op::RunSide(range.clone()));
+                ops.push(Op::SignalSide(self.side_seq));
+                ops.push(Op::ComputeWaitsSide(self.side_seq, Why::Side));
+                // The compute queue is behind what the side queue waited for.
+                self.c_waited_host = self.c_waited_host.max(self.s_waited_host);
+                self.c_waited_mark = self.c_waited_mark.max(self.s_waited_mark);
+                let behind = &mut self.behind[Engine::Compute as usize];
+                *behind = (*behind).max(self.side_behind);
+                self.counts[N_SIDE_RUNS] += 1;
+                on = Some(Engine::Compute);
+                continue;
+            }
+            if engine == Engine::Direct {
+                direct_part = true;
+            }
             if on.is_some_and(|prev| prev != engine) {
                 match engine {
                     Engine::Compute => self.compute_waits_all(&mut ops, Why::Part),
@@ -717,7 +1205,17 @@ impl Planner {
         self.host = value;
         let end = end.unwrap_or(End { engine: Engine::Direct, value, at: self.sent[Engine::Direct as usize] });
         if (ours || s.layer) && on != Some(Engine::Compute) {
-            self.layer_since = true;
+            if full {
+                self.layer_full = true;
+            } else {
+                // I3': its compare: nothing a compute part with no work of
+                // the layer's own waits for.
+                self.narrow_since = true;
+            }
+            self.layer_kinds |= s.kinds | ours_kind | if s.layer && s.kinds == 0 { K_SEND } else { 0 };
+        }
+        if (ours || s.layer) && end.engine == Engine::Compute && s.number != 0 {
+            self.layer_compute = Some((s.number, end));
         }
         if s.number != 0 {
             self.recent.push_back((s.number, end));
@@ -731,7 +1229,7 @@ impl Planner {
                 self.textures.retain(|_, e| e.iter().flatten().any(|(n, _)| *n > finished));
             }
         }
-        Planned { ops, parts, end }
+        Planned { ops, parts, end, narrowed }
     }
 
     /// The highest value up to which every submission has run, with the
@@ -773,6 +1271,12 @@ pub(crate) struct Queues {
     main_queue: ID3D12CommandQueue,
     /// `=1`: the timestamps around the parts ([`Stamps`]).
     stamps: Option<Stamps>,
+    /// I1' (`DARNER_Q2_NARROW=prelude`): the side queue, of direct type, and
+    /// the fence it signals behind each prelude.
+    side: Option<(ID3D12CommandQueue, ID3D12Fence)>,
+    /// The narrower waits in use (`DARNER_Q2_NARROW`; the side queue's only
+    /// if it was made).
+    narrow: Narrow,
     state: Mutex<State>,
 }
 
@@ -839,6 +1343,34 @@ pub(crate) fn init(device: &ID3D12Device, main: &ID3D12CommandQueue) {
                 let stamps = (overlap() && crate::toggled!("DARNER_ASYNC_QUEUE_STAMPS"))
                     .then(|| make_stamps(device).inspect_err(|e| tracing::warn!(error = %e, "{}: the parts are not timed on the card", named())).ok())
                     .flatten();
+                let asked = narrow_asked();
+                // SAFETY: plain object creation on a live device.
+                let side = asked
+                    .prelude
+                    .then(|| unsafe {
+                        (|| -> windows::core::Result<(ID3D12CommandQueue, ID3D12Fence)> {
+                            let side: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                ..Default::default()
+                            })?;
+                            let _ = side.SetName(windows::core::w!("darner side queue (preludes of the compute queue's parts)"));
+                            Ok((side, device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?))
+                        })()
+                        .inspect_err(|e| tracing::warn!(error = %e, "{}: no side queue; the preludes stay on the direct queue", named()))
+                        .ok()
+                    })
+                    .flatten();
+                let narrow = Narrow { prelude: side.is_some(), layer: asked.layer };
+                if narrow != Narrow::default() {
+                    tracing::info!(
+                        prelude = narrow.prelude,
+                        layer = narrow.layer,
+                        "{} with {}: preludes of states alone before a compute part run on a side queue (prelude); card \
+                         copies wait only for what may write them (layer)",
+                        named(),
+                        narrow_named(narrow)
+                    );
+                }
                 if overlap() {
                     tracing::info!(
                         stamps = stamps.is_some(),
@@ -861,7 +1393,9 @@ pub(crate) fn init(device: &ID3D12Device, main: &ID3D12CommandQueue) {
                     main: main.as_raw() as usize,
                     main_queue: main.clone(),
                     stamps,
-                    state: Mutex::new(State::default()),
+                    side,
+                    narrow,
+                    state: Mutex::new(State { plan: Planner::new(narrow), ..State::default() }),
                 })
             }
             Err(e) => {
@@ -880,8 +1414,10 @@ static JOINS: AtomicU64 = AtomicU64::new(0);
 /// compute queue, [`ORDER`] if `queue` is the direct queue, held until the
 /// send is on the queue (`super::compute_queue::to_queue`). With `=1` the
 /// direct queue waits for everything given to the compute queue first, and
-/// the next compute part for the send (I3).
-pub(crate) fn order_for(queue: &ID3D12CommandQueue) -> Option<MutexGuard<'static, ()>> {
+/// the next compute part for the send (I3); with `DARNER_Q2_NARROW=layer` a
+/// card sync (`kind`) as I3' says. Counted by the caller's place.
+#[track_caller]
+pub(crate) fn order_for(queue: &ID3D12CommandQueue, kind: SendKind) -> Option<Order> {
     let q = queues()?;
     if queue.as_raw() as usize != q.main {
         return None;
@@ -894,11 +1430,15 @@ pub(crate) fn order_for(queue: &ID3D12CommandQueue) -> Option<MutexGuard<'static
             ORDER.lock().unwrap_or_else(|e| e.into_inner())
         }
     };
+    let mut sync = false;
     if overlap() {
-        let wait = q.state.lock().unwrap_or_else(|e| e.into_inner()).plan.layer_send();
-        if let Some(value) = wait {
+        let finished = super::FINISHED.load(std::sync::atomic::Ordering::Acquire);
+        let wait = q.state.lock().unwrap_or_else(|e| e.into_inner()).plan.layer_send_as(kind, finished);
+        sync = q.narrow.layer && kind == SendKind::CardSync;
+        site(std::panic::Location::caller(), wait.is_some());
+        if let Some((value, why)) = wait {
             JOINS.fetch_add(1, Relaxed);
-            WAITS[Engine::Direct as usize][Why::Send as usize].fetch_add(1, Relaxed);
+            WAITS[Engine::Direct as usize][why as usize].fetch_add(1, Relaxed);
             // SAFETY: our fence, a value given to the compute queue already,
             // and the caller's live direct queue, before its send.
             if let Err(e) = unsafe { queue.Wait(&q.done, value) } {
@@ -906,7 +1446,49 @@ pub(crate) fn order_for(queue: &ID3D12CommandQueue) -> Option<MutexGuard<'static
             }
         }
     }
-    Some(order)
+    Some(Order { sync, _order: order })
+}
+
+/// What [`order_for`] holds while a send of the layer's own is put on the
+/// direct queue: [`ORDER`], and for a card sync with
+/// `DARNER_Q2_NARROW=layer` the mark signalled behind it once it is there
+/// (I3'), on drop, before [`ORDER`] is let go.
+pub(crate) struct Order {
+    sync: bool,
+    _order: MutexGuard<'static, ()>,
+}
+
+impl Drop for Order {
+    fn drop(&mut self) {
+        if !self.sync {
+            return;
+        }
+        let Some(q) = queues() else {
+            return;
+        };
+        let mark = q.state.lock().unwrap_or_else(|e| e.into_inner()).plan.sync_sent();
+        // SAFETY: our fence, on the direct queue, behind the send (under
+        // `ORDER`, still held: the field is dropped after this).
+        if let Err(e) = unsafe { q.main_queue.Signal(&q.mark, mark) } {
+            super::fail(format_args!("{}: no mark behind a card sync ({e})", named()));
+        }
+    }
+}
+
+/// The layer's sends to the direct queue by the place they are made from
+/// (`super::compute_queue::to_queue`'s caller), with overlap: sends, and of
+/// them those that waited for the compute queue; since the last line.
+static SITES: Mutex<Vec<(&'static std::panic::Location<'static>, u64, u64)>> = Mutex::new(Vec::new());
+
+fn site(at: &'static std::panic::Location<'static>, waited: bool) {
+    let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+    match sites.iter_mut().find(|s| s.0 == at) {
+        Some(s) => {
+            s.1 += 1;
+            s.2 += u64::from(waited);
+        }
+        None => sites.push((at, 1, u64::from(waited))),
+    }
 }
 
 /// The engine each list of a submission runs on, by its type.
@@ -954,20 +1536,98 @@ pub(crate) struct Ask {
     number: u64,
     title: Option<u32>,
     layer: bool,
+    kinds: u8,
     textures: Vec<usize>,
     touches: Option<Arc<Touches>>,
+    /// By run: its list (the pointer of its `ID3D12CommandList`) and what
+    /// its prelude records (`PRE_` bits, 0: none).
+    leads: Vec<(usize, u8)>,
 }
 
 impl Ask {
     /// Submission `number` of the lists `runs`: `compute` as
     /// `super::compute_queue::Ask::new` makes it of them (the title queue's
-    /// type, the layer's work, the textures), and with `=check` what they
-    /// touch.
-    pub(crate) fn new(number: u64, compute: super::compute_queue::Ask, touches: Option<Touches>) -> Ask {
+    /// type, the layer's work, the textures), with `=check` what they touch,
+    /// and by run its list and what its prelude records.
+    pub(crate) fn new(number: u64, compute: super::compute_queue::Ask, touches: Option<Touches>, leads: Vec<(usize, u8)>) -> Ask {
         let (title, kept, textures) = compute.into_parts();
         // (Read-backs and depth twins touch textures the lists name, I4.)
         let layer = kept & !(super::compute_queue::KEPT_BACKS | super::compute_queue::KEPT_TWINS) != 0;
-        Ask { number, title, layer, textures, touches: touches.map(Arc::new) }
+        Ask { number, title, layer, kinds: kinds_of(kept), textures, touches: touches.map(Arc::new), leads }
+    }
+}
+
+/// By call of a submission: whether it is one prelude of states alone,
+/// right before a call of the compute queue that begins with that prelude's
+/// own list (I1'). `leads` as [`Ask::new`] has them.
+fn side_calls(calls: &[(std::ops::Range<usize>, Engine)], lists: &[Option<ID3D12CommandList>], leads: &[(usize, u8)]) -> Vec<bool> {
+    let raw = |i: usize| lists.get(i).and_then(Option::as_ref).map(|l| l.as_raw() as usize);
+    calls
+        .iter()
+        .enumerate()
+        .map(|(i, (range, engine))| {
+            if *engine != Engine::Direct || range.len() != 1 || calls.get(i + 1).is_none_or(|c| c.1 != Engine::Compute) {
+                return false;
+            }
+            let (Some(at), Some(next)) = (raw(range.start), raw(range.start + 1)) else {
+                return false;
+            };
+            // Not a run's own list, and the next list's prelude, of states alone.
+            !leads.iter().any(|l| l.0 == at)
+                && leads.iter().any(|l| l.0 == next)
+                && leads.iter().filter(|l| l.0 == next).all(|l| states_alone(l.1))
+        })
+        .collect()
+}
+
+/// What led compute submissions (a direct first call), by list, for the
+/// line: preludes of states alone (all nameable in a compute list, or not),
+/// preludes with more (and by what: twin copies, uploads, detiles, table
+/// copies, other barriers), title direct lists, lists of the layer's own.
+const L_SUBMISSIONS: usize = 0;
+const L_STATES_LEGAL: usize = 1;
+const L_STATES: usize = 2;
+const L_MORE: usize = 3;
+const L_TITLE: usize = 4;
+const L_LAYER: usize = 5;
+const L_TWINS: usize = 6;
+const L_UPLOADS: usize = 7;
+const L_DETILES: usize = 8;
+const L_COPIES: usize = 9;
+const L_OTHER: usize = 10;
+const LEADS: usize = 11;
+static LEAD: [AtomicU64; LEADS] = [const { AtomicU64::new(0) }; LEADS];
+
+fn count_lead(range: std::ops::Range<usize>, lists: &[Option<ID3D12CommandList>], leads: &[(usize, u8)]) {
+    let raw = |i: usize| lists.get(i).and_then(Option::as_ref).map(|l| l.as_raw() as usize);
+    let mut seen = [false; LEADS];
+    seen[L_SUBMISSIONS] = true;
+    for i in range {
+        let Some(at) = raw(i) else {
+            continue;
+        };
+        if leads.iter().any(|l| l.0 == at) {
+            seen[L_TITLE] = true;
+            continue;
+        }
+        let kind = raw(i + 1).and_then(|next| leads.iter().find(|l| l.0 == next && l.1 != 0)).map(|l| l.1);
+        match kind {
+            Some(kind) if states_alone(kind) => seen[if kind & PRE_LEGAL != 0 { L_STATES_LEGAL } else { L_STATES }] = true,
+            Some(kind) => {
+                seen[L_MORE] = true;
+                for (bit, at) in
+                    [(PRE_TWINS, L_TWINS), (PRE_UPLOADS, L_UPLOADS), (PRE_DETILES, L_DETILES), (PRE_COPIES, L_COPIES), (PRE_OTHER, L_OTHER)]
+                {
+                    seen[at] |= kind & bit != 0;
+                }
+            }
+            None => seen[L_LAYER] = true,
+        }
+    }
+    for (count, seen) in LEAD.iter().zip(seen) {
+        if seen {
+            count.fetch_add(1, Relaxed);
+        }
     }
 }
 
@@ -1007,11 +1667,13 @@ pub(crate) fn passed_through(number: u64) {
     passed.through = passed.through.max(number);
 }
 
-/// Waits between the queues by queue that waits and [`Why`], since the
-/// last line (`=1`).
-static WAITS: [[AtomicU64; WHYS]; 2] = [const { [const { AtomicU64::new(0) }; WHYS] }; 2];
-/// Submissions sent with `=1`, and the parts sent to each queue.
-static SENT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Waits between the queues by queue that waits (the direct, the compute,
+/// the side queue) and [`Why`], since the last line (`=1`).
+static WAITS: [[AtomicU64; WHYS]; 3] = [const { [const { AtomicU64::new(0) }; WHYS] }; 3];
+const SIDE: usize = 2;
+/// Submissions sent with `=1`, and the parts sent to each queue (the
+/// direct, the compute, the side queue).
+static SENT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Sends a submission: `lists`, a call of `ExecuteCommandLists` from each
 /// of `cuts` on, and `value` signalled on the host fence `fence` behind
@@ -1113,6 +1775,14 @@ pub(crate) unsafe fn send(
     unsafe { main.Signal(fence, value) }
 }
 
+/// The side queue and its fence (I1'; planned only when it was made).
+fn side_queue(q: &Queues) -> (&ID3D12CommandQueue, &ID3D12Fence) {
+    match &q.side {
+        Some((side, fence)) => (side, fence),
+        None => super::fail(format_args!("{}: a prelude was planned on a side queue that was not made", named())),
+    }
+}
+
 /// [`send`] with `=1`.
 ///
 /// # Safety
@@ -1133,13 +1803,26 @@ unsafe fn send_overlap(
     let calls = calls(&engines, cuts);
     let finished = super::FINISHED.load(std::sync::atomic::Ordering::Acquire);
     let passed: Passed = std::mem::take(&mut *PASSED.lock().unwrap_or_else(|e| e.into_inner()));
+    let compute = engines.contains(&Engine::Compute);
+    let leads = ask.map_or(&[][..], |a| &a.leads[..]);
+    if compute && calls.first().is_some_and(|c| c.1 == Engine::Direct) {
+        count_lead(calls[0].0.clone(), lists, leads);
+    }
+    let side = if q.narrow.prelude && compute { side_calls(&calls, lists, leads) } else { Vec::new() };
     let shape = match ask {
-        Some(a) => Shape { number: a.number, title: a.title, layer: a.layer, sync: false, textures: &a.textures },
-        None => Shape { number: 0, title: None, layer: true, sync: true, textures: &[] },
+        Some(a) => Shape {
+            number: a.number,
+            title: a.title,
+            layer: a.layer,
+            kinds: a.kinds,
+            sync: false,
+            textures: &a.textures,
+            side: &side,
+        },
+        None => Shape { number: 0, title: None, layer: true, kinds: K_OURS, sync: true, textures: &[], side: &[] },
     };
     let mut state = q.state.lock().unwrap_or_else(|e| e.into_inner());
     let planned = state.plan.plan(&calls, value, &shape, finished, &passed);
-    let compute = engines.contains(&Engine::Compute);
     SENT[0].fetch_add(1, Relaxed);
     if compute {
         STATS[SUBMISSIONS].fetch_add(1, Relaxed);
@@ -1150,7 +1833,17 @@ unsafe fn send_overlap(
     if checking()
         && let Some(touches) = ask.and_then(|a| a.touches.clone())
     {
-        state.check.add(Seen { number: shape.number, value, parts: planned.parts.clone(), touches }, finished);
+        state.check.add(
+            Seen {
+                number: shape.number,
+                value,
+                parts: planned.parts.clone(),
+                touches,
+                narrowed: planned.narrowed,
+                layer: shape.layer,
+            },
+            finished,
+        );
     }
     let State { ring, .. } = &mut *state;
     for op in planned.ops {
@@ -1194,6 +1887,35 @@ unsafe fn send_overlap(
                 Op::ComputeWaitsMark(m, why) => {
                     WAITS[Engine::Compute as usize][why as usize].fetch_add(1, Relaxed);
                     q.compute.Wait(&q.mark, m)?;
+                }
+                Op::RunSide(range) => {
+                    let (side, _) = side_queue(q);
+                    if compute {
+                        STATS[DIRECT_SENT].fetch_add(range.len() as u64, Relaxed);
+                    }
+                    SENT[1 + SIDE].fetch_add(1, Relaxed);
+                    super::before_send(side);
+                    side.ExecuteCommandLists(&lists[range]);
+                }
+                Op::SignalSide(k) => {
+                    let (side, fence) = side_queue(q);
+                    side.Signal(fence, k)?;
+                }
+                Op::SideWaitsHost(v, why) => {
+                    WAITS[SIDE][why as usize].fetch_add(1, Relaxed);
+                    side_queue(q).0.Wait(fence, v)?;
+                }
+                Op::SideWaitsCompute(s, why) => {
+                    WAITS[SIDE][why as usize].fetch_add(1, Relaxed);
+                    side_queue(q).0.Wait(&q.done, s)?;
+                }
+                Op::SideWaitsMark(m, why) => {
+                    WAITS[SIDE][why as usize].fetch_add(1, Relaxed);
+                    side_queue(q).0.Wait(&q.mark, m)?;
+                }
+                Op::ComputeWaitsSide(k, why) => {
+                    WAITS[Engine::Compute as usize][why as usize].fetch_add(1, Relaxed);
+                    q.compute.Wait(side_queue(q).1, k)?;
                 }
             }
         }
@@ -1558,6 +2280,19 @@ struct Seen {
     value: u64,
     parts: Vec<Part>,
     touches: Arc<Touches>,
+    /// Its card copies were ordered by I3' ([`Planned::narrowed`]).
+    narrowed: bool,
+    /// Work of the layer's own in it.
+    layer: bool,
+}
+
+impl Seen {
+    /// What I3' orders a narrowed submission's card copies against: a part
+    /// on the compute queue of a flight with work of the layer's own or a
+    /// declared write.
+    fn card_work_on_compute(&self) -> bool {
+        (self.layer || !self.touches.writes.is_empty()) && self.parts.iter().any(|p| p.engine == Engine::Compute)
+    }
 }
 
 /// `=check`: flights not landed, and what was found since the last line.
@@ -1565,8 +2300,9 @@ struct Seen {
 struct Check {
     flights: VecDeque<Seen>,
     /// Pairs that may run at once; of them with a texture both name, with
-    /// title memory one writes; with views picked from a heap.
-    counts: [u64; 4],
+    /// title memory one writes; with views picked from a heap; with card
+    /// copies narrowed (I3') against card work on the compute queue.
+    counts: [u64; 5],
     logged: u32,
 }
 
@@ -1586,6 +2322,25 @@ impl Check {
             self.counts[0] += 1;
             if old.touches.picked || seen.touches.picked {
                 self.counts[3] += 1;
+            }
+            if (seen.narrowed && old.card_work_on_compute()) || (old.narrowed && seen.card_work_on_compute()) {
+                self.counts[4] += 1;
+                if self.logged < LOGGED {
+                    self.logged += 1;
+                    tracing::warn!(
+                        "{}: submissions {} (value {}, pipelines {}) and {} (value {}, pipelines {}) may run at once, one with card \
+                         copies ordered by DARNER_Q2_NARROW=layer, the other with a declared write or layer work on the compute \
+                         queue (logged {} of {LOGGED})",
+                        named(),
+                        old.number,
+                        old.value,
+                        old.touches.names,
+                        seen.number,
+                        seen.value,
+                        seen.touches.names,
+                        self.logged
+                    );
+                }
             }
             let Some(found) = hazard(&old.touches, &seen.touches) else {
                 continue;
@@ -1681,14 +2436,15 @@ pub(crate) fn line(frames: f64) {
         );
         return;
     }
-    let waits = |engine: Engine| -> (f64, String) {
-        let w: Vec<f64> = WAITS[engine as usize].iter().map(|w| w.swap(0, Relaxed) as f64 / frames).collect();
+    let waits = |row: usize| -> (f64, String) {
+        let w: Vec<f64> = WAITS[row].iter().map(|w| w.swap(0, Relaxed) as f64 / frames).collect();
         let named: Vec<String> =
             WHY_NAMES.iter().zip(&w).filter(|(_, n)| **n > 0.0).map(|(name, n)| format!("{name} {n:.1}")).collect();
         (w.iter().sum(), if named.is_empty() { "none".to_owned() } else { named.join(", ") })
     };
-    let (compute_waits, compute_why) = waits(Engine::Compute);
-    let (direct_waits, direct_why) = waits(Engine::Direct);
+    let (compute_waits, compute_why) = waits(Engine::Compute as usize);
+    let (direct_waits, direct_why) = waits(Engine::Direct as usize);
+    let (side_waits, side_why) = waits(SIDE);
     let sent: Vec<f64> = SENT.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     let joins = JOINS.swap(0, Relaxed) as f64 / frames;
     tracing::info!(
@@ -1737,16 +2493,85 @@ pub(crate) fn line(frames: f64) {
             skipped as f64 / frames,
         );
     }
+    // What led the compute submissions and what the waits were for.
+    let n = std::mem::take(&mut state.plan.counts);
+    let per = |x: u64| x as f64 / frames;
+    let kinds = |at: usize| -> String {
+        let named: Vec<String> = KIND_NAMES
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| n[at + i] > 0)
+            .map(|(i, name)| format!("{name} {:.1}", per(n[at + i])))
+            .collect();
+        if named.is_empty() { "none".to_owned() } else { named.join(", ") }
+    };
+    let lead: Vec<f64> = LEAD.iter().map(|l| per(l.swap(0, Relaxed))).collect();
+    let mut sites: Vec<_> = std::mem::take(&mut *SITES.lock().unwrap_or_else(|e| e.into_inner()));
+    sites.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)));
+    let places: Vec<String> = sites
+        .iter()
+        .take(6)
+        .map(|(at, sends, waited)| {
+            let file = at.file().rsplit(['/', '\\']).next().unwrap_or(at.file());
+            format!("{file}:{} {:.1}/{:.1}", at.line(), per(*sends), per(*waited))
+        })
+        .collect();
+    let places = if places.is_empty() { "none".to_owned() } else { places.join(", ") };
+    tracing::info!(
+        "compute queue causes per frame ({}): {:.1} compute submissions led by direct lists, {:.1} of them by a prelude of \
+         states alone that a compute list could record, {:.1} by one of states alone naming graphics states, {:.1} by a \
+         prelude with more (twin copies {:.1}, uploads {:.1}, detiles {:.1}, table copies {:.1}, other barriers {:.1}), {:.1} \
+         by a title direct list, {:.1} by a list of the layer's own; of them {:.1} with no work of the layer's own on the direct \
+         queue since the compute queue last waited for all of it, none of theirs, else with: {}; the direct queue waited for all \
+         of the compute queue for: {}; the compute queue for all of the direct queue for: {}; the layer's sends to the direct \
+         queue by place (sends/waited for the compute queue): {places}",
+        named(),
+        lead[L_SUBMISSIONS],
+        lead[L_STATES_LEGAL],
+        lead[L_STATES],
+        lead[L_MORE],
+        lead[L_TWINS],
+        lead[L_UPLOADS],
+        lead[L_DETILES],
+        lead[L_COPIES],
+        lead[L_OTHER],
+        lead[L_TITLE],
+        lead[L_LAYER],
+        per(n[N_LEAD_CLEAN]),
+        kinds(N_KP),
+        kinds(N_KD),
+        kinds(N_KC),
+    );
+    if q.narrow != Narrow::default() {
+        tracing::info!(
+            "compute queue narrowing per frame ({}): {:.1} preludes on the side queue, {:.1} of them heading a compute \
+             submission (whose compute part so waits for no direct work but what it names); the side queue waited \
+             {side_waits:.1} times ({side_why}); direct waits for layer work narrowed {:.1} ({:.1} left out), card syncs \
+             narrowed {:.1} ({:.1} left out), compute parts behind a card sync's mark or nothing instead of all direct work \
+             {:.1}; parts on the side queue {:.1}",
+            narrow_named(q.narrow),
+            per(n[N_SIDE_RUNS]),
+            per(n[N_SIDE_LEAD]),
+            per(n[N_DIRECT_NARROWED]),
+            per(n[N_DIRECT_SKIPPED]),
+            per(n[N_SYNC_NARROWED]),
+            per(n[N_SYNC_SKIPPED]),
+            per(n[N_COMPUTE_NARROWED]),
+            sent[1 + SIDE],
+        );
+    }
     if checking() {
         let c = std::mem::take(&mut state.check.counts);
         tracing::info!(
             "flights that may run at once per frame (DARNER_ASYNC_QUEUE=check): {:.1} pairs, {:.2} of them name a texture both \
              (should be 0), {:.2} touch title memory one of them writes (declared writes against refreshes or writes), {:.1} \
-             have views picked from a heap (not known here; counted with DARNER_PICKED_WRITES=1)",
+             have views picked from a heap (not known here; counted with DARNER_PICKED_WRITES=1), {:.2} have card copies \
+             narrowed against a declared write or layer work on the compute queue (DARNER_Q2_NARROW=layer; should be 0)",
             c[0] as f64 / frames,
             c[1] as f64 / frames,
             c[2] as f64 / frames,
             c[3] as f64 / frames,
+            c[4] as f64 / frames,
         );
     }
 }
@@ -1854,14 +2679,25 @@ mod tests {
     const TITLE_COMPUTE: Option<u32> = Some(2);
 
     fn shape(number: u64, title: Option<u32>) -> Shape<'static> {
-        Shape { number, title, layer: false, sync: false, textures: &[] }
+        Shape { number, title, layer: false, kinds: 0, sync: false, textures: &[], side: &[] }
     }
 
     /// The waits a plan holds, in order.
     fn waits(p: &Planned) -> Vec<Op> {
         p.ops
             .iter()
-            .filter(|op| matches!(op, Op::DirectWaits(..) | Op::ComputeWaitsHost(..) | Op::ComputeWaitsMark(..)))
+            .filter(|op| {
+                matches!(
+                    op,
+                    Op::DirectWaits(..)
+                        | Op::ComputeWaitsHost(..)
+                        | Op::ComputeWaitsMark(..)
+                        | Op::SideWaitsHost(..)
+                        | Op::SideWaitsCompute(..)
+                        | Op::SideWaitsMark(..)
+                        | Op::ComputeWaitsSide(..)
+                )
+            })
             .cloned()
             .collect()
     }
@@ -2037,7 +2873,7 @@ mod tests {
         let a = one(&mut p, C, 1, shape(1, TITLE_COMPUTE), 0);
         let ours = one(&mut p, D, 2, shape(2, None), 0);
         assert_eq!(waits(&ours), vec![Op::DirectWaits(a.end.value, Why::Ours)]);
-        let sync = Shape { number: 0, title: None, layer: true, sync: true, textures: &[] };
+        let sync = Shape { number: 0, title: None, layer: true, kinds: K_OURS, sync: true, textures: &[], side: &[] };
         let s = p.plan(&[(0..1, C)], 3, &sync, 0, &Passed::default());
         assert_eq!(s.end.engine, D);
         assert!(s.ops.ends_with(&[Op::SignalCompute(2), Op::DirectWaits(2, Why::End), Op::SignalHost(3)]));
@@ -2092,46 +2928,279 @@ mod tests {
     #[test]
     fn every_wait_is_for_a_value_already_given() {
         let t = [7usize];
-        let mut p = Planner::default();
-        let (mut compute, mut marks, mut host) = (0, 0, 0);
-        let mut check = |ops: &[Op]| {
-            for op in ops {
-                match *op {
-                    Op::SignalCompute(s) => compute = s,
-                    Op::Mark(m) => marks = m,
-                    Op::SignalHost(v) => host = v,
-                    Op::DirectWaits(s, _) => assert!(s <= compute, "{op:?}"),
-                    Op::ComputeWaitsHost(v, _) => assert!(v <= host, "{op:?}"),
-                    Op::ComputeWaitsMark(m, _) => assert!(m <= marks, "{op:?}"),
-                    Op::Run(..) => {}
+        let narrowings =
+            [Narrow::default(), Narrow { prelude: true, layer: false }, Narrow { prelude: false, layer: true }, BOTH];
+        for narrow in narrowings {
+            let mut p = Planner::new(narrow);
+            let (mut compute, mut marks, mut host, mut side) = (0, 0, 0, 0);
+            let mut check = |ops: &[Op]| {
+                for op in ops {
+                    match *op {
+                        Op::SignalCompute(s) => compute = s,
+                        Op::Mark(m) => marks = m,
+                        Op::SignalHost(v) => host = v,
+                        Op::SignalSide(k) => side = k,
+                        Op::DirectWaits(s, _) | Op::SideWaitsCompute(s, _) => assert!(s <= compute, "{op:?} {narrow:?}"),
+                        Op::ComputeWaitsHost(v, _) | Op::SideWaitsHost(v, _) => assert!(v <= host, "{op:?} {narrow:?}"),
+                        Op::ComputeWaitsMark(m, _) | Op::SideWaitsMark(m, _) => assert!(m <= marks, "{op:?} {narrow:?}"),
+                        Op::ComputeWaitsSide(k, _) => assert!(k <= side, "{op:?} {narrow:?}"),
+                        Op::Run(..) | Op::RunSide(..) => {}
+                    }
                 }
-            }
-        };
-        let shapes: [(&[(std::ops::Range<usize>, Engine)], Shape); 6] = [
-            (&[(0..1, D), (1..2, C)], Shape { textures: &t, ..shape(0, TITLE_COMPUTE) }),
-            (&[(0..1, D)], Shape { textures: &t, ..shape(0, TITLE_DIRECT) }),
-            (&[(0..1, C), (1..2, D)], Shape { layer: true, ..shape(0, TITLE_COMPUTE) }),
-            (&[(0..1, C)], shape(0, TITLE_COMPUTE)),
-            (&[(0..1, D)], shape(0, None)),
-            (&[(0..2, C)], Shape { textures: &t, ..shape(0, TITLE_COMPUTE) }),
-        ];
-        for round in 0..40u64 {
-            let (calls, s) = shapes[(round * 7 % 6) as usize];
-            let number = round + 1;
-            let passed = match round % 5 {
-                4 => flights(&[round]),
-                2 => Passed { flights: Vec::new(), through: round },
-                _ => Passed::default(),
             };
-            let mut ops = Vec::new();
-            if round % 3 == 0
-                && let Some(w) = p.layer_send()
-            {
-                ops.push(Op::DirectWaits(w, Why::Send));
+            let shapes: [(&[(std::ops::Range<usize>, Engine)], Shape); 9] = [
+                (&[(0..1, D), (1..2, C)], Shape { textures: &t, ..shape(0, TITLE_COMPUTE) }),
+                (&[(0..1, D)], Shape { textures: &t, ..shape(0, TITLE_DIRECT) }),
+                (&[(0..1, C), (1..2, D)], Shape { layer: true, ..shape(0, TITLE_COMPUTE) }),
+                (&[(0..1, C)], shape(0, TITLE_COMPUTE)),
+                (&[(0..1, D)], shape(0, None)),
+                (&[(0..2, C)], Shape { textures: &t, ..shape(0, TITLE_COMPUTE) }),
+                (&[(0..1, D), (1..2, C)], Shape { textures: &t, side: SIDE_FIRST, ..shape(0, TITLE_COMPUTE) }),
+                (&[(0..1, D), (1..2, C), (2..3, D), (3..4, C)], Shape { side: &[true, false, true, false], ..shape(0, TITLE_COMPUTE) }),
+                (&[(0..1, D), (1..2, C), (2..3, D)], Shape { textures: &t, ..card(0, TITLE_DIRECT) }),
+            ];
+            for round in 0..60u64 {
+                let (calls, s) = shapes[(round * 7 % 9) as usize];
+                let number = round + 1;
+                let passed = match round % 5 {
+                    4 => flights(&[round]),
+                    2 => Passed { flights: Vec::new(), through: round },
+                    _ => Passed::default(),
+                };
+                let mut ops = Vec::new();
+                let kind = if round % 2 == 0 { SendKind::CardSync } else { SendKind::Other };
+                if round % 3 == 0
+                    && let Some((w, why)) = p.layer_send_as(kind, round / 4)
+                {
+                    ops.push(Op::DirectWaits(w, why));
+                }
+                if round % 3 == 0 && kind == SendKind::CardSync && narrow.layer {
+                    ops.push(Op::Mark(p.sync_sent()));
+                }
+                ops.extend(p.plan(calls, number, &Shape { number, ..s }, round / 4, &passed).ops);
+                check(&ops);
             }
-            ops.extend(p.plan(calls, number, &Shape { number, ..s }, 0, &passed).ops);
-            check(&ops);
         }
+    }
+
+    // The narrower waits (`DARNER_Q2_NARROW`).
+
+    const BOTH: Narrow = Narrow { prelude: true, layer: true };
+    const PRELUDE: Narrow = Narrow { prelude: true, layer: false };
+    const LAYER: Narrow = Narrow { prelude: false, layer: true };
+    const SIDE_FIRST: &[bool] = &[true, false];
+
+    /// A submission whose only work of the layer's own is card copies.
+    fn card(number: u64, title: Option<u32>) -> Shape<'static> {
+        Shape { layer: true, kinds: K_CARD, ..shape(number, title) }
+    }
+
+    #[test]
+    fn the_narrowing_is_read() {
+        assert_eq!(parse_narrow(None), Narrow::default());
+        assert_eq!(parse_narrow(Some("prelude")), PRELUDE);
+        assert_eq!(parse_narrow(Some(" layer , prelude")), BOTH);
+        assert_eq!(parse_narrow(Some("all")), BOTH);
+        assert_eq!(parse_narrow(Some("nonsense")), Narrow::default());
+        assert!(states_alone(PRE_STATES) && states_alone(PRE_STATES | PRE_LEGAL));
+        assert!(!states_alone(0) && !states_alone(PRE_STATES | PRE_UPLOADS) && !states_alone(PRE_TWINS));
+        assert_eq!(kinds_of(super::super::compute_queue::KEPT_CARD | super::super::compute_queue::KEPT_BACKS), K_CARD);
+    }
+
+    /// I1': a prelude of states alone heading a compute part runs on the
+    /// side queue, which waits for the direct flight that names its texture;
+    /// the compute part waits for the side queue, not for everything on the
+    /// direct queue.
+    #[test]
+    fn a_prelude_of_states_alone_runs_on_the_side_queue() {
+        let t = [0x10usize];
+        let calls = [(0..1, D), (1..2, C)];
+        let mut p = Planner::new(PRELUDE);
+        let a = one(&mut p, D, 1, Shape { textures: &t, ..shape(1, TITLE_DIRECT) }, 0);
+        one(&mut p, D, 2, shape(2, TITLE_DIRECT), 0);
+        let s = p.plan(&calls, 3, &Shape { textures: &t, side: SIDE_FIRST, ..shape(3, TITLE_COMPUTE) }, 0, &Passed::default());
+        assert_eq!(
+            s.ops,
+            vec![
+                Op::SideWaitsHost(a.end.value, Why::Texture),
+                Op::RunSide(0..1),
+                Op::SignalSide(1),
+                Op::ComputeWaitsSide(1, Why::Side),
+                Op::Run(1..2, C),
+                Op::SignalCompute(1),
+                Op::SignalHost(3),
+            ]
+        );
+        assert_eq!(s.end.engine, C);
+        assert_eq!(s.parts, vec![Part { engine: C, at: 1, behind: 1 }], "behind direct part 1, not 2");
+        assert_eq!(p.counts[N_SIDE_LEAD], 1);
+        // Behind it: the compute queue needs no wait for value 1 again.
+        let b = one(&mut p, C, 4, Shape { textures: &t, ..shape(4, TITLE_COMPUTE) }, 0);
+        assert!(waits(&b).is_empty());
+        // Without the switch: on the direct queue, the compute part behind all of it.
+        let mut q = Planner::default();
+        one(&mut q, D, 1, Shape { textures: &t, ..shape(1, TITLE_DIRECT) }, 0);
+        one(&mut q, D, 2, shape(2, TITLE_DIRECT), 0);
+        let s = q.plan(&calls, 3, &Shape { textures: &t, side: SIDE_FIRST, ..shape(3, TITLE_COMPUTE) }, 0, &Passed::default());
+        assert_eq!(waits(&s), vec![Op::ComputeWaitsMark(1, Why::Part)]);
+        assert_eq!(s.parts[1], Part { engine: C, at: 1, behind: 3 });
+    }
+
+    /// I1': the prelude stays on the direct queue where something asks the
+    /// compute part to wait for all of it: work of the layer's own there
+    /// since, of its own, a submission of ours, a part before it on the
+    /// direct queue.
+    #[test]
+    fn a_prelude_stays_on_the_direct_queue_behind_layer_work() {
+        let calls = [(0..1, D), (1..2, C)];
+        let ran_side = |p: &Planned| p.ops.iter().any(|op| matches!(op, Op::RunSide(_)));
+        let mut p = Planner::new(PRELUDE);
+        p.layer_send();
+        let a = p.plan(&calls, 1, &Shape { side: SIDE_FIRST, ..shape(1, TITLE_COMPUTE) }, 0, &Passed::default());
+        assert!(!ran_side(&a));
+        let b = p.plan(&calls, 2, &Shape { side: SIDE_FIRST, ..card(2, TITLE_COMPUTE) }, 0, &Passed::default());
+        assert!(!ran_side(&b), "work of its own");
+        let c = p.plan(&calls, 3, &Shape { side: SIDE_FIRST, ..shape(3, None) }, 0, &Passed::default());
+        assert!(!ran_side(&c), "ours");
+        one(&mut p, C, 4, shape(4, TITLE_COMPUTE), 0);
+        let d = p.plan(
+            &[(0..1, D), (1..2, C), (2..3, D), (3..4, C)],
+            5,
+            &Shape { side: &[false, false, true, false], ..shape(5, TITLE_COMPUTE) },
+            0,
+            &Passed::default(),
+        );
+        assert!(!ran_side(&d), "behind a direct part of its own");
+        let e = p.plan(&calls, 6, &Shape { side: SIDE_FIRST, ..shape(6, TITLE_COMPUTE) }, 0, &Passed::default());
+        assert!(ran_side(&e), "with nothing in the way");
+    }
+
+    /// I1': a prelude between two compute parts of a submission waits for
+    /// the part before it.
+    #[test]
+    fn a_prelude_between_compute_parts_waits_for_the_one_before() {
+        let mut p = Planner::new(PRELUDE);
+        let s = p.plan(
+            &[(0..1, D), (1..2, C), (2..3, D), (3..4, C)],
+            1,
+            &Shape { side: &[true, false, true, false], ..shape(1, TITLE_COMPUTE) },
+            0,
+            &Passed::default(),
+        );
+        assert_eq!(
+            s.ops,
+            vec![
+                Op::RunSide(0..1),
+                Op::SignalSide(1),
+                Op::ComputeWaitsSide(1, Why::Side),
+                Op::Run(1..2, C),
+                Op::SignalCompute(1),
+                Op::SideWaitsCompute(1, Why::Part),
+                Op::RunSide(2..3),
+                Op::SignalSide(2),
+                Op::ComputeWaitsSide(2, Why::Side),
+                Op::Run(3..4, C),
+                Op::SignalCompute(2),
+                Op::SignalHost(1),
+            ]
+        );
+        assert_eq!(p.counts[N_SIDE_RUNS], 2);
+    }
+
+    /// I3': a direct submission whose only work of the layer's own is card
+    /// copies waits for the latest compute flight with work of the layer's
+    /// own not landed, not for one without; any other work waits for all.
+    #[test]
+    fn card_copies_wait_only_for_compute_flights_with_layer_work() {
+        let mut p = Planner::new(LAYER);
+        one(&mut p, C, 1, shape(1, TITLE_COMPUTE), 0);
+        let b = one(&mut p, D, 2, card(2, TITLE_DIRECT), 0);
+        assert!(waits(&b).is_empty() && b.narrowed);
+        assert_eq!((p.counts[N_DIRECT_NARROWED], p.counts[N_DIRECT_SKIPPED]), (1, 1));
+        // A compute submission with card copies waits for all of the direct queue (its own rule).
+        let x = one(&mut p, C, 3, card(3, TITLE_COMPUTE), 0);
+        assert_eq!(waits(&x), vec![Op::ComputeWaitsMark(1, Why::Layer)]);
+        let y = one(&mut p, D, 4, card(4, TITLE_DIRECT), 0);
+        assert_eq!(waits(&y), vec![Op::DirectWaits(x.end.value, Why::Layer)]);
+        // A compute part with no layer work after it: no wait.
+        let z = one(&mut p, C, 5, shape(5, TITLE_COMPUTE), 0);
+        assert!(waits(&z).is_empty());
+        assert_eq!(p.counts[N_COMPUTE_NARROWED], 1);
+        // Landed: nothing.
+        let w = one(&mut p, D, 6, card(6, TITLE_DIRECT), 3);
+        assert!(waits(&w).is_empty());
+        // Uploads as well: everything.
+        let u = one(&mut p, D, 7, Shape { layer: true, kinds: K_CARD | K_UPLOADS, ..shape(7, TITLE_DIRECT) }, 3);
+        assert_eq!(waits(&u), vec![Op::DirectWaits(z.end.value, Why::Layer)]);
+        assert!(!u.narrowed);
+        let v = one(&mut p, C, 8, shape(8, TITLE_COMPUTE), 3);
+        assert_eq!(waits(&v), vec![Op::ComputeWaitsMark(2, Why::Layer)]);
+        // Without the switch the first one waits for all.
+        let mut q = Planner::default();
+        let a = one(&mut q, C, 1, shape(1, TITLE_COMPUTE), 0);
+        let b = one(&mut q, D, 2, card(2, TITLE_DIRECT), 0);
+        assert_eq!(waits(&b), vec![Op::DirectWaits(a.end.value, Why::Layer)]);
+    }
+
+    /// I3': a card sync waits for the latest compute flight with work of
+    /// the layer's own; the next compute part waits for the mark behind the
+    /// sync, not for what the direct queue was given after it.
+    #[test]
+    fn card_syncs_and_their_marks() {
+        let mut p = Planner::new(LAYER);
+        one(&mut p, C, 1, shape(1, TITLE_COMPUTE), 0);
+        assert_eq!(p.layer_send_as(SendKind::CardSync, 0), None, "no compute flight with layer work");
+        assert_eq!((p.counts[N_SYNC_NARROWED], p.counts[N_SYNC_SKIPPED]), (1, 1));
+        let m = p.sync_sent();
+        one(&mut p, D, 2, shape(2, TITLE_DIRECT), 0);
+        let b = one(&mut p, C, 3, shape(3, TITLE_COMPUTE), 0);
+        assert_eq!(waits(&b), vec![Op::ComputeWaitsMark(m, Why::Sync)]);
+        assert_eq!(b.parts[0].behind, 0, "not behind direct submission 2");
+        // Other sends: everything, both ways.
+        assert_eq!(p.layer_send_as(SendKind::Other, 0), Some((b.end.value, Why::Send)));
+        let c = one(&mut p, C, 4, shape(4, TITLE_COMPUTE), 0);
+        assert_eq!(waits(&c), vec![Op::ComputeWaitsMark(m + 1, Why::Layer)]);
+        // A compute flight with layer work: the sync waits for it.
+        let d = one(&mut p, C, 5, card(5, TITLE_COMPUTE), 0);
+        assert_eq!(p.layer_send_as(SendKind::CardSync, 0), Some((d.end.value, Why::Sync)));
+        // Without the switch a card sync is any send.
+        let mut q = Planner::default();
+        let e = one(&mut q, C, 1, shape(1, TITLE_COMPUTE), 0);
+        assert_eq!(q.layer_send_as(SendKind::CardSync, 0), Some((e.end.value, Why::Send)));
+        let f = one(&mut q, C, 2, shape(2, TITLE_COMPUTE), 0);
+        assert_eq!(waits(&f), vec![Op::ComputeWaitsMark(1, Why::Layer)]);
+    }
+
+    /// I1' with I3': a prelude on the side queue after a card sync: the side
+    /// queue waits for the sync's mark.
+    #[test]
+    fn the_side_queue_waits_for_a_card_syncs_mark() {
+        let mut p = Planner::new(BOTH);
+        p.layer_send_as(SendKind::CardSync, 0);
+        let m = p.sync_sent();
+        one(&mut p, D, 1, shape(1, TITLE_DIRECT), 0);
+        let s = p.plan(&[(0..1, D), (1..2, C)], 2, &Shape { side: SIDE_FIRST, ..shape(2, TITLE_COMPUTE) }, 0, &Passed::default());
+        assert_eq!(waits(&s), vec![Op::SideWaitsMark(m, Why::Sync), Op::ComputeWaitsSide(1, Why::Side)]);
+        assert_eq!(s.parts, vec![Part { engine: C, at: 1, behind: 0 }]);
+    }
+
+    /// `=check` with I3': a narrowed submission that may run beside card
+    /// work on the compute queue is counted.
+    #[test]
+    fn the_check_counts_narrowed_card_copies_beside_card_work() {
+        let writes = Arc::new(Touches { textures: vec![], writes: vec![(0, 16)], reads: vec![], picked: false, names: String::new() });
+        let none = Arc::new(Touches { textures: vec![], writes: vec![], reads: vec![], picked: false, names: String::new() });
+        let mut p = Planner::new(LAYER);
+        let mut check = Check::default();
+        let a = one(&mut p, C, 1, card(1, TITLE_COMPUTE), 0);
+        check.add(Seen { number: 1, value: 1, parts: a.parts, touches: writes.clone(), narrowed: false, layer: true }, 0);
+        let b = one(&mut p, D, 2, card(2, TITLE_DIRECT), 0);
+        check.add(Seen { number: 2, value: 2, parts: b.parts, touches: none.clone(), narrowed: b.narrowed, layer: true }, 0);
+        assert_eq!(check.counts[4], 0, "ordered behind 1");
+        // One that left the wait out is counted.
+        let forged = vec![Part { engine: D, at: 9, behind: 0 }];
+        check.add(Seen { number: 3, value: 3, parts: forged, touches: none, narrowed: true, layer: true }, 0);
+        assert_eq!(check.counts[4], 1);
     }
 
     /// The check: flights whose parts no wait orders, and what they share.
@@ -2144,7 +3213,7 @@ mod tests {
         let mut check = Check::default();
         let mut add = |p: &mut Planner, number, engine, t: Arc<Touches>, s: Shape| {
             let planned = one(p, engine, number, Shape { number, ..s }, 0);
-            check.add(Seen { number, value: number, parts: planned.parts, touches: t }, 0);
+            check.add(Seen { number, value: number, parts: planned.parts, touches: t, narrowed: planned.narrowed, layer: s.layer }, 0);
         };
         // Compute 1 writes 0x100..0x200; direct 2 reads 0x180..0x190 with no wait between them.
         add(&mut p, 1, C, touches(vec![], vec![(0x100, 0x200)], vec![]), shape(1, TITLE_COMPUTE));

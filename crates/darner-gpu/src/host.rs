@@ -3506,6 +3506,9 @@ struct PreludePlan {
     card: Option<(ID3D12Resource, Vec<card_copy::CardCopy>)>,
     /// Whether the copies first wait for shader writes of lists ahead.
     card_wait: bool,
+    /// Every barrier of `barriers` names states a compute list may name
+    /// before and after (`q2::compute_legal`; with nothing but barriers).
+    legal: bool,
 }
 
 struct PreludeJob {
@@ -3699,6 +3702,34 @@ impl PreludePlan {
     /// Whether it holds all of what it records ([`prelude_send`]).
     fn whole(&self) -> bool {
         self.uploads.is_empty() && self.detiles.is_empty() && self.card.is_none()
+    }
+
+    /// What it records, as `q2::PRE_` bits (`DARNER_ASYNC_QUEUE=1`).
+    fn q2_kind(&self) -> u8 {
+        let mut kind = 0;
+        if !self.barriers.is_empty() {
+            kind |= q2::PRE_STATES;
+            if self.legal {
+                kind |= q2::PRE_LEGAL;
+            }
+        }
+        if !self.syncs.is_empty() {
+            kind |= q2::PRE_TWINS;
+        }
+        if !self.uploads.is_empty() {
+            kind |= q2::PRE_UPLOADS;
+        }
+        if !self.detiles.is_empty() {
+            kind |= q2::PRE_DETILES;
+        }
+        if self.card.is_some() {
+            kind |= q2::PRE_COPIES;
+        }
+        if !self.aliasing.is_empty() || !self.to_copy.is_empty() || !self.activations.is_empty() || !self.ahead_activations.is_empty()
+        {
+            kind |= q2::PRE_OTHER;
+        }
+        kind
     }
 }
 
@@ -10714,7 +10745,14 @@ impl Host {
                     for (shadow, plan) in &pages {
                         shadow.pages_map(&self.queue, &self.device, plan);
                     }
-                    let _cq = crate::host::compute_queue::to_queue(&self.queue);
+                    // (`DARNER_Q2_NARROW=layer`: a send of the copies' bytes
+                    // alone, on this queue, is ordered as such: `q2::SendKind`.)
+                    let plain_sync = fed_run.is_none() && upload_slot.is_none() && pages.is_empty() && looks.is_none();
+                    let _cq = if plain_sync {
+                        crate::host::compute_queue::to_queue_sync(&self.queue)
+                    } else {
+                        crate::host::compute_queue::to_queue(&self.queue)
+                    };
                     // (The long runs are in the memory: `own.copied()` above.)
                     if let Some(run) = fed_run.take() {
                         run.send(&self.queue);
@@ -13284,6 +13322,20 @@ impl Host {
             submit_detail::list_phase(Phase::Preludes, started, refreshed, batch.detail_refresh_ns);
             card_wait |= list.card_written_any();
         }
+        // `DARNER_ASYNC_QUEUE=1`: each run's list and what its prelude records
+        // (`q2::Ask`), before the preludes are recorded or left.
+        let q2_leads: Vec<(usize, u8)> = if late && q2::overlap() {
+            runs.iter()
+                .enumerate()
+                .map(|(i, run)| {
+                    let raw = run.list.cast::<ID3D12CommandList>().map_or(0, |l| l.as_raw() as usize);
+                    let kind = pending_preludes.iter().find(|(r, _)| *r == i).map_or(0, |(_, job)| job.plan.q2_kind());
+                    (raw, kind)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let prelude_started = detail.then(Instant::now);
         // Those of states alone may be left to the sender ([`prelude_send`]); with
         // `DARNER_ASYNC_PRELUDES` all are recorded beside instead.
@@ -13490,7 +13542,7 @@ impl Host {
         let compute_ask = (late && compute_queue::on()).then(|| compute_queue::Ask::new(two_queues::title(), kept(), runs));
         let q2_ask = (late && q2::overlap()).then(|| {
             let touches = q2::checking().then(|| q2::Touches::of(runs, &declared));
-            q2::Ask::new(this_submission, compute_queue::Ask::new(two_queues::title(), kept(), runs), touches)
+            q2::Ask::new(this_submission, compute_queue::Ask::new(two_queues::title(), kept(), runs), touches, q2_leads)
         });
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
@@ -15692,13 +15744,19 @@ impl HostList {
         let mut to_copy = Vec::new();
         let mut barriers = Vec::new();
         let mut aliasing = Vec::new();
+        // (Whether a compute list could record these barriers, for the
+        // second host queue's counts.)
+        let mut legal = true;
         if syncs.is_empty() && uploads.is_empty() {
             barriers.extend(states.values().filter_map(|(first, last, copy)| {
                 let real = copy.state.swap(*last, Ordering::Relaxed);
-                (real != *first)
-                    .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
+                (real != *first).then(|| {
+                    legal &= q2::compute_legal(real) && q2::compute_legal(*first);
+                    transition(&copy.texture, host_state(real), host_state(*first))
+                })
             }));
         } else {
+            legal = false;
             let mut copying: ByCopy<u32> = ByCopy::default();
             for (depth, twin, colour) in &syncs {
                 let (from, to) = if *colour {
@@ -15801,6 +15859,7 @@ impl HostList {
             submission,
             card_wait: (card_wait || self.card_copied_written()) && card.is_some(),
             card,
+            legal,
         })
     }
 

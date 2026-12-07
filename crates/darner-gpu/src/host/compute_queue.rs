@@ -272,7 +272,7 @@ static ACTIVE: AtomicU64 = AtomicU64::new(0);
 /// compute queue first).
 pub(crate) struct Sending {
     counted: bool,
-    _order: Option<std::sync::MutexGuard<'static, ()>>,
+    _order: Option<super::q2::Order>,
 }
 
 impl Drop for Sending {
@@ -291,8 +291,26 @@ impl Drop for Sending {
 /// until no such call is half done, so none lands behind its mark unseen.
 #[inline]
 #[must_use]
+#[track_caller]
 pub(crate) fn to_queue(queue: &ID3D12CommandQueue) -> Option<Sending> {
-    if let Some(order) = super::q2::order_for(queue) {
+    to_queue_as(queue, super::q2::SendKind::Other)
+}
+
+/// [`to_queue`] for the list that brings copies in the card's memory up to
+/// date with their CPU sides and hashes the pieces sent, alone
+/// (`super::q2::SendKind::CardSync`, which `DARNER_Q2_NARROW=layer` orders
+/// apart; as [`to_queue`] otherwise).
+#[inline]
+#[must_use]
+#[track_caller]
+pub(crate) fn to_queue_sync(queue: &ID3D12CommandQueue) -> Option<Sending> {
+    to_queue_as(queue, super::q2::SendKind::CardSync)
+}
+
+#[inline]
+#[track_caller]
+fn to_queue_as(queue: &ID3D12CommandQueue, kind: super::q2::SendKind) -> Option<Sending> {
+    if let Some(order) = super::q2::order_for(queue, kind) {
         return Some(Sending { counted: false, _order: Some(order) });
     }
     let q = queues()?;
