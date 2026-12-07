@@ -262,8 +262,9 @@ pub(super) struct Callback {
     /// traversal blocks.
     pub prebound_lanes: Vec<(Value, PreboundLane)>,
     /// `Atom::Phi(id)` mask-PHI values defined in `L \ callback` that must be
-    /// pre-bound to `true` inside the callback.
-    pub prebound_mask_phis: Vec<Value>,
+    /// pre-bound inside the callback, with their value there (`true` unless
+    /// the body's entry condition fixes it).
+    pub prebound_mask_phis: Vec<(Value, bool)>,
     /// Implicit old-dst VGPR reads on guarded instructions inside the callback
     /// whose defining sites are in `L \ callback` (bound to 0 so `Lower::write`
     /// never sees a missing value).
@@ -1298,6 +1299,14 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
             .collect();
     });
     #[cfg(test)]
+    TEST_BODIES.set(plan.query_list.iter().filter_map(|q| q.callback.as_ref()).fold([0; 2], |[m, c], cb| {
+        match cb.commit_decision {
+            CommitDecision::Mask { .. } => [m + 1, c + 1],
+            CommitDecision::Always => [m, c + 1],
+            CommitDecision::Never => [m, c],
+        }
+    }));
+    #[cfg(test)]
     {
         let rooted = |q: usize| matches!(plan.query_list[q].tlas, TlasSource::RootTable { .. });
         let vertices = plan.attr_loads.values().filter(|a| matches!(a.kind, AttrKind::SynthTriVertex(_)));
@@ -1319,6 +1328,13 @@ thread_local! {
     /// root view (`DARNER_HW_RT_POSITIONS=1` reads those from the pool).
     pub(in crate::emit) static TEST_TRI_VERTICES: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// This thread's last [`analyze`]: the lifted queries' bodies whose commit
+    /// is a lane mask, and those that commit at all (a mask, or always).
+    pub(in crate::emit) static TEST_BODIES: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
 }
 
 #[cfg(test)]
@@ -1401,6 +1417,36 @@ pub(in crate::emit) fn test_ptr_copies(p: &Program) -> Vec<bool> {
     let blocks: HashSet<usize> = (0..p.blocks.len()).collect();
     let set = expand_ptr_vals(&ir, &st, &HashSet::from([moves[0]]), &blocks);
     moves.iter().map(|v| set.contains(v)).collect()
+}
+
+/// Tests: for the block of `p`'s last `v_mov_b32` (a body), the compares
+/// before it that its entry condition fixes ([`forced_atoms`]), by name and
+/// value; and whether the last `s_and_b32` of `p` (the commit's mask) is a
+/// constant ([`constant_under`]) with those compares bound so (`by_entry`), or
+/// all bound true (as the opcode rule bound the 32-bit walk's).
+#[cfg(test)]
+pub(in crate::emit) fn test_body_bits(p: &Program, by_entry: bool) -> (Vec<(&'static str, bool)>, Option<bool>) {
+    let ir = IrIndex::build(p);
+    let st = crate::structure::structure(p).expect("structure");
+    let body = (0..p.blocks.len()).rev().find(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "v_mov_b32")).expect("a body");
+    let cmps: Vec<Value> = (0..body)
+        .flat_map(|b| &p.blocks[b].insts)
+        .filter(|i| i.name().starts_with("v_cmp"))
+        .filter_map(primary_write)
+        .collect();
+    let of: HashSet<Atom> = cmps.iter().map(|&v| Atom::Lane(v)).collect();
+    let fixed = forced_atoms(&st.bools, st.reach[body], &of);
+    let name = |v: Value| ir.inst(ir.def_inst[&v]).name();
+    let mut out: Vec<(&'static str, bool)> =
+        cmps.iter().filter_map(|&v| fixed.get(&Atom::Lane(v)).map(|&t| (name(v), t))).collect();
+    out.sort_unstable();
+    let lanes: Vec<(Value, PreboundLane)> = cmps
+        .iter()
+        .map(|&v| (v, PreboundLane::Const(if by_entry { fixed.get(&Atom::Lane(v)).copied().unwrap_or(true) } else { true })))
+        .collect();
+    let mask = p.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.name() == "s_and_b32").filter_map(primary_write).last();
+    let constant = constant_under(&st.bools, st.masks[&mask.expect("a mask")], &lanes, &[]);
+    (out, constant)
 }
 
 struct SurvivingMeta {
@@ -3794,7 +3840,7 @@ fn find_triangle_hit_info(
                         && (!cb_block_set.contains(&pb)
                             || matches!(cb_kind, CallbackKind::Inline { .. }))
                     {
-                        prebound_mask_phis.push(id);
+                        prebound_mask_phis.push((id, true));
                     }
                 }
                 _ => {}
@@ -3851,6 +3897,45 @@ fn find_triangle_hit_info(
         && let Some(&b) = st.masks.get(&mask_val)
     {
         collect_bool_atoms(b);
+    }
+    // The walk's lane bits as they are at a candidate (`DARNER_HW_RT_LIFT_FIXES`):
+    // a lane runs the body only where the body's entry condition holds, so a
+    // bit that condition fixes has that value in every lane of the body (the
+    // 32-bit walk's "at a box node" is false there, not true as the opcode
+    // rule took it, which made every commit of its bodies false).
+    if super::super::hw_rt_lift_fixes() {
+        let entry = match &cb_kind {
+            CallbackKind::Blocks { blocks, .. } => (blocks[0], 0),
+            CallbackKind::Inline { block, start, .. } => (*block, *start),
+        };
+        let of: HashSet<Atom> = prebound_lanes
+            .iter()
+            .map(|&(lv, _)| Atom::Lane(lv))
+            .chain(prebound_mask_phis.iter().map(|&(id, _)| Atom::Phi(id)))
+            .collect();
+        let mut fixed = forced_atoms(&st.bools, st.reach[entry.0], &of);
+        if let Some(g) = st.guards[entry.0][entry.1] {
+            fixed.extend(forced_atoms(&st.bools, g, &of));
+        }
+        for (lv, val) in &mut prebound_lanes {
+            if let Some(&truth) = fixed.get(&Atom::Lane(*lv)) {
+                *val = PreboundLane::Const(truth);
+            }
+        }
+        for (id, truth) in &mut prebound_mask_phis {
+            if let Some(&t) = fixed.get(&Atom::Phi(*id)) {
+                *truth = t;
+            }
+        }
+        // A commit that no candidate can reach (or every one does, whatever
+        // the body computes) says the bits are bound wrong: refused, never
+        // emitted as a body that commits nothing.
+        if let CommitDecision::Mask { mask_val, .. } = commit_decision
+            && let Some(&b) = st.masks.get(&mask_val)
+            && let Some(k) = constant_under(&st.bools, b, &prebound_lanes, &prebound_mask_phis)
+        {
+            return Err(format!("non-opaque body's commit condition is constant {k} at a candidate"));
+        }
     }
 
     // Collect implicit old-dst VGPR reads on guarded instructions inside the callback
@@ -4078,6 +4163,82 @@ fn eval_pre_callback_lane_bit(
         }
         // Default: active lane guard -> true.
         _ => PreboundLane::Const(true),
+    }
+}
+
+/// The atoms of `of` that hold one way in every lane where `b` holds: on
+/// every path of `b`'s decision diagram to true each is tested with that
+/// answer (a path that does not test one leaves it free). Each variable is
+/// tested once on a path, so the paths through a node's two sides differ in
+/// it alone: what both sides fix is what the node fixes.
+fn forced_atoms(bools: &crate::structure::Bools, b: Bool, of: &HashSet<Atom>) -> HashMap<Atom, bool> {
+    // Per node: `None` where no lane gets to true.
+    let mut memo: HashMap<Bool, Option<HashMap<Atom, bool>>> = HashMap::new();
+    let mut work = vec![(b, false)];
+    while let Some((n, ready)) = work.pop() {
+        if memo.contains_key(&n) {
+            continue;
+        }
+        let Some((atom, lo, hi)) = bools.node(n) else {
+            memo.insert(n, (n == Bool::TRUE).then(HashMap::new));
+            continue;
+        };
+        if !ready {
+            work.push((n, true));
+            work.extend([lo, hi].into_iter().filter(|c| !memo.contains_key(c)).map(|c| (c, false)));
+            continue;
+        }
+        let side = |c: Bool, truth: bool| {
+            memo[&c].clone().map(|mut m| {
+                if of.contains(&atom) {
+                    m.insert(atom, truth);
+                }
+                m
+            })
+        };
+        let fixed = match (side(lo, false), side(hi, true)) {
+            (None, x) | (x, None) => x,
+            (Some(l), Some(h)) => Some(l.into_iter().filter(|(a, t)| h.get(a) == Some(t)).collect()),
+        };
+        memo.insert(n, fixed);
+    }
+    memo.remove(&b).flatten().unwrap_or_default()
+}
+
+/// `b` with the walk's lane bits bound as the body binds them: `Some(k)` when
+/// it is then the constant `k` whatever the rest (the body's own bits, the
+/// candidate's facing) is. On an ordered diagram each path is one consistent
+/// choice, so the answer is which ends the bound paths reach.
+fn constant_under(
+    bools: &crate::structure::Bools,
+    b: Bool,
+    lanes: &[(Value, PreboundLane)],
+    phis: &[(Value, bool)],
+) -> Option<bool> {
+    let bound = |a: Atom| match a {
+        Atom::Lane(v) => lanes.iter().find(|l| l.0 == v).and_then(|l| match l.1 {
+            PreboundLane::Const(t) => Some(t),
+            PreboundLane::CandFrontFace => None,
+        }),
+        Atom::Phi(v) => phis.iter().find(|p| p.0 == v).map(|p| p.1),
+        _ => None,
+    };
+    let (mut ends, mut seen, mut work) = ([false; 2], HashSet::new(), vec![b]);
+    while let Some(n) = work.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        match bools.node(n) {
+            None => ends[usize::from(n == Bool::TRUE)] = true,
+            Some((a, lo, hi)) => match bound(a) {
+                Some(t) => work.push(if t { hi } else { lo }),
+                None => work.extend([lo, hi]),
+            },
+        }
+    }
+    match ends {
+        [true, true] => None,
+        [_, t] => Some(t),
     }
 }
 
@@ -7875,8 +8036,8 @@ impl<'a> Lower<'a> {
                 };
                 self.lane_bits.insert(lv, bit);
             }
-            for &pid in &cb.prebound_mask_phis {
-                self.mask_phis.insert(pid, self.s.m.bool(true));
+            for &(pid, truth) in &cb.prebound_mask_phis {
+                self.mask_phis.insert(pid, self.s.m.bool(truth));
             }
             for &old_v in &cb.dead_old_dsts {
                 self.vals.entry(old_v).or_insert(Val::I32(zero));

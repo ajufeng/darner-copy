@@ -509,6 +509,16 @@ impl Module {
         self.funcs.iter().map(effect).collect()
     }
 
+    /// Tests: the calls of `dx.op.<name>` in the blocks reached from the entry.
+    #[cfg(test)]
+    pub(crate) fn calls_reached(&self, name: &str) -> usize {
+        let reached = self.reached();
+        let full = format!("dx.op.{name}");
+        let call = |i: u32| matches!(&self.insts[i as usize].op, Op::Call(f, _) if self.funcs[*f as usize].name == full);
+        let reached = self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]);
+        reached.map(|(_, blk)| blk.body.iter().filter(|&&i| call(i)).count()).sum()
+    }
+
     /// The blocks reached from the entry.
     pub(super) fn reached(&self) -> Vec<bool> {
         let mut seen = vec![false; self.blocks.len()];

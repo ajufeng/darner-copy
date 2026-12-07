@@ -435,6 +435,28 @@ pub fn hw_rt_cap() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT_CAP").is_some_and(|v| v == "1"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_lift_fixes`], for its thread only.
+    pub(crate) static TEST_HW_RT_LIFT_FIXES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DARNER_HW_RT_LIFT_FIXES` (on unless `0`): with [`hw_rt`], the corrections
+/// of the lifted queries an offline comparison with the console code found
+/// (`lower/rayquery.rs`): the walk's lane bits a non-opaque body reads bound
+/// by their meaning at a candidate (what the body's entry condition fixes), so
+/// the 32-bit walk's bodies commit where the console does (and a body whose
+/// commit would be constant is refused). `=0` emits the queries as before.
+/// Part of the translation: the shader cache keys on it.
+pub fn hw_rt_lift_fixes() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_LIFT_FIXES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("DARNER_HW_RT_LIFT_FIXES").is_some_and(|v| v == "0"))
+}
+
 /// `DARNER_HW_RT_FORM` (`auto`, the default; `folded`: as before): with
 /// [`hw_rt`], a console wave64 compute program that the ladder folds for a
 /// 32-lane host ([`crate::fold`]) and one of whose structure walks the

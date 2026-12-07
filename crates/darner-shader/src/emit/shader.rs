@@ -13,6 +13,14 @@ thread_local! {
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The last shader this thread finished: its calls that commit a
+    /// non-opaque candidate and that trace a ray, in the blocks the clean-up
+    /// left reachable (`lower/rayquery.rs`'s tests).
+    pub(crate) static RQ_CALLS_LEFT: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
 /// Where immediate samplers are bound: `s<n>` in this space.
@@ -984,6 +992,11 @@ impl Shader {
                 }
             }
         }
+        #[cfg(test)]
+        RQ_CALLS_LEFT.set([
+            self.m.calls_reached("rayQuery_CommitNonOpaqueTriangleHit"),
+            self.m.calls_reached("rayQuery_TraceRayInline"),
+        ]);
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
         // picked from the heap (VIctory a1a2077a).

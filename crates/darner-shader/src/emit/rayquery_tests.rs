@@ -19,7 +19,7 @@
 use super::bitcode::{Attr, Bin, Cast, Term, pred};
 use super::lower::rayquery;
 use super::intersect_tests::{WHOLE, native, program};
-use super::shader::{SLOT_HIT_ARRAYS, SLOT_HIT_POOL, SLOT_TLAS_BASE, Shader, rq_op};
+use super::shader::{RQ_CALLS_LEFT, SLOT_HIT_ARRAYS, SLOT_HIT_POOL, SLOT_TLAS_BASE, Shader, rq_op};
 use super::{HostShader, TEST_HW_RT, lower, validator};
 use crate::native::HwStage;
 use crate::{io, ir, resource, structure};
@@ -439,6 +439,38 @@ fn a_register_taken_over_for_another_value_is_no_copy_of_the_hit() {
     assert_eq!(rayquery::test_ptr_copies(&p), [true, true, false, true]);
 }
 
+/// D1 (`DARNER_HW_RT_LIFT_FIXES`): the 32-bit walk's shape around a body.
+/// "At a box node" (`v_cmp_eq_u32 4, v0`) takes lanes out (`s_andn2_b32
+/// exec`), a distance test (`v_cmp_lt_f32 v1, v2`) branches into the body,
+/// whose commit mask is its own test (`v_cmp_lt_f32 v4, v5`) under EXEC. The
+/// body's entry condition fixes "at a box node" false and the distance test
+/// true; bound so, the commit mask still depends on the body's test. Bound all
+/// true, as the opcode rule did, it is constant false: no commit.
+#[test]
+fn the_walks_lane_bits_in_a_body_are_what_its_entry_fixes_and_the_commit_stays_live() {
+    use crate::fold::{Asm, int, sgpr, vgpr};
+    const VCC: u8 = 106;
+    const EXEC: u8 = 126;
+    let mut a = Asm::default();
+    a.vop3("v_cmp_eq_u32", VCC, 0, &[int(4), vgpr(0)]);
+    a.sop2("s_andn2_b32", EXEC, sgpr(EXEC), sgpr(VCC));
+    a.vop3("v_cmp_lt_f32", 12, 0, &[vgpr(1), vgpr(2)]);
+    a.sop1("s_and_saveexec_b32", 14, sgpr(12));
+    a.sopp("s_cbranch_execz", 4);
+    a.vop3("v_cmp_lt_f32", 16, 0, &[vgpr(4), vgpr(5)]);
+    a.sop2("s_and_b32", 18, sgpr(EXEC), sgpr(16));
+    a.vop1("v_mov_b32", 3, int(1));
+    a.sop2("s_or_b32", EXEC, sgpr(EXEC), sgpr(14));
+    a.sopp("s_endpgm", 0);
+    let code: Vec<u8> = a.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&code, false, 8).expect("ir::build");
+    let (fixed, live) = rayquery::test_body_bits(&p, true);
+    assert_eq!(fixed, [("v_cmp_eq_u32", false), ("v_cmp_lt_f32", true)]);
+    assert_eq!(live, None, "the commit depends on the body's own test");
+    let (_, all_true) = rayquery::test_body_bits(&p, false);
+    assert_eq!(all_true, Some(false), "bound all true, the commit folds to false");
+}
+
 /// `cargo test -p darner-shader --features host rayquery_tests -- --ignored --nocapture`
 /// with `DARNER_KNOWN_SHADERS` the path of a local `known-shaders.bin`
 /// (`DARNER_KNOWN_SHADERS_ONLY=<hash>,...`: only the programs of those hashes).
@@ -461,6 +493,9 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
     // (Hit-triangle vertex loads, those on root structures, and programs that
     // read the pool with `DARNER_HW_RT_POSITIONS=1`.)
     let (mut vertex_programs, mut vertex_loads, mut rooted_loads, mut pool_programs) = (0, 0, 0, 0);
+    // (Lifted bodies: those deciding by a lane mask, those that commit, and
+    // the commits left in the final programs; the programs that lost one.)
+    let (mut bodies, mut lost) = ([0usize; 3], Vec::new());
     let mut pos = 0;
     while pos + 37 <= bytes.len() {
         let hash = &bytes[pos + 1..pos + 9];
@@ -490,8 +525,22 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
         }
         programs += 1;
         rayquery::TEST_TRI_VERTICES.set((0, 0));
+        rayquery::TEST_BODIES.set([0; 2]);
+        RQ_CALLS_LEFT.set([0; 2]);
         match super::translate(container) {
             Ok(mut hs) => {
+                // Every lifted body that commits keeps its commit in the
+                // final program (none folded away by bits bound wrong).
+                if hs.ray_queries.lifted() > 0 {
+                    let [mask, commit] = rayquery::TEST_BODIES.get();
+                    let [left, _] = RQ_CALLS_LEFT.get();
+                    bodies[0] += mask;
+                    bodies[1] += commit;
+                    bodies[2] += left.min(commit);
+                    if left < commit {
+                        lost.push(format!("{short} {left} of {commit}"));
+                    }
+                }
                 let (loads, rooted) = rayquery::TEST_TRI_VERTICES.get();
                 if loads > 0 {
                     vertex_programs += 1;
@@ -562,7 +611,12 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
     eprintln!(
         "hit-triangle vertices: programs {vertex_programs}, loads {vertex_loads}, on root structures {rooted_loads}; programs reading the pool (DARNER_HW_RT_POSITIONS=1) {pool_programs}"
     );
+    eprintln!(
+        "non-opaque bodies: by a lane mask {}, committing {}, with a live commit in the final program {}",
+        bodies[0], bodies[1], bodies[2]
+    );
     assert_eq!(invalid, 0, "every lifted program validates");
+    assert!(lost.is_empty(), "bodies whose commit the final program lost: {lost:?}");
 }
 
 /// `cargo test -p darner-shader --features host rayquery_tests -- --ignored`
