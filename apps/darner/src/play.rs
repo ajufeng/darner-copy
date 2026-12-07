@@ -208,6 +208,11 @@ const SETTINGS: &[(&str, &str)] = &[
     // flash; the legacy side did not. `DARNER_HW_RT_HOST=inplace` still picks it. Set here, not
     // in the translator's own default, so no shader is keyed anew.
     ("DARNER_HW_RT_HOST", "legacy"),
+    // The clamps charge a group whose records all fit the budget in one step (larpcity's
+    // "whole group fits"; the records come out the same): card -2.10 ms on the route at native
+    // 1440p, in every cycle of the in-run A/B (`card2-*`, 2026-12-07); no change at a
+    // standstill (`sab-clamp_fits`). `DARNER_CLAMP_FITS=0` restores the walk.
+    ("DARNER_CLAMP_FITS", "1"),
     // Pipelines the title makes are written down, for `darner warm`
     ("DARNER_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
