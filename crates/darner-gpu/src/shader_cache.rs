@@ -112,7 +112,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `DARNER_HDR_CLAMP=0`, `DARNER_SAMPLED_MARKS=1` or `DARNER_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 74] = [
+const KEYED: [&str; 75] = [
     "DARNER_QUAD_HELPERS",
     "DARNER_EXACT64",
     "DARNER_HWRT_MIN_T",
@@ -198,6 +198,8 @@ const KEYED: [&str; 74] = [
     "DARNER_FOLD_MOVREL",
     // (`CS_ShadowTileBalanceRTCost`'s tile loop bounded by its array, `emit/tile_balance.rs`)
     "DARNER_TILE_BALANCE_CLAMP",
+    // (the host's view metadata read once and out of loops, `emit/bitcode/opt.rs` `meta_hoist`)
+    "DARNER_META_HOIST",
 ];
 
 /// What identifies a translation beside its container: the translator
