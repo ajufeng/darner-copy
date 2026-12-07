@@ -453,9 +453,12 @@ thread_local! {
 /// walk that tests opacity never made opaque wholesale (refused if its test is
 /// not read); in a 32-bit walk's body, first-lane reads of what the candidate
 /// gives (uniform in the console's wave, at one instance) taken as the lane's
-/// own, and descriptors loaded at an offset so made picked per lane. `=0`
-/// emits the queries as before. Part of the translation: the shader cache
-/// keys on it.
+/// own, and descriptors loaded at an offset so made picked per lane; the ray
+/// guard (no query for a NaN ray or one whose t min, raised to 0, is not
+/// below its t max: the walk's entry values, a miss), and ACCEPT_FIRST where
+/// the console's opaque hit ends the walk wherever its block says so (and a
+/// body's commit ends it too). `=0` emits the queries as before. Part of the
+/// translation: the shader cache keys on it.
 pub fn hw_rt_lift_fixes() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_HW_RT_LIFT_FIXES.get() {

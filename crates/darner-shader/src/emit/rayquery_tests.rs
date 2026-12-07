@@ -541,6 +541,43 @@ fn first_lane_reads_of_the_candidate_in_a_body_are_the_lanes_own() {
     assert_eq!(loads, ["s_buffer_load_dword"], "the load at its offset alone");
 }
 
+/// D6 (`DARNER_HW_RT_LIFT_FIXES`): the ray guard. A ray is traced only with
+/// no NaN in its origin, direction or t min and with t min (raised to 0)
+/// below t max: with constant rays, the clean-up leaves the trace exactly
+/// where the guard holds.
+#[test]
+fn the_ray_guard_traces_no_nan_ray_and_no_empty_interval() {
+    let traced = |o: [f32; 3], d: [f32; 3], tmin: f32, tmax: f32| {
+        let mut s = Shader::new(false);
+        s.threads = Some([32, 1, 1]);
+        let entry = s.entry;
+        let tlas = s.root_tlas_handle(SLOT_TLAS_BASE);
+        let rq = s.allocate_ray_query(entry, 0);
+        let f = |s: &mut Shader, x: f32| s.m.f32(x.to_bits());
+        let o = o.map(|x| f(&mut s, x));
+        let d = d.map(|x| f(&mut s, x));
+        let (tmin, tmax) = (f(&mut s, tmin), f(&mut s, tmax));
+        let (from, ok) = rayquery::ray_guard(&mut s, entry, o, d, tmin, tmax);
+        let (trace, done) = (s.m.new_block(), s.m.new_block());
+        s.m.terminate(entry, Term::CondBr(ok, trace, done));
+        let (flags, mask) = (s.m.i32(0), s.m.i32(0xFF));
+        s.ray_query_trace_inline(trace, rq, tlas, flags, mask, o, from, d, tmax);
+        s.m.terminate(trace, Term::Br(done));
+        s.m.terminate(done, Term::Ret);
+        let _ = s.finish();
+        RQ_CALLS_LEFT.get()[1] == 1
+    };
+    let (o, d) = ([0.25, 0.25, -2.0], [0.0, 0.0, 1.0]);
+    assert!(traced(o, d, 0.001, 100.0), "a ray");
+    assert!(traced(o, d, -1.0, 0.5), "t min below 0 is raised to it");
+    assert!(!traced([0.25, f32::NAN, -2.0], d, 0.001, 100.0), "a NaN in the origin");
+    assert!(!traced(o, [0.0, 0.0, f32::NAN], 0.001, 100.0), "a NaN in the direction");
+    assert!(!traced(o, d, f32::NAN, 100.0), "a NaN t min");
+    assert!(!traced(o, d, 0.001, f32::NAN), "a NaN t max");
+    assert!(!traced(o, d, 5.0, 5.0), "no length");
+    assert!(!traced(o, d, -2.0, -1.0), "behind the origin");
+}
+
 /// `cargo test -p darner-shader --features host rayquery_tests -- --ignored --nocapture`
 /// with `DARNER_KNOWN_SHADERS` the path of a local `known-shaders.bin`
 /// (`DARNER_KNOWN_SHADERS_ONLY=<hash>,...`: only the programs of those hashes).

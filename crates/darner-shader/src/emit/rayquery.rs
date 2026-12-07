@@ -3616,7 +3616,10 @@ fn find_triangle_hit_info(
     {
         // Check last few instructions before `v_cmpx_ne_u32` for `v_mov_b32 v_state, 0`
         // where `v_state` is later compared against 3 (`v_cmp[x]_ne_u32 ..., 3, v_state`)!
-        for inst in &p.blocks[search_blk].insts[ni.saturating_sub(4)..ni] {
+        // (`DARNER_HW_RT_LIFT_FIXES`: anywhere before it; the scheduler puts
+        // it where it likes, and only the walk's state reaches that test.)
+        let from = if super::super::hw_rt_lift_fixes() { 0 } else { ni.saturating_sub(4) };
+        for inst in &p.blocks[search_blk].insts[from..ni] {
             if inst.name() == "v_mov_b32"
                 && let Fields::Valu(v) = &inst.fields
                 && v.src.len() == 1
@@ -4247,9 +4250,16 @@ fn find_triangle_hit_info(
         None
     };
 
+    // ACCEPT_FIRST_HIT_AND_END_SEARCH ends the walk at a committed body's
+    // hit too: only where the body's commit ends it as well.
+    let accept_first_hit = opaque_sets_state_zero
+        && (!super::super::hw_rt_lift_fixes()
+            || callback.abort_on_commit
+            || matches!(callback.commit_decision, CommitDecision::Never));
+
     Ok(TriHitInfo {
         tmin,
-        accept_first_hit: opaque_sets_state_zero,
+        accept_first_hit,
         cull_non_opaque: false,
         cull_opaque: false,
         lane_opacity,
@@ -8089,6 +8099,18 @@ impl<'a> Lower<'a> {
                 self.as_float(tv)
             }
         };
+        // `DARNER_HW_RT_LIFT_FIXES`: a ray with a NaN in its origin, direction
+        // or t min, or with no length (t min not below t max), is not traced
+        // (D3D12 leaves such a ray undefined; the console's walk finds nothing):
+        // the lane keeps the walk's entry values, a miss. t min no lower than 0.
+        let mut ray_ok = None;
+        let tmin = if super::super::hw_rt_lift_fixes() {
+            let (from, ok) = ray_guard(&mut self.s, self.cur, origin, dir, tmin, tmax);
+            ray_ok = Some(ok);
+            from
+        } else {
+            tmin
+        };
         let entry_blk = self.cur;
         let instance_mask = match q.instance_mask {
             InstanceMask::Const(m) => self.s.m.i32(u32::from(m)),
@@ -8155,13 +8177,11 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        let guard = match (active, structure) {
-            (Some(a), Some(s)) => {
-                let no = self.s.m.bool(false);
-                Some(self.s.m.select(entry_blk, a, s, no))
-            }
-            (a, s) => a.or(s),
-        };
+        //     So does a lane whose ray is not traced (`ray_ok`).
+        let guard = [active, structure, ray_ok].into_iter().flatten().reduce(|a, s| {
+            let no = self.s.m.bool(false);
+            self.s.m.select(entry_blk, a, s, no)
+        });
         let active_guard = if let Some(active_cond) = guard {
             // Capture pre-loop initial values for all live-outs before branching!
             let mut live_inits = Vec::with_capacity(q.live_outs.len());
@@ -9003,6 +9023,22 @@ impl<'a> Lower<'a> {
 fn min_t_clamp() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DARNER_HWRT_MIN_T").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The ray guard of a lifted query (`DARNER_HW_RT_LIFT_FIXES`), in block `c`:
+/// t min no lower than 0, and whether the ray is traced at all (no NaN in its
+/// origin, direction or t min, and t min, so raised, below t max; a NaN t max
+/// fails that too).
+pub(in crate::emit) fn ray_guard(s: &mut Shader, c: usize, origin: [V; 3], dir: [V; 3], tmin: V, tmax: V) -> (V, V) {
+    let z = s.m.f32(0.0f32.to_bits());
+    let above = s.m.cmp(c, pred::OGT, tmin, z);
+    let from = s.m.select(c, above, tmin, z);
+    let mut ok = s.m.cmp(c, pred::OLT, from, tmax);
+    for [a, b] in [[origin[0], origin[1]], [origin[2], dir[0]], [dir[1], dir[2]], [tmin, tmin]] {
+        let numbers = s.m.cmp(c, pred::ORD, a, b);
+        ok = s.m.bin(c, Bin::And, ok, numbers);
+    }
+    (from, ok)
 }
 
 /// `DARNER_HW_RT_CAP=1`: the host query's loop with its steps counted
