@@ -116,6 +116,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 record[1] = 1;
                 record[2] = 1;
             }
+#ifdef PHB_GROUPS
+            // The phase-B probe (`super::phb_cap`, timing only).
+            record[0] = min(record[0], PHB_GROUPS);
+#endif
             asked = record[0];
             cost = record[0] * 128u;
         }
@@ -390,13 +394,17 @@ pub(super) fn record(
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     );
+    // (The phase-B probe `super::phb_nosync`: no barrier of its own, timing only.)
+    let sync = !super::phb_nosync();
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
         if first_len == 0 {
             crate::barstat::clamp_ahead(l);
         }
-        crate::barstat::rb_for(crate::barstat::Cause::ClampBefore, l, &first[..first_len]);
+        if sync {
+            crate::barstat::rb_for(crate::barstat::Cause::ClampBefore, l, &first[..first_len]);
+        }
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {
@@ -414,7 +422,9 @@ pub(super) fn record(
         // `dst`'s transition makes the clamped records visible to
         // `ExecuteIndirect`; `budget_buf` is ordered by the next clamp's
         // scoped UAV barrier or `card_budget_out`'s copy transition.
-        crate::barstat::rb_for(crate::barstat::Cause::ClampAfter, l, &[after]);
+        if sync {
+            crate::barstat::rb_for(crate::barstat::Cause::ClampAfter, l, &[after]);
+        }
     }
 }
 

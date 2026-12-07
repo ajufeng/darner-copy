@@ -7899,6 +7899,13 @@ impl State {
                     }
                     crate::barstat::work(&list.list, crate::barstat::Work::Other);
                     if !crate::gpuskip::skip_pipeline(self.pipeline as This, false) {
+                        // The phase-B probe (`crate::indirect::phb_cap`, timing only).
+                        let (x, y, z) = if crate::indirect::phb_cap() {
+                            let cap = crate::indirect::phb_cap_groups();
+                            (x.min(cap), y.min(1), z.min(1))
+                        } else {
+                            (x, y, z)
+                        };
                         // SAFETY: an open list with the pipeline bound and a grid within host limits.
                         unsafe { l6.DispatchMesh(x, y, z) };
                     }

@@ -16550,20 +16550,26 @@ impl HostList {
             Value: 0,
         });
         let _m = crate::marks::event(&self.list, "card budget zeroed");
+        // (The phase-B probe `crate::indirect::phb_nosync`: no barrier, timing only.)
+        let sync = !crate::indirect::phb_nosync();
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
-            crate::barstat::rb(&self.list, &[transition(
-                card,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )]);
+            if sync {
+                crate::barstat::rb(&self.list, &[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+            }
             list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
-            crate::barstat::rb(&self.list, &[transition(
-                card,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            )]);
+            if sync {
+                crate::barstat::rb(&self.list, &[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
         }
     }
 
@@ -16581,20 +16587,26 @@ impl HostList {
         };
         let (mapped, offset) = budget.place();
         let _m = crate::marks::event(&self.list, "close: card budget out");
+        // (The phase-B probe `crate::indirect::phb_nosync`: no barrier, timing only.)
+        let sync = !crate::indirect::phb_nosync();
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
-            crate::barstat::rb(&self.list, &[transition(
-                card,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
+            if sync {
+                crate::barstat::rb(&self.list, &[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+            }
             { let _m = crate::marks::copy(&*self.list, "ours: card budget out"); self.list.CopyBufferRegion(mapped, offset + 4, card, 4, 16); }
-            crate::barstat::rb(&self.list, &[transition(
-                card,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COMMON,
-            )]);
+            if sync {
+                crate::barstat::rb(&self.list, &[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
         }
     }
 
@@ -16712,7 +16724,7 @@ impl HostList {
             }
             readable
         };
-        if readable.is_empty() || close_lean() >= 2 {
+        if readable.is_empty() || close_lean() >= 2 || crate::indirect::phb_nosync() {
             return;
         }
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = readable
@@ -16784,7 +16796,7 @@ impl HostList {
     fn batches_common(&self) {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let used = std::mem::take(&mut args.1).div_ceil(BATCHES) as usize;
-        if close_lean() >= 2 {
+        if close_lean() >= 2 || crate::indirect::phb_nosync() {
             return;
         }
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
@@ -16812,6 +16824,10 @@ impl HostList {
                 return;
             }
             deferred.indirect_readable = 0;
+        }
+        // (The phase-B probe `crate::indirect::phb_nosync`: no barrier, timing only.)
+        if crate::indirect::phb_nosync() {
+            return;
         }
         let barrier = transition(
             scratch,
