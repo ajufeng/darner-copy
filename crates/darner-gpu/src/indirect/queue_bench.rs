@@ -605,9 +605,16 @@ fn bench_two_queues() {
             D3D12_COMMAND_LIST_TYPE_DIRECT,
             D3D12_COMMAND_LIST_TYPE_DIRECT,
             D3D12_COMMAND_LIST_TYPE_DIRECT,
+            // 14 to 17: G and S interleaved in 4, 80 and 400 chunks, and G with
+            // 80 single dispatches of S (the rest of S after it).
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
         ];
         let (l_g, l_g2, l_cd, l_c3d, l_sd, l_cc, l_c3c, l_sc, l_gc, l_gci, l_cal) = (0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
         let (l_gs, l_gsi, l_gcb) = (11usize, 12, 13);
+        let (l_gs4, l_gs80, l_gs400, l_gs80one) = (14usize, 15, 16, 17);
         let stamps: ID3D12QueryHeap = {
             let mut q: Option<ID3D12QueryHeap> = None;
             device
@@ -751,6 +758,19 @@ fn bench_two_queues() {
                 kit.s(l, s_alu, ss);
             }
         });
+        for (li, chunks, each) in [(l_gs4, 4u32, S_DISPATCHES / 4), (l_gs80, 80, S_DISPATCHES / 80), (l_gs400, 400, 1), (l_gs80one, 80, 1)] {
+            record(li, &|l| {
+                let gs = draws / chunks;
+                for k in 0..chunks {
+                    let end = if k + 1 == chunks { draws } else { (k + 1) * gs };
+                    kit.g(l, 0, n, k * gs, end, G_GROUPS);
+                    kit.s(l, s_alu, each);
+                }
+                if chunks * each < S_DISPATCHES {
+                    kit.s(l, s_alu, S_DISPATCHES - chunks * each);
+                }
+            });
+        }
         record(l_gcb, &|l| {
             let (gs, cs) = (draws / CHUNKS, C_DISPATCHES / CHUNKS);
             for k in 0..CHUNKS {
@@ -783,6 +803,10 @@ fn bench_two_queues() {
             arr("2 one list: G/C in 16 chunks, a barrier after each C".into(), vec![(qa, l_gcb)], vec!["G/C|"], vec![a_g, a_c]),
             arr("2 one list: G then S".into(), vec![(qa, l_gs)], vec!["G+S"], vec![a_g, a_s]),
             arr("2 one list: G/S in 16 chunks".into(), vec![(qa, l_gsi)], vec!["G/S"], vec![a_g, a_s]),
+            arr("2 one list: G/S in 4 chunks".into(), vec![(qa, l_gs4)], vec!["G/S4"], vec![a_g, a_s]),
+            arr("2 one list: G/S in 80 chunks".into(), vec![(qa, l_gs80)], vec!["G/S80"], vec![a_g, a_s]),
+            arr("2 one list: G/S in 400 chunks".into(), vec![(qa, l_gs400)], vec!["G/S400"], vec![a_g, a_s]),
+            arr("2 one list: G with 80 single S between, 320 S after".into(), vec![(qa, l_gs80one)], vec!["G.S80"], vec![a_g, a_s]),
         ];
         let others = [("C", l_cd, l_cc, a_c), ("C3", l_c3d, l_c3c, a_c3), ("S", l_sd, l_sc, a_s)];
         for (prio, gq, cq) in [("normal", qa, qc), ("compute high", qa, qch), ("direct high", qah, qc)] {
