@@ -3854,10 +3854,18 @@ impl State {
         self.root_args.clear();
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.host_scissors.clear();
+        // A compute list (the title's compute queues, `DARNER_ASYNC_QUEUE`;
+        // a stretch of a direct list, `DARNER_STRETCH_QUEUE`) may hold none
+        // of the graphics state below: D3D12 refuses the calls and the list
+        // does not close. The cut back to a direct list replays it all there.
+        #[cfg(windows)]
+        if list.engine() == crate::host::q2::Engine::Compute {
+            return;
+        }
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
-        self.host_scissors.clear();
         if let (Some(targets), Some(host)) = (&self.host_targets, crate::host::host()) {
             targets.restore(list, host);
         }
