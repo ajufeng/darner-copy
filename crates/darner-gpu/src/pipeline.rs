@@ -167,6 +167,11 @@ pub(crate) struct Translated {
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
+    /// `DARNER_FRAME_TWINS=1`: whether its program has the view heap among
+    /// its parameters (picks views from the whole heap by an index it
+    /// computes), once asked (`crate::twins::heap_picker`): 0 not asked, 1
+    /// no, 2 yes.
+    pub(crate) heap_picks: std::sync::atomic::AtomicU8,
     /// Its code is a replacement's (`DARNER_SHADER_REPLACE`, [`replace`]): it has no
     /// conservative translation for the retry after a refusal (`host::retry_conservative`).
     pub(crate) replaced: bool,
@@ -367,6 +372,7 @@ fn translate(
         stores_by_address: write_kind == ShaderWrites::RawAddress,
         writes: write_kind != ShaderWrites::None,
         picks: Default::default(),
+        heap_picks: Default::default(),
         replaced: false,
     })
 }

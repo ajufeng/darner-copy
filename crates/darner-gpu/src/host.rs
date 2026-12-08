@@ -15485,11 +15485,11 @@ impl HostList {
         resource: crate::object::This,
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32, u32)> {
-        // `DARNER_FRAME_TWINS=1`: a use a heap view serves (or one in a list
-        // not the title's) demotes a twinned texture before this list's
-        // first lookup of it chooses a copy (`crate::twins`).
+        // `DARNER_FRAME_TWINS=1`: a use in a list not the title's demotes a
+        // twinned texture before this list's first lookup of it chooses a
+        // copy (`crate::twins`).
         if crate::twins::copies() {
-            crate::resource::twin_noted(resource, self, wanted);
+            crate::resource::twin_noted(resource, self);
         }
         let copy = crate::resource::host_copy_in(resource, self)?;
         // SAFETY: as in `crate::resource::host_resource`; the list's states
@@ -16207,6 +16207,11 @@ impl HostList {
         // submission of the list, in the same order (`crate::twins::walk`;
         // none otherwise).
         let carries = crate::twins::carries(&self.frame_twins);
+        // (`DARNER_OVERLAP_CENSUS=1`: each the list's read of its source and
+        // whole write of its destination, ahead of what the list noted.)
+        for carry in &carries {
+            crate::overlap::carried(self, &carry.from, &carry.to);
+        }
         if twins_empty
             && uploads.is_empty()
             && states.is_empty()

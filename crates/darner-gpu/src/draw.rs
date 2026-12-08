@@ -4612,6 +4612,13 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
+            // `DARNER_FRAME_TWINS=1`: a program with the view heap among its
+            // parameters picks views from the whole heap by an index it
+            // computes, which read the mirror slots (copy A): the twins' pick
+            // guard (`crate::twins::picked`).
+            if crate::twins::copies() && list.is_title() && crate::twins::heap_picker(&stage.shader, t) {
+                crate::twins::picked(&p.name);
+            }
             let made = self.tables(list, &t.tables, compute, &p.stages);
             STORES.set(true);
             CARD_TABLE.set(false);
@@ -9009,6 +9016,36 @@ impl State {
         }
     }
 
+    /// `DARNER_FRAME_TWINS=1`: whether the table bound at `group`'s root
+    /// parameter spans a title slot that shows a twinned texture's copy A
+    /// (`crate::descriptor::host::HostHeap::spans_twinned`): the slots up to
+    /// its last entry and those it picks by a root constant, as a table
+    /// made for the draw holds them ([`Self::tables`]).
+    fn spans_twins(&self, group: &TableGroup, compute: bool) -> bool {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
+            return false;
+        };
+        let Some(heap) = self.heap_of(table) else {
+            return false;
+        };
+        if heap.samplers() {
+            return false;
+        }
+        let (Some(host), Some(first)) = (heap.host(), heap.index(table)) else {
+            return false;
+        };
+        let mut last = group.max_dword / 8;
+        for index in &group.indexed {
+            let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
+            // (As `tables` picks; past a table's most it makes none.)
+            let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
+            if k < crate::descriptor::host::DYNAMIC {
+                last = last.max(k);
+            }
+        }
+        host.spans_twinned(first, last + 1)
+    }
+
     /// The descriptors a shader reads through tables. Tables holding a
     /// constant buffer are made afresh for the draw in dynamic slots, with
     /// the constant data copied to upload memory when the list is
@@ -9055,6 +9092,12 @@ impl State {
         let mut mark = crate::copystat::stage_mark();
         let mut fresh = [0u64; 4];
         let mut cbv_own = [0u64; 4];
+        // `DARNER_FRAME_TWINS=1` (`crate::twins`, stage T1c): the tables that
+        // span a title slot showing a twinned texture's copy A. Each is made
+        // for this list (its entries of twinned textures of the list's copy)
+        // and never shared: the mirror slots describe A.
+        let mut twin_tables = [0u64; 4];
+        let twins = crate::twins::copies();
         // Once for the call (`DARNER_AB` may change them meanwhile): whether
         // tables are shared, and the list views' way (its slab of slots).
         let shared = shared_tables();
@@ -9078,7 +9121,14 @@ impl State {
                 }),
                 _ => false,
             };
-            let needs_snapshot = cbvs_fresh || snapshot;
+            let spans_twins = twins && self.spans_twins(group, compute);
+            if spans_twins {
+                twin_tables[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                if !(cbvs_fresh || snapshot) {
+                    crate::twins::table_rebuilt();
+                }
+            }
+            let needs_snapshot = cbvs_fresh || snapshot || spans_twins;
             if needs_snapshot {
                 crate::tally::add(&TABLES[1], 1);
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
@@ -9119,6 +9169,20 @@ impl State {
                 self.table_entry(list, entry, compute, &mut flusher);
             }
         }
+        // `DARNER_FRAME_TWINS=1`: the entries brought up to date at their
+        // place above may have set a slot to show a twinned texture's copy
+        // A: such a table is made for the list after all.
+        if twins {
+            for group in &plan.groups {
+                let slot = group.slot;
+                if !selected_slot(&fresh, slot) && self.spans_twins(group, compute) {
+                    fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                    twin_tables[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                    crate::tally::add(&TABLES[1], 1);
+                    crate::twins::table_rebuilt();
+                }
+            }
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("tables.direct", &mut mark);
         let mut made = Few::default();
@@ -9127,9 +9191,13 @@ impl State {
             if !selected_slot(&fresh, slot) {
                 continue;
             }
+            // (`DARNER_FRAME_TWINS=1`: made for this list, never shared.)
+            let twin_table = selected_slot(&twin_tables, slot);
+            let shared = shared && !twin_table;
             // `DARNER_TABLE_BUFFERS=shader`: every entry DIRECT or null, bound
-            // with the table's index alone (its title offset, as at its place).
-            if binds.iter().any(|b| b.0 == slot && b.2) {
+            // with the table's index alone (its title offset, as at its place;
+            // never a table spanning a twinned slot).
+            if !twin_table && binds.iter().any(|b| b.0 == slot && b.2) {
                 crate::table_buffers::bind::count(crate::table_buffers::bind::SKIPPED, group.entries.len() as u64);
                 continue;
             }
@@ -9439,6 +9507,7 @@ impl State {
                             index,
                             &mut copy_batch,
                             fast_lv,
+                            Some(list),
                         )
                     })
                 {
@@ -9514,7 +9583,9 @@ impl State {
                     Some(view) => {
                         #[cfg(feature = "diagnostics")]
                         crate::copystat::add(crate::copystat::C::CreateViews, 1);
-                        let made = host.make_at(index, &view);
+                        // (`DARNER_FRAME_TWINS=1`: a twinned texture's view of
+                        // the list's copy.)
+                        let made = host.make_at_in(index, &view, Some(list));
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });

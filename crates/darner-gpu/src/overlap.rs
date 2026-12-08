@@ -402,6 +402,24 @@ impl Rec {
         }
     }
 
+    /// `key` is written whole before anything the list records (a frame
+    /// twin's carry in its prelude, [`carried`]): its first use whatever
+    /// the list's own first one was.
+    fn carried_into(&mut self, key: usize, id: impl FnOnce() -> Ident) {
+        const COPY_DEST: u32 = 0x400;
+        match self.textures.get_mut(&key) {
+            Some(t) => {
+                t.first = First::Whole;
+                if !t.write {
+                    t.write_prog = u16::MAX;
+                }
+                t.write = true;
+                t.uses += 1;
+            }
+            None => self.texture_as(key, COPY_DEST, true, true, id),
+        }
+    }
+
     /// The use just noted of `key` writes every texel (a whole clear or copy).
     pub(crate) fn whole(&mut self, key: usize) {
         if let Some(t) = self.textures.get_mut(&key)
@@ -554,6 +572,26 @@ pub(crate) fn whole(list: &crate::host::HostList, resource: crate::object::This)
         let key = std::sync::Arc::as_ptr(&copy) as usize;
         with(list, |r| r.whole(key));
     }
+}
+
+/// `DARNER_FRAME_TWINS=1`: the prelude of `list` copies frame twin copy
+/// `to` whole from copy `from` before the list runs (`crate::twins::Carry`):
+/// noted as the list's read of `from` and its whole write of `to`, first, so
+/// the census shows the renaming. Before the list's notes are taken.
+pub(crate) fn carried(
+    list: &crate::host::HostList,
+    from: &crate::resource::HostTexture,
+    to: &crate::resource::HostTexture,
+) {
+    const COPY_SOURCE: u32 = 0x800;
+    if !wants(list) {
+        return;
+    }
+    let (from_key, to_key) = (std::ptr::from_ref(from) as usize, std::ptr::from_ref(to) as usize);
+    with(list, |r| {
+        r.texture_as(from_key, COPY_SOURCE, false, true, || Ident::layer(from_key, &from.texture));
+        r.carried_into(to_key, || Ident::layer(to_key, &to.texture));
+    });
 }
 
 /// A piece of work recorded into `list`, with the pipeline it runs.

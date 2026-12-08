@@ -2156,10 +2156,9 @@ struct Hosted {
     twin: std::sync::Mutex<Option<std::sync::Arc<crate::twins::Pair>>>,
     /// Whether `twin` holds a pair (asked without its lock).
     twinned: std::sync::atomic::AtomicBool,
-    /// `DARNER_FRAME_TWINS=1`: a list used it in a state a view in a heap
-    /// serves (shader read, unordered access), or a list not the title's
-    /// used it: such uses see copy A only, so it is never twinned
-    /// ([`twin_noted`]).
+    /// `DARNER_FRAME_TWINS=1`: a list not the title's used it, or a use no
+    /// list's copy can be told for (`twin_refused`): such uses see copy A
+    /// only, so it is never twinned ([`twin_noted`]).
     twin_described: std::sync::atomic::AtomicBool,
 }
 
@@ -7295,18 +7294,34 @@ pub(crate) fn unpair(key: usize, pair: &std::sync::Arc<crate::twins::Pair>) {
         *slot = None;
         r.host.twinned.store(false, std::sync::atomic::Ordering::Relaxed);
         *pair.a().twin_of.lock().unwrap_or_else(|e| e.into_inner()) = std::sync::Weak::new();
+        // (Its slots are no twinned slots from now on.)
+        pair.unregister();
     }
 }
 
-/// `DARNER_FRAME_TWINS=1`: title texture `this` is moved to host state
-/// `state` in host list `list` (`crate::host::HostList::transition`). A
-/// state a heap view serves, or any use in a list not the title's, marks
-/// it described (never twinned) and demotes its pair if it has one: such
-/// uses see copy A only.
+/// `DARNER_FRAME_TWINS=1`: title texture `this` is used in host list
+/// `list` (`crate::host::HostList::transition`). Any use in a list not the
+/// title's marks it described (never twinned) and demotes its pair if it
+/// has one: such lists see copy A only. Uses in the title's lists, shader
+/// reads and unordered access through tables included, resolve to the
+/// list's copy (stage T1c: `crate::twins`).
 #[cfg(windows)]
-pub(crate) fn twin_noted(this: This, list: &crate::host::HostList, state: u32) {
+pub(crate) fn twin_noted(this: This, list: &crate::host::HostList) {
+    if this.is_null() || list.is_title() {
+        return;
+    }
+    twin_refused(this, &list.frame_twins);
+}
+
+/// `DARNER_FRAME_TWINS=1`: title texture `this` is used in a way no list's
+/// copy can be told for (a list not the title's, a read of copy A outside
+/// any list): marked described (never twinned again) and its pair, if it
+/// has one, demoted. `slot`: the list's, for the count of demotions after a
+/// recording chose B.
+#[cfg(windows)]
+pub(crate) fn twin_refused(this: This, slot: &crate::twins::Slot) {
     use std::sync::atomic::Ordering::Relaxed;
-    if this.is_null() || (list.is_title() && crate::twins::plain_state(state)) {
+    if this.is_null() {
         return;
     }
     let r = resource(this);
@@ -7317,8 +7332,42 @@ pub(crate) fn twin_noted(this: This, list: &crate::host::HostList, state: u32) {
         r.host.twin_described.store(true, Relaxed);
     }
     if let Some(pair) = twin_pair(this) {
-        crate::twins::demote(&pair, &list.frame_twins, this as usize);
+        crate::twins::demote(&pair, slot, this as usize);
     }
+}
+
+/// `DARNER_FRAME_TWINS=1`: whether title texture `this` has a pair now.
+#[cfg(windows)]
+pub(crate) fn twinned(this: This) -> bool {
+    !this.is_null() && resource(this).host.twinned.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The host copy a view of title resource `this` describes, made now if
+/// this is its first use (as [`host_copy`]). Without `DARNER_FRAME_TWINS=1`
+/// [`host_copy`]. With it: given `list` (an entry of a table made for that
+/// host list, `crate::descriptor::host::HostHeap::make_at_in`), of a
+/// twinned texture the copy the list's recording uses ([`host_copy_in`],
+/// counted when it is B); otherwise copy A, not counted as a lookup
+/// outside the lists (the mirror heap's slots describe A by design).
+#[cfg(windows)]
+pub(crate) fn view_copy(this: This, list: Option<&crate::host::HostList>) -> Option<std::sync::Arc<HostTexture>> {
+    if !crate::twins::copies() {
+        return host_copy(this);
+    }
+    if this.is_null() {
+        return None;
+    }
+    if let Some(list) = list
+        && twinned(this)
+    {
+        let a = hosted(this, true)?.0;
+        let copy = host_copy_in(this, list)?;
+        if !std::sync::Arc::ptr_eq(&a, &copy) {
+            crate::twins::b_entry();
+        }
+        return Some(copy);
+    }
+    hosted(this, true).map(|made| made.0)
 }
 
 /// A title texture's host copy if it is made; not made here.

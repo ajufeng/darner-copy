@@ -4682,8 +4682,9 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
                     }
                     continue;
                 }
+                // (`DARNER_FRAME_TWINS=1`: the copy the list uses.)
                 let target = crate::resource::twin_resource(b.resource)
-                    .or_else(|| crate::resource::host_resource(b.resource));
+                    .or_else(|| crate::resource::host_resource_in(b.resource, list));
                 if let Some(tex) = target {
                     let raw = tex.as_raw().cast_const().cast();
                     if !g.uavs.iter().any(|h| h.first == raw) {

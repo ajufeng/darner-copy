@@ -677,9 +677,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     }
     // (All of its levels: the copy is level by level.)
     crate::resource::want_level(placed, 0);
+    // (`DARNER_FRAME_TWINS=1`: the copies the list uses; the list's states
+    // move the same ones.)
     let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
-        crate::resource::host_resource(source),
+        crate::resource::host_resource_in(placed, list),
+        crate::resource::host_resource_in(source, list),
     ) else {
         return false;
     };

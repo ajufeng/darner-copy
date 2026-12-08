@@ -41,9 +41,9 @@
 //!
 //! `DARNER_FRAME_TWINS=1` (stage T1b): the copies are real. A texture the
 //! learner finds E1 or E2 over [`W`] frames, twinnable by kind and never
-//! used through a view in a heap shaders read nor by a host list not the
-//! title's (`crate::resource`'s `twin_described`: such views and lists see
-//! copy A only), gets a [`Pair`] while the twins' memory stays under
+//! used by a host list not the title's (`crate::resource`'s
+//! `twin_described`: such lists see copy A only), gets a [`Pair`] while the
+//! twins' memory stays under
 //! `DARNER_FRAME_TWINS_MB`, the largest first. Copy B is made at the first
 //! lookup that asks for it.
 //!
@@ -64,13 +64,30 @@
 //!   whole write gets a carry from the valid copy, recorded in the list's
 //!   prelude (`crate::host::HostList::prepare_prelude`), which runs on the
 //!   same queue right before the list (I2, I4).
-//! - A described use of a twinned texture demotes it: new recordings use A;
-//!   the normal rule brings A up to date at the next list using it, and the
-//!   pair goes once A is valid and no list holds B.
+//! - A use by a host list not the title's demotes a twinned texture: new
+//!   recordings use A; the normal rule brings A up to date at the next list
+//!   using it, and the pair goes once A is valid and no list holds B.
+//!
+//! Stage T1c, descriptors (design section 7, option (c)): shaders read and
+//! write twinned textures through tables. The mirror heap's slots keep
+//! describing copy A (lists in flight read them; it is never rewritten for
+//! a parity). Each host view heap knows which of its title slots show copy A
+//! of a live pair (`crate::descriptor::host::HostHeap`'s `twinned` bits,
+//! kept where a slot's held resource is set, checked against [`twinned_raw`]
+//! when read): a table spanning one is made afresh for the list that binds
+//! it (`crate::draw::State::tables`), never shared, and its entries for
+//! twinned textures are made from the list's copy
+//! (`crate::resource::view_copy`), so the copy a table describes is the one
+//! the list's states move (I1, I5). A pair is active (B may be chosen) only
+//! once every slot showing its A has its bit ([`Pair::activate`]). Programs
+//! that pick views from the whole heap by an index they compute read the
+//! mirror slots: counted ([`picked`]); with `DARNER_SAMPLED_MARKS=1` a pair
+//! whose A's slot the marks show read is demoted ([`marked_check`]), without
+//! them each such program is logged once as one that cannot be checked.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use crate::resource::HostTexture;
 
@@ -122,7 +139,7 @@ pub(crate) fn mode() -> Mode {
             Mode::On => tracing::info!(
                 budget_mb = budget_bytes() >> 20,
                 flip = flip_every(),
-                "DARNER_FRAME_TWINS=1: second host copies by frame parity for textures written whole (or small and written in place) every frame and never read through a heap"
+                "DARNER_FRAME_TWINS=1: second host copies by frame parity for textures written whole (or small and written in place) every frame; tables naming them made for each list's copy"
             ),
             Mode::Off => {}
         }
@@ -138,7 +155,17 @@ pub(crate) fn on() -> bool {
 /// Whether the second copies are made and used (`DARNER_FRAME_TWINS=1`).
 #[inline]
 pub(crate) fn copies() -> bool {
+    #[cfg(test)]
+    if TEST_COPIES.get() {
+        return true;
+    }
     mode() == Mode::On
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`copies`] on this thread without the switch.
+    static TEST_COPIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `DARNER_FRAME_TWINS_FLIP=<n>`: every n-th recording takes the other
@@ -514,17 +541,152 @@ pub(crate) fn carries(slot: &Slot) -> Vec<Carry> {
     carries
 }
 
-/// A state a use of a twinned texture may name: render target, depth write
-/// or read, copy or resolve source or destination, common. Anything else
-/// (shader reads, unordered access) goes through a view in a heap, which
-/// shows copy A ([`Pair`]).
-pub(crate) fn plain_state(state: u32) -> bool {
-    const PLAIN: u32 = 0x4 | 0x10 | 0x20 | 0x400 | 0x800 | 0x1000 | 0x2000;
-    state & !PLAIN == 0
+/// What a thread's views made for lists' tables (`crate::descriptor::host`'s
+/// `ListViews`) hold good for: the parity of the list of `slot` and the
+/// pairs' [`generation`]. 0 without `=1`.
+pub(crate) fn views_key(slot: &Slot) -> u64 {
+    if !copies() {
+        return 0;
+    }
+    ((GENERATION.load(Relaxed) << 1) | u64::from(parity(slot))) + 1
 }
 
 /// Lookups of twinned textures with no title list in hand.
 static OUTSIDE_LOOKUPS: AtomicU64 = AtomicU64::new(0);
+
+// ------------------------------------------------- descriptors (stage T1c)
+
+/// Changes of any pair that may change which copy a view made for a list
+/// describes: made active, demoted, refused copy B, let go.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Copy A's host texture (raw pointer) of every pair registered, with its
+/// pair; how many there are, asked without the lock.
+static RAWS: RwLock<Option<HashMap<usize, Weak<Pair>>>> = RwLock::new(None);
+static RAWS_LIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether host texture `raw` is copy A of a registered pair. Asked under a
+/// view heap slot's lock where the slot's held resource is set, and where a
+/// table is checked: a slot showing such a copy is a twinned slot.
+pub(crate) fn twinned_raw(raw: usize) -> bool {
+    if raw == 0 || RAWS_LIVE.load(Relaxed) == 0 {
+        return false;
+    }
+    RAWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&raw))
+}
+
+/// The pair whose copy A is host texture `raw`, if registered.
+fn pair_of_raw(raw: usize) -> Option<Arc<Pair>> {
+    RAWS.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&raw)?.upgrade()
+}
+
+/// Counts of stage T1c since the start: tables made for a list because they
+/// span a twinned slot, entries of tables made from copy B, binds of
+/// programs that pick views from the whole heap, pairs demoted because the
+/// sampled marks showed a picked read of their A's slot.
+static T1C: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const T1C_TABLES: usize = 0;
+const T1C_B_ENTRIES: usize = 1;
+const T1C_PICKS: usize = 2;
+const T1C_MARKED: usize = 3;
+
+/// `=1`: a table that spans a twinned slot was made for the list binding it
+/// (`crate::draw::State::tables`).
+pub(crate) fn table_rebuilt() {
+    T1C[T1C_TABLES].fetch_add(1, Relaxed);
+}
+
+/// `=1`: an entry of a table made for a list described copy B.
+pub(crate) fn b_entry() {
+    T1C[T1C_B_ENTRIES].fetch_add(1, Relaxed);
+}
+
+/// `DARNER_SAMPLED_MARKS` as the translator reads it.
+fn marks_on() -> bool {
+    darner_shader::emit::sampled_marks_on()
+}
+
+/// `=1`: whether `shader` (translated as `t`) picks views from the whole view
+/// heap: its program has the heap among its parameters (as
+/// `crate::picked` asks). Asked once per shader, at its first bind with the
+/// switch on (its container parsed then); the translator records no such
+/// read (it reads the heap's address as 0).
+pub(crate) fn heap_picker(shader: &crate::pipeline::Shader, t: &crate::pipeline::Translated) -> bool {
+    use darner_shader::native::RootType;
+    match t.heap_picks.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let yes = shader
+                .programs()
+                .is_some_and(|all| all.iter().any(|p| p.layout.iter().any(|param| param.root == RootType::ResourceHeap)));
+            t.heap_picks.store(if yes { 2 } else { 1 }, Relaxed);
+            yes
+        }
+    }
+}
+
+/// Programs logged as picking views that cannot be checked (marks off).
+static UNCHECKED: Mutex<Option<HashSet<Box<str>>>> = Mutex::new(None);
+/// The most programs [`UNCHECKED`] logs.
+const UNCHECKED_MOST: usize = 64;
+
+/// `=1`: a title list binds program `name`, which picks views from the whole
+/// view heap by an index it computes: what it reads there is a mirror slot,
+/// copy A. Counted; with the sampled marks on the pairs whose A it read are
+/// demoted at the next check ([`marked_check`]); without them the program is
+/// logged once as one whose picks cannot be checked.
+pub(crate) fn picked(name: &str) {
+    T1C[T1C_PICKS].fetch_add(1, Relaxed);
+    if marks_on() || RAWS_LIVE.load(Relaxed) == 0 {
+        return;
+    }
+    let mut seen = UNCHECKED.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(HashSet::new);
+    if seen.len() < UNCHECKED_MOST && !seen.contains(name) {
+        seen.insert(name.into());
+        tracing::warn!(
+            program = name,
+            "frame twins: a program picks views from the whole heap while textures are twinned; its picks cannot be checked without DARNER_SAMPLED_MARKS=1 (a twinned texture it picks reads copy A)"
+        );
+    }
+}
+
+/// Frames between checks of the sampled marks ([`marked_check`]).
+const MARKS_EVERY: u64 = 32;
+
+/// `=1` with the sampled marks: every [`MARKS_EVERY`] frames, if a program
+/// that picks views was bound since the last check, the pairs whose copy A
+/// a title slot shows that the marks found read within the last
+/// [`MARKS_EVERY`] frames are demoted: such a read was of copy A
+/// (`crate::descriptor::marked_twinned`).
+fn marked_check(frame: u64, picks_at: &mut u64) {
+    if !marks_on() || !frame.is_multiple_of(MARKS_EVERY) || RAWS_LIVE.load(Relaxed) == 0 {
+        return;
+    }
+    let picks = T1C[T1C_PICKS].load(Relaxed);
+    if std::mem::replace(picks_at, picks) == picks {
+        return;
+    }
+    for raw in crate::descriptor::marked_twinned(MARKS_EVERY) {
+        if let Some(pair) = pair_of_raw(raw)
+            && pair.demote()
+        {
+            DEMOTED[0].fetch_add(1, Relaxed);
+            T1C[T1C_MARKED].fetch_add(1, Relaxed);
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if LOGGED.fetch_add(1, Relaxed) < BREAK_LINES {
+                tracing::info!(
+                    "frame twins: demoted {}x{} f{} @{:#x}: a program picking views from the heap read its slot (sampled marks)",
+                    pair.id.width,
+                    pair.id.height,
+                    pair.id.format,
+                    pair.id.at
+                );
+            }
+        }
+    }
+}
 /// Pairs demoted, and of them those demoted in a recording that had chosen
 /// B (its read through a heap view sees A).
 static DEMOTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -572,10 +734,15 @@ pub(crate) struct Pair {
     class: Class,
     bytes: u64,
     id: Ident,
+    /// Its copy A is in [`RAWS`] ([`Pair::register`]).
+    registered: AtomicBool,
 }
 
 #[derive(Default)]
 struct PairState {
+    /// Every view heap slot showing copy A is known as a twinned slot
+    /// ([`Pair::activate`]): recordings may choose B. Before, they use A.
+    active: bool,
     /// New recordings use A.
     demoted: bool,
     /// The card refused copy B: every recording uses A.
@@ -599,15 +766,55 @@ impl Pair {
             class,
             bytes,
             id,
+            registered: AtomicBool::new(false),
         }
     }
 
-    /// Copy B, made now by `make` if it is not; none once demoted or if the
-    /// card refused it. Under the state's lock, so that a demotion and the
-    /// pair's end ([`Pair::done`]) see every recording that took B.
+    /// Its copy A goes into [`RAWS`]: from now on every view heap slot set
+    /// to show it is a twinned slot (the slot notes it under its lock, after
+    /// this). The slots that show it already are found next
+    /// (`crate::descriptor::twinned_made`), then [`Pair::activate`].
+    pub(crate) fn register(self: &Arc<Self>) {
+        use windows::core::Interface;
+        let raw = self.a.texture.as_raw() as usize;
+        let mut raws = RAWS.write().unwrap_or_else(|e| e.into_inner());
+        raws.get_or_insert_with(HashMap::new).insert(raw, Arc::downgrade(self));
+        RAWS_LIVE.store(raws.as_ref().map_or(0, HashMap::len), Relaxed);
+        self.registered.store(true, Relaxed);
+    }
+
+    /// Out of [`RAWS`] (its slots are no twinned slots any more: their bits
+    /// are taken as clear when next read). Once.
+    pub(crate) fn unregister(&self) {
+        use windows::core::Interface;
+        if !self.registered.swap(false, Relaxed) {
+            return;
+        }
+        let raw = self.a.texture.as_raw() as usize;
+        let mut raws = RAWS.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = raws.as_mut()
+            && m.get(&raw).is_some_and(|w| std::ptr::eq(w.as_ptr(), self))
+        {
+            m.remove(&raw);
+        }
+        RAWS_LIVE.store(raws.as_ref().map_or(0, HashMap::len), Relaxed);
+        GENERATION.fetch_add(1, Relaxed);
+    }
+
+    /// Recordings may choose B from now on (every slot showing A is a
+    /// twinned slot, [`Pair::register`]).
+    pub(crate) fn activate(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).active = true;
+        GENERATION.fetch_add(1, Relaxed);
+    }
+
+    /// Copy B, made now by `make` if it is not; none before it is active,
+    /// once demoted or if the card refused it. Under the state's lock, so
+    /// that a demotion and the pair's end ([`Pair::done`]) see every
+    /// recording that took B.
     fn b_for(&self, make: impl FnOnce() -> Option<Arc<HostTexture>>) -> Option<Arc<HostTexture>> {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.demoted || s.failed {
+        if !s.active || s.demoted || s.failed {
             return None;
         }
         if let Some(b) = self.b.get() {
@@ -623,6 +830,7 @@ impl Pair {
             None => {
                 B_MADE[2].fetch_add(1, Relaxed);
                 s.failed = true;
+                GENERATION.fetch_add(1, Relaxed);
                 None
             }
         }
@@ -640,7 +848,11 @@ impl Pair {
 
     /// Demotes it; whether it was not demoted before.
     fn demote(&self) -> bool {
-        !std::mem::replace(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()).demoted, true)
+        let first = !std::mem::replace(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()).demoted, true);
+        if first {
+            GENERATION.fetch_add(1, Relaxed);
+        }
+        first
     }
 
     fn demoted(&self) -> bool {
@@ -668,6 +880,7 @@ impl Pair {
 
 impl Drop for Pair {
     fn drop(&mut self) {
+        self.unregister();
         let k = if self.class == Class::E1 { 0 } else { 2 };
         PAIRS[k].fetch_sub(1, Relaxed);
         PAIRS[k + 1].fetch_sub(self.bytes, Relaxed);
@@ -679,7 +892,8 @@ impl Drop for Pair {
 pub(crate) enum Refused {
     /// Released, another texture now, or twinned already.
     Gone,
-    /// Used through a heap view, or by a list not the title's.
+    /// Used by a list not the title's (or in a way no list's copy can be
+    /// told for: `crate::resource::twin_refused`).
     Described,
     /// Its copy A is of a kind that is not twinned.
     Kind,
@@ -1047,6 +1261,11 @@ struct Sim {
     /// `=1`: the counters of [`SOURCES`], [`OUTSIDE_LOOKUPS`] and
     /// [`DEMOTED`] at the last summary.
     real_at: [u64; 6],
+    /// `=1`: [`T1C`] at the last summary.
+    t1c_at: [u64; 4],
+    /// `=1`: the count of picks at the last check of the marks
+    /// ([`marked_check`]).
+    picks_at: u64,
 }
 
 impl Sim {
@@ -1066,6 +1285,8 @@ impl Sim {
             listing_at: now,
             promoted_at: 0,
             real_at: [0; 6],
+            t1c_at: [0; 4],
+            picks_at: 0,
         }
     }
 
@@ -1249,6 +1470,9 @@ impl Sim {
             })
             .collect();
         candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        // (Made inactive; active once the view heaps' slots showing their
+        // copies A are known, below, all in one pass over the slots.)
+        let mut made_now: Vec<Arc<Pair>> = Vec::new();
         for (bytes, key, class) in candidates {
             if bytes > room {
                 continue;
@@ -1264,6 +1488,8 @@ impl Sim {
                 Ok(pair) => {
                     room -= bytes;
                     t.pair = Arc::downgrade(&pair);
+                    pair.register();
+                    made_now.push(pair.clone());
                     static MADE: AtomicU64 = AtomicU64::new(0);
                     if MADE.fetch_add(1, Relaxed) < LIST_LINES as u64 {
                         tracing::info!(
@@ -1281,6 +1507,17 @@ impl Sim {
                 Err(Refused::Kind) => t.refused = true,
                 Err(Refused::Gone) => {}
             }
+        }
+        if made_now.is_empty() {
+            return;
+        }
+        // (Registered first: a slot set to show one of them from then on
+        // notes it itself; this pass finds the slots that showed it before.)
+        use windows::core::Interface;
+        let raws: HashSet<usize> = made_now.iter().map(|p| p.a.texture.as_raw() as usize).collect();
+        crate::descriptor::twinned_made(&raws);
+        for pair in made_now {
+            pair.activate();
         }
     }
 
@@ -1315,7 +1552,11 @@ impl Sim {
                 since[k] = v - self.real_at[k];
             }
             self.real_at = now;
+            let t1c_now = T1C.each_ref().map(|c| c.load(Relaxed));
+            let t1c = std::array::from_fn(|k| t1c_now[k] - self.t1c_at[k]);
+            self.t1c_at = t1c_now;
             s.on = Some(On {
+                t1c,
                 pairs: [(PAIRS[0].load(Relaxed), PAIRS[1].load(Relaxed)), (PAIRS[2].load(Relaxed), PAIRS[3].load(Relaxed))],
                 b_made: (B_MADE[0].load(Relaxed), B_MADE[1].load(Relaxed)),
                 b_refused: B_MADE[2].load(Relaxed),
@@ -1478,8 +1719,12 @@ struct On {
     /// Demotions in the window, of them after a recording chose B, since
     /// the start.
     demoted: (u64, u64, u64),
-    /// Twinnable textures refused for a heap view or a list not the title's.
+    /// Twinnable textures refused for a list not the title's.
     described: (u64, u64),
+    /// In the window ([`T1C`]): tables made for a list because they span a
+    /// twinned slot, entries made from copy B, binds of programs picking
+    /// views from the whole heap, pairs demoted for a picked read.
+    t1c: [u64; 4],
 }
 
 impl Summary {
@@ -1548,6 +1793,7 @@ impl Summary {
             "frame twins (on): twins {} ({:.1} MB; E1 {} {:.1} MB, E2 {} {:.1} MB; second copies made {} {:.1} MB, refused {}); \
              lists A {:.1} B {:.1}/frame; parity from the recording's frame {:.1}, from the present count {:.1}/frame, flipped {:.1}; \
              parity misses {:.1}/frame; carries {:.1}/frame {:.1} MB ({}); breaks {} ({} in all); \
+             tables made for twins {:.1}/frame, entries from B {:.1}/frame; picks {:.1}/frame ({} demoted by the marks); \
              demotions {} ({} after B was chosen; {} in all); outside lookups {:.1}/frame; refused: {}; learner dropped {}; frames {}",
             e1 + e2,
             mb(e1_bytes + e2_bytes),
@@ -1569,6 +1815,10 @@ impl Summary {
             carry_parts.join(", "),
             self.breaks,
             self.breaks_total,
+            per(on.t1c[T1C_TABLES]),
+            per(on.t1c[T1C_B_ENTRIES]),
+            per(on.t1c[T1C_PICKS]),
+            on.t1c[T1C_MARKED],
             on.demoted.0,
             on.demoted.1,
             on.demoted.2,
@@ -1628,6 +1878,7 @@ pub(crate) fn walk<'a>(lists: impl Iterator<Item = (&'a Slot, u64)>) {
     }
     if real && frame != 0 {
         sim.promote(frame);
+        marked_check(frame, &mut sim.picks_at);
     }
     if frame == 0 {
         return;
@@ -1906,6 +2157,7 @@ mod tests {
                 outside: 20,
                 demoted: (1, 0, 2),
                 described: (3, 30 << 20),
+                t1c: [4120, 2050, 30, 1],
             }),
             ..Summary::default()
         };
@@ -1921,19 +2173,39 @@ mod tests {
             text.contains("carries 8.0/frame 19.2 MB (in-place 7.0 5.2 MB, history 0.0 0.0 MB, miss 1.0 14.0 MB, resubmitted 0.0 0.0 MB); breaks 10 (12 in all); "),
             "{text}"
         );
+        assert!(
+            text.contains("tables made for twins 412.0/frame, entries from B 205.0/frame; picks 3.0/frame (1 demoted by the marks); "),
+            "{text}"
+        );
         assert!(text.contains("demotions 1 (0 after B was chosen; 2 in all); outside lookups 2.0/frame; "), "{text}");
         assert!(text.contains("alias 0 (0.0 MB), described 3 (30.0 MB), cap 0 (0.0 MB); learner dropped 0; frames 10"), "{text}");
     }
 
     #[test]
-    fn only_plain_states_keep_a_texture_twinnable() {
-        for state in [0, 0x4, 0x10, 0x20, 0x30, 0x400, 0x800, 0x1000, 0x2000] {
-            assert!(plain_state(state), "{state:#x}");
-        }
-        // Shader reads (pixel, non-pixel, with depth read), unordered access.
-        for state in [0x40, 0x80, 0xc0, 0xa0, 0x8, 0x8 | 0x4] {
-            assert!(!plain_state(state), "{state:#x}");
-        }
+    fn the_views_key_changes_with_parity_and_generation() {
+        TEST_COPIES.set(true);
+        let even = Slot::default();
+        even.parity.store(0, Relaxed);
+        even.guessed_at.store(10, Relaxed);
+        let odd = Slot::default();
+        odd.parity.store(1, Relaxed);
+        odd.guessed_at.store(9, Relaxed);
+        let (e, o) = (views_key(&even), views_key(&odd));
+        assert_ne!(e, 0);
+        assert_ne!(e, o);
+        // (Another test thread may move the generation too: only "changed".)
+        GENERATION.fetch_add(1, Relaxed);
+        assert_ne!(views_key(&even), e);
+        TEST_COPIES.set(false);
+        assert_eq!(views_key(&odd), 0, "none without the switch");
+    }
+
+    #[test]
+    fn picks_are_counted() {
+        let before = T1C[T1C_PICKS].load(Relaxed);
+        picked("[a program picking views]");
+        picked("[a program picking views]");
+        assert!(T1C[T1C_PICKS].load(Relaxed) >= before + 2);
     }
 
     // ------------------------------------------------ with the card (if any)
@@ -1972,8 +2244,24 @@ mod tests {
         let this = target()?;
         let a = crate::resource::host_copy(this)?;
         let pair = Arc::new(Pair::new(this as usize, a.clone(), Class::E1, Ident::default()));
+        pair.activate();
         let b = pair.b_for(|| crate::resource::twin_b(this, &a))?;
         Some((this, pair, b))
+    }
+
+    #[test]
+    fn an_inactive_pair_gives_a() {
+        let Some(this) = target() else { return };
+        let Some(a) = crate::resource::host_copy(this) else { return };
+        let pair = Arc::new(Pair::new(this as usize, a.clone(), Class::E1, Ident::default()));
+        assert!(pair.b_for(|| panic!("no B before it is active")).is_none());
+        let odd = Slot::default();
+        odd.parity.store(1, Relaxed);
+        odd.guessed_at.store(9, Relaxed);
+        let got = copy_in(&odd, true, this as usize, a.clone(), || Some(pair.clone()), |_| panic!("no B before it is active"));
+        assert!(Arc::ptr_eq(&got, &a));
+        drop((odd, pair, a, got));
+        release(this);
     }
 
     #[test]
@@ -2098,15 +2386,22 @@ mod tests {
         let Some(host) = crate::host::host() else { return };
         let Some(this) = target() else { return };
         let key = this as usize;
+        let title = host.new_list_of(crate::marks::ListKind::Title).expect("a host list");
         let list = host.new_list().expect("a host list");
-        // A render target use in the title's list keeps it twinnable; any
-        // use in a list not the title's, as a shader read anywhere, does not.
+        // Any use in the title's list (a shader read through a table
+        // included, stage T1c) keeps it twinnable; a use in a list not the
+        // title's does not.
         let make = |this: This, a: &Arc<HostTexture>| Some(Arc::new(Pair::new(this as usize, a.clone(), Class::E1, Ident::default())));
         assert!(crate::resource::host_copy(this).is_some());
-        crate::resource::twin_noted(this, &list, 0x80);
+        crate::resource::twin_noted(this, &title);
+        let pair = crate::resource::make_pair(key, make).expect("twinnable after a title list's use");
+        crate::resource::unpair(key, &pair);
+        drop(pair);
+        crate::resource::twin_noted(this, &list);
         assert_eq!(crate::resource::make_pair(key, make).err(), Some(Refused::Described));
+        title.close();
         list.close();
-        drop(list);
+        drop((title, list));
         release(this);
         // And a texture no list described is twinned.
         let Some(this) = target() else { return };
@@ -2218,6 +2513,209 @@ mod tests {
             }
         }
         drop((first, second, pair, a, b));
+        release(this);
+    }
+
+    // ------------------------------------------- stage T1c, descriptors
+
+    /// A pair over title texture `this` as the walk makes one: the
+    /// texture's own (`crate::resource::make_pair`), registered, active,
+    /// copy B made. Let go with `crate::resource::unpair`.
+    fn title_pair(this: This) -> Option<(Arc<Pair>, Arc<HostTexture>)> {
+        let make = |this: This, a: &Arc<HostTexture>| Some(Arc::new(Pair::new(this as usize, a.clone(), Class::E1, Ident::default())));
+        let pair = crate::resource::make_pair(this as usize, make).ok()?;
+        pair.register();
+        pair.activate();
+        let b = pair.b_for(|| crate::resource::twin_b(this, &pair.a))?;
+        Some((pair, b))
+    }
+
+    /// A title list whose recording's parity is `parity`.
+    fn title_list(host: &crate::host::Host, parity: u8) -> crate::host::HostList {
+        let list = host.new_list_of(crate::marks::ListKind::Title).expect("a host list");
+        list.frame_twins.parity.store(parity, Relaxed);
+        list.frame_twins.guessed_at.store(10 + u64::from(parity), Relaxed);
+        list
+    }
+
+    fn raw(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> usize {
+        windows::core::Interface::as_raw(texture) as usize
+    }
+
+    #[test]
+    fn a_table_spanning_a_twinned_slot_is_made_for_the_list_and_a_pair_let_go_leaves_no_bit() {
+        use crate::descriptor::host::HostHeap;
+        let Some(this) = target() else { return };
+        let Some((pair, b)) = title_pair(this) else {
+            release(this);
+            return;
+        };
+        let a = pair.a.clone();
+        TEST_COPIES.set(true);
+        let heap = HostHeap::new(false, 8).expect("a view heap");
+        // Without a slot showing A: nothing to make for a list.
+        heap.keep_for_test(1, Some(b.texture.clone()));
+        assert!(!heap.spans_twinned(0, 8));
+        // A slot set to show A while the pair is registered notes it.
+        heap.keep_for_test(3, Some(a.texture.clone()));
+        assert!(heap.spans_twinned(0, 8));
+        assert!(heap.spans_twinned(3, 1));
+        assert!(!heap.spans_twinned(0, 3), "a table before it is left as it is");
+        assert!(!heap.spans_twinned(4, 4), "a table after it is left as it is");
+        // Rewritten with something else: no more.
+        heap.keep_for_test(3, None);
+        assert!(!heap.spans_twinned(0, 8));
+        // A slot that showed A before the pair was registered is found by
+        // the registration's pass.
+        let other = HostHeap::new(false, 70).expect("a view heap");
+        pair.unregister();
+        other.keep_for_test(66, Some(a.texture.clone()));
+        assert!(!other.spans_twinned(0, 70));
+        pair.register();
+        other.note_twinned(&[raw(&a.texture)].into());
+        assert!(other.spans_twinned(60, 10));
+        assert!(other.spans_twinned(66, 1));
+        // The pair let go: its slots' bits are read as clear (and cleared).
+        crate::resource::unpair(this as usize, &pair);
+        assert!(!other.spans_twinned(0, 70));
+        // Without the switch nothing is made for a list.
+        pair.register();
+        TEST_COPIES.set(false);
+        assert!(!other.spans_twinned(0, 70));
+        pair.unregister();
+        drop((heap, other, pair, a, b));
+        release(this);
+    }
+
+    #[test]
+    fn list_views_are_made_again_for_another_parity_and_the_entry_is_the_lists_copy() {
+        use crate::descriptor::View;
+        use crate::descriptor::host::HostHeap;
+        let Some(host) = crate::host::host() else { return };
+        let Some(this) = target() else { return };
+        let Some((pair, b)) = title_pair(this) else {
+            release(this);
+            return;
+        };
+        let a = pair.a.clone();
+        TEST_COPIES.set(true);
+        let heap = HostHeap::new(false, 4).expect("a view heap");
+        let mut record = [0u32; 8];
+        crate::descriptor::record_for_test(record.as_mut_ptr() as u64, View::Shader(this as usize, None));
+        let words = [record[0], record[1], record[2]];
+        let (even, odd) = (title_list(host, 0), title_list(host, 1));
+        let index = heap.dynamic(3).expect("dynamic slots");
+        let cleared = crate::descriptor::host::list_views_twin_clears();
+        let b_entries = T1C[T1C_B_ENTRIES].load(Relaxed);
+        assert!(heap.make_listed_in(7, words, index, &even).is_some());
+        assert!(heap.make_listed_in(7, words, index + 1, &odd).is_some());
+        // (The thread's views were made for the even list, then not used
+        // for the odd one.)
+        assert!(crate::descriptor::host::list_views_twin_clears() >= cleared + 2);
+        assert_eq!(heap.kept_for_test(index).map(|t| raw(&t)), Some(raw(&a.texture)));
+        assert_eq!(heap.kept_for_test(index + 1).map(|t| raw(&t)), Some(raw(&b.texture)));
+        assert!(T1C[T1C_B_ENTRIES].load(Relaxed) > b_entries);
+        // And made at once in a table's slot: the list's copy too.
+        assert!(heap.make_at_in(index + 2, &View::Shader(this as usize, None), Some(&even)));
+        assert_eq!(heap.kept_for_test(index + 2).map(|t| raw(&t)), Some(raw(&a.texture)));
+        assert!(heap.make_at_in(index + 2, &View::Shader(this as usize, None), Some(&odd)));
+        assert_eq!(heap.kept_for_test(index + 2).map(|t| raw(&t)), Some(raw(&b.texture)));
+        // Without a list (the mirror's slots): A.
+        assert!(heap.make_at_in(index + 2, &View::Shader(this as usize, None), None));
+        assert_eq!(heap.kept_for_test(index + 2).map(|t| raw(&t)), Some(raw(&a.texture)));
+        TEST_COPIES.set(false);
+        heap.release(heap.id(), index, 3, true);
+        even.close();
+        odd.close();
+        crate::resource::unpair(this as usize, &pair);
+        drop((even, odd, heap, pair, a, b));
+        release(this);
+    }
+
+    /// On the card: a pair whose copies hold different texels; a table made
+    /// for a title list of each parity (its entry made by the table path,
+    /// `make_at_in`; the texture moved to a shader read by the list's
+    /// states); a compute shader copies the texel it reads through the
+    /// table to a buffer: A's for the even list, B's for the odd one.
+    #[test]
+    fn a_table_made_for_a_list_reads_the_copy_of_its_parity() {
+        use crate::descriptor::View;
+        use crate::descriptor::host::HostHeap;
+        use windows::Win32::Graphics::Direct3D12::*;
+        const RENDER_TARGET: u32 = 0x4;
+        const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+        const CS: &str = r#"
+#define RS "DescriptorTable(SRV(t0)), UAV(u0)"
+Texture2D<float4> source : register(t0);
+RWByteAddressBuffer output : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    output.Store(0, (uint)round(source.Load(int3(0, 0, 0)).x * 255.0));
+}
+"#;
+        let Some(host) = crate::host::host() else { return };
+        let _ = host.log_messages();
+        let Some(this) = target() else { return };
+        let Some((pair, b)) = title_pair(this) else {
+            release(this);
+            return;
+        };
+        let a = pair.a.clone();
+        TEST_COPIES.set(true);
+        // A and B told apart: 64 and 191 in their first channel.
+        let clear = host.new_list().expect("a host list");
+        for (copy, value) in [(&a, 64.0f32 / 255.0), (&b, 191.0 / 255.0)] {
+            clear.use_copy_for_test(copy, RENDER_TARGET);
+            let rtv = host.rtv(Some(&copy.texture), None);
+            // SAFETY: an open list; a view of a live texture in the state the list has it in.
+            unsafe { clear.list.ClearRenderTargetView(rtv, &[value, 0.0, 0.0, 1.0], None) };
+        }
+        clear.close();
+        host.execute(&[&clear]);
+        let code = crate::host::compile(CS, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("the test's shader");
+        // SAFETY: compiled code and a live device.
+        let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &code) }.expect("a root signature");
+        // SAFETY: the root signature and code outlive the call.
+        let pso: ID3D12PipelineState = unsafe {
+            host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            })
+        }
+        .expect("a pipeline");
+        let (output, output_ptr) = host.shared_buffer(256).expect("an output buffer");
+        let heap = HostHeap::new(false, 4).expect("a view heap");
+        let read = |parity: u8| -> u32 {
+            let list = title_list(host, parity);
+            let index = heap.dynamic(1).expect("a dynamic slot");
+            assert!(heap.make_at_in(index, &View::Shader(this as usize, None), Some(&list)));
+            // (The copy the entry describes is the one the list's states move.)
+            crate::list::ensure_state(&list, this, NON_PIXEL_SHADER_RESOURCE);
+            // SAFETY: an open list, live objects; the mapping holds a dword.
+            unsafe {
+                output_ptr.cast::<u32>().write_volatile(0xDEAD_BEEF);
+                list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                list.list.SetComputeRootDescriptorTable(0, heap.gpu_handle(index));
+                list.list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
+                list.list.Dispatch(1, 1, 1);
+            }
+            list.close();
+            host.execute(&[&list]);
+            heap.release(heap.id(), index, 1, true);
+            // SAFETY: the submission has run; the mapping holds a dword.
+            unsafe { output_ptr.cast::<u32>().read_volatile() }
+        };
+        assert_eq!(read(0), 64, "an even list reads copy A");
+        assert_eq!(read(1), 191, "an odd list reads copy B");
+        assert_eq!(read(0), 64, "and an even one A again");
+        assert_eq!(host.log_messages(), None);
+        TEST_COPIES.set(false);
+        crate::resource::unpair(this as usize, &pair);
+        drop((heap, pair, a, b));
         release(this);
     }
 }

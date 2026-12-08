@@ -2268,6 +2268,7 @@ mod tests {
             stores_by_address: false,
             writes: stores,
             picks: Default::default(),
+            heap_picks: Default::default(),
             replaced: false,
         }));
         Arc::new(Shader {

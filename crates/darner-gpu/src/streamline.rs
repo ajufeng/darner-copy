@@ -2065,8 +2065,16 @@ fn validate(up: &Upscale) -> Result<(), &'static str> {
 /// Frame generation: what the present after this list's submission tags,
 /// noted on the host list ([`submitted`] then makes it the latest).
 fn note(host: &crate::host::HostList, up: &Upscale, id: u64, snapshot: bool) {
-    let (Some(depth), Some(motion)) =
-        (crate::resource::host_copy(up.resources[DEPTH].0), crate::resource::host_copy(up.resources[MOTION].0))
+    // `DARNER_FRAME_TWINS=1`: copied into the snapshot in this list, the
+    // list's copies; tagged as they are for the present, which reads them
+    // outside any list, copy A, so such textures are not twinned.
+    if crate::twins::copies() && !snapshot {
+        for input in [DEPTH, MOTION] {
+            crate::resource::twin_refused(up.resources[input].0, &host.frame_twins);
+        }
+    }
+    let copy = |resource| if snapshot { crate::resource::host_copy_in(resource, host) } else { crate::resource::host_copy(resource) };
+    let (Some(depth), Some(motion)) = (copy(up.resources[DEPTH].0), copy(up.resources[MOTION].0))
     else {
         if fsr::ml_active() {
             once!(warn, "FSR 4: upscale depth or motion has no host copy");
