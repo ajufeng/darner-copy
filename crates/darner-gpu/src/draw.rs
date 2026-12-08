@@ -1217,6 +1217,9 @@ struct Batch {
     wrote: bool,
     /// A shader since that stores by address (`DARNER_INDIRECT_BATCH=3`).
     anywhere: bool,
+    /// What may have changed since the pass, if the batch was opened widened
+    /// (`crate::indirect::wide`).
+    wide: Option<Box<crate::indirect::wide::Open>>,
 }
 
 /// The host copies arguments were read from last: what a batch opens with,
@@ -1278,6 +1281,9 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// `DARNER_INDIRECT_BATCH_WIDE`: the batches of the host list recorded
+    /// into now, counted (`crate::indirect::wide`).
+    wide_tally: crate::indirect::wide::Tally,
     /// Nothing that writes through shaders, copies or clears was recorded
     /// in this host list since its last full wait ([`quiet_waits`]).
     quiet: bool,
@@ -3458,7 +3464,7 @@ impl State {
         self.stencil = None;
         self.depth_bounds = None;
         self.window = None;
-        self.batch = None;
+        self.end_batch(crate::indirect::wide::End::Other);
         #[cfg(feature = "diagnostics")]
         self.user.clear();
         self.ambient_tables.clear();
@@ -3513,7 +3519,7 @@ impl State {
         self.stencil = None;
         self.depth_bounds = None;
         self.window = None;
-        self.batch = None;
+        self.end_batch(crate::indirect::wide::End::Other);
         #[cfg(feature = "diagnostics")]
         self.user.clear();
         self.ambient_tables.clear();
@@ -4611,6 +4617,13 @@ impl State {
         // The card meter's count of the pipeline's draws and dispatches
         // (`DARNER_CARD_METER_PIPELINES=1`).
         list.metered_command();
+        // `DARNER_INDIRECT_BATCH_WIDE`: the list's draws, for the count's split.
+        if crate::indirect::wide::counting() {
+            self.wide_list(list);
+            if !compute {
+                self.wide_tally.drew();
+            }
+        }
         // `DARNER_FRAME_BESIDE=check`: the title's draws and dispatches by list.
         crate::host::q2::beside::work(list, compute);
         // `DARNER_OVERLAP_CENSUS=1`: a draw or dispatch, with its pipeline.
@@ -7436,7 +7449,7 @@ impl State {
             let access = self.barstat_access(p, true);
             self.bar.dispatch(access, false);
         }
-        self.buffers_written();
+        self.buffers_written(p);
         crate::tally::add(&DISPATCHED, 1);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on(role)
@@ -10059,13 +10072,76 @@ impl State {
         }
     }
 
-    /// Shaders that can write buffers were recorded: arguments may be others
-    /// from here on.
-    fn buffers_written(&mut self) {
+    /// Shaders that can write buffers were recorded (a dispatch of `p`):
+    /// arguments may be others from here on.
+    fn buffers_written(&mut self, p: &HostPipeline) {
         self.quiet = false;
         match &mut self.batch {
             Some(batch) if batches() >= 2 => batch.wrote = true,
-            batch => *batch = None,
+            _ => self.end_batch(crate::indirect::wide::End::Dispatch),
+        }
+        if self.batch.as_ref().is_some_and(|b| b.wide.is_some()) {
+            self.wide_wrote(p, true);
+        }
+    }
+
+    /// The batch open, if any, ends (counted, `crate::indirect::wide`), unless
+    /// `DARNER_INDIRECT_BATCH_ENDS` leaves `why` out (a test setting).
+    fn end_batch(&mut self, why: crate::indirect::wide::End) {
+        use crate::indirect::wide;
+        if self.batch.is_none() {
+            return;
+        }
+        if !wide::ends(why) {
+            self.wide_tally.kept(why);
+            return;
+        }
+        self.batch = None;
+        if wide::counting() {
+            self.wide_tally.ended(why);
+        }
+    }
+
+    /// `DARNER_INDIRECT_BATCH_WIDE=1`: a draw or dispatch of `p` was recorded
+    /// with a widened batch open: what it binds writable is noted in it, or
+    /// that its writes are not known. A draw whose writes are not known ends
+    /// the batch. A program that stores to no buffer writes nothing there.
+    fn wide_wrote(&mut self, p: &HostPipeline, compute: bool) {
+        use crate::indirect::wide::{End, Writes};
+        if !p.stages.iter().any(|stage| stage.translated().stores) {
+            return;
+        }
+        let known = !crate::pipeline::is_builder(self.pipeline as This)
+            && !p.stages.iter().any(|stage| {
+                let t = stage.translated();
+                t.stores_by_address || crate::twins::heap_picker(&stage.shader, t)
+            });
+        let access = if known { self.barstat_access(p, compute) } else { None };
+        let ranges: Option<Vec<(u64, u64)>> = access.map(|a| {
+            a.0.iter()
+                .filter_map(|&(key, write)| match key {
+                    crate::barstat::Key::Range(s, e) if write => Some((s, e)),
+                    _ => None,
+                })
+                .collect()
+        });
+        if ranges.is_none() && !compute {
+            self.end_batch(End::StoringDraw);
+            return;
+        }
+        if let Some(open) = self.batch.as_mut().and_then(|b| b.wide.as_mut()) {
+            open.wrote(ranges.as_deref().map_or(Writes::Unknown, Writes::Known));
+        }
+    }
+
+    /// `DARNER_INDIRECT_BATCH_WIDE`: `list` is the host list recorded into:
+    /// if it is another than before, the counts of that one are done, and a
+    /// batch of it ends here (as at the next execution, [`State::batched`]).
+    fn wide_list(&mut self, list: &HostList) {
+        let key = (list as *const HostList as usize, list.recording());
+        if !self.wide_tally.counts(key) {
+            self.end_batch(crate::indirect::wide::End::ListEnd);
+            self.wide_tally.begin(key);
         }
     }
 
@@ -10163,7 +10239,11 @@ impl State {
             self.bar.other_work();
         }
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
-            self.batch = None;
+            match p {
+                // (`DARNER_INDIRECT_BATCH_WIDE=1`: what it binds writable is noted instead.)
+                Some(p) if self.batch.as_ref().is_some_and(|b| b.wide.is_some()) => self.wide_wrote(p, false),
+                _ => self.end_batch(crate::indirect::wide::End::StoringDraw),
+            }
         }
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().writes)) {
             self.quiet = false;
@@ -10206,22 +10286,44 @@ impl State {
         self.quiet = true;
     }
 
-    /// A buffer was copied to: what was clamped of it ahead is clamped anew.
-    pub(crate) fn copied(&mut self) {
+    /// `len` bytes of title memory from `to` on were copied to on the card:
+    /// what was clamped of them ahead is clamped anew (a widened batch
+    /// notes the range, `crate::indirect::wide`).
+    pub(crate) fn copied(&mut self, to: u64, len: u64) {
         self.quiet = false;
         if crate::barstat::on() {
             self.bar.other_work();
         }
         self.window = None;
-        self.batch = None;
+        match self.batch.as_mut().and_then(|b| b.wide.as_mut()) {
+            Some(open) => open.wrote(crate::indirect::wide::Writes::Known(&[(to, to.saturating_add(len))])),
+            None => self.end_batch(crate::indirect::wide::End::Copy),
+        }
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
+        self.synced_on(crate::indirect::wide::Cover::All);
+    }
+
+    /// [`State::synced`] by a wait that covers `cover` of title memory.
+    pub(crate) fn synced_on(&mut self, cover: crate::indirect::wide::Cover) {
         self.targets_synced = false;
         self.last_depth_state = 0;
-        if self.batch.as_ref().is_some_and(|b| b.wrote && (batches() != 3 || b.anywhere)) {
-            self.batch = None;
+        self.wait_ends(cover, crate::indirect::wide::End::WaitAfterWrite);
+    }
+
+    /// Whether the open batch ends at a wait of the title's (`cover`): after
+    /// what may have written its records ([`batches`], `crate::indirect::wide`).
+    fn wait_ends(&mut self, cover: crate::indirect::wide::Cover, why: crate::indirect::wide::End) {
+        use crate::indirect::wide::End;
+        let end = match &self.batch {
+            Some(Batch { wide: Some(open), .. }) => open.ends_at_wait(cover).then_some(End::UnknownThenWait),
+            Some(b) => (b.wrote && (batches() != 3 || b.anywhere)).then_some(why),
+            None => None,
+        };
+        if let Some(why) = end {
+            self.end_batch(why);
         }
     }
 
@@ -10240,21 +10342,31 @@ impl State {
         const SLOT: u32 = crate::indirect::batch::SLOT;
         const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
+        use crate::indirect::wide::{self, End};
+        if wide::counting() {
+            self.wide_list(list);
+        }
         // Another host list, or this one after its reset ([`windows`]).
         if list.first_use(BATCH_USE) {
-            self.batch = None;
+            self.end_batch(End::ListEnd);
         }
         // A draw after dispatches waits for them.
         if kind != DISPATCH {
-            self.synced();
+            self.targets_synced = false;
+            self.last_depth_state = 0;
+            self.wait_ends(wide::Cover::All, End::DrawAfterWrite);
         }
         // (Also with 2: a record a shader since the pass is declared to write is clamped after
         // that shader. The title's meshlet culling runs three indirect dispatches with no wait
         // between them, the last reading arguments the first two write; clamped in their batch,
         // it read stale ones, and an Arc A770 lost its device there, about 110 s in, in both
         // fast runs, but not with each dispatch clamped on its own (VIctory-NVIDIA's docs/arc-a770.md).)
-        if batches() >= 2 && self.batch.is_some() && list.batch_written(arguments, len) {
-            self.batch = None;
+        // (`DARNER_INDIRECT_BATCH_WIDE=1`: also a record in a range bound writable since the pass.)
+        if batches() >= 2
+            && let Some(b) = &self.batch
+            && (list.batch_written(arguments, len) || b.wide.as_ref().is_some_and(|o| !o.may_join(arguments, len)))
+        {
+            self.end_batch(End::RecordWritten);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::BatchArgsWritten, 1);
         }
@@ -10262,16 +10374,31 @@ impl State {
         if let Some(b) = &mut self.batch
             && let Some(at) = b.table.place(id, offset, kind)
         {
+            if let Some(open) = &mut b.wide {
+                open.joined(arguments, len);
+            }
+            if wide::counting() {
+                self.wide_tally.executed();
+            }
             return Some((b.scratch.clone(), at, SLOT, false));
         }
-        self.batch = None;
+        self.end_batch(End::TableFull);
         // What is held back runs before the new batch's pass.
         unsettle_indirect(list);
         let wait = self.wait_needed(list);
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args), wait)?;
         self.forget_compute_bind();
         let at = table.place(id, offset, kind)?;
-        self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, anywhere: false });
+        let wide = wide::widens().then(|| {
+            let mut open = Box::<wide::Open>::default();
+            open.joined(arguments, len);
+            open
+        });
+        self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, anywhere: false, wide });
+        if wide::counting() {
+            self.wide_tally.opened();
+            self.wide_tally.executed();
+        }
         if batches() >= 2 {
             list.batch_opened();
         }
@@ -10697,7 +10824,7 @@ impl State {
                 });
                 self.bar.dispatch(access, true);
             }
-            self.buffers_written();
+            self.buffers_written(p);
         } else {
             self.drew(Some(p));
         }

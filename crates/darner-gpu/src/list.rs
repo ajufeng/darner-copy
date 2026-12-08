@@ -1622,17 +1622,38 @@ fn uav_waits(this: This, list: &crate::host::HostList, host: &mut [Barrier], on_
     (n, all)
 }
 
+/// The title memory a barrier call covers, for a widened batch of clamps
+/// (`crate::indirect::wide::Cover`): the buffers it names; `None` (all of
+/// it) if it holds an aliasing barrier or an unordered-access barrier on no
+/// resource. Textures cover none.
+#[cfg(windows)]
+fn barrier_cover(barriers: &[Barrier]) -> Option<Vec<(u64, u64)>> {
+    let mut ranges = Vec::new();
+    for b in barriers {
+        if b.kind == 1 || b.first.is_null() {
+            return None;
+        }
+        if let Some((data, size)) = crate::resource::buffer_bytes(b.first) {
+            ranges.push((data as u64, data as u64 + size));
+        }
+    }
+    Some(ranges)
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
-        if count > 0 {
-            with_state(this, |_, state| state.synced());
-        }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        if count > 0 {
+            match crate::indirect::wide::widens().then(|| barrier_cover(barriers)).flatten() {
+                Some(ranges) => with_state(this, |_, state| state.synced_on(crate::indirect::wide::Cover::Ranges(&ranges))),
+                None => with_state(this, |_, state| state.synced()),
+            }
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         let on_buffers = barriers.iter().any(|b| {
@@ -1836,7 +1857,7 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     let placed = list.place_copy(to as usize, from as usize, len);
     let late = !placed && crate::host::place::late_size_copy(to as usize, from as usize, len);
     if placed {
-        with_state(this, |_, state| state.copied());
+        with_state(this, |_, state| state.copied(to as u64, len as u64));
     } else if late {
         list.defer_write(to, Written::From(from as u64), len);
     } else {
@@ -3157,7 +3178,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         crate::overlap::copy(list, dst, src, len);
         let len = len as usize;
         if list.place_copy(dst as usize, src as usize, len) {
-            with_state(this, |_, state| state.copied());
+            with_state(this, |_, state| state.copied(dst, len as u64));
             return;
         }
         crate::watch::step_writes(dst as usize, len);
