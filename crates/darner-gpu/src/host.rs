@@ -3167,6 +3167,11 @@ pub(crate) struct HostList {
     /// back when the list is reset (every submission of it has run).
     /// With it, when its allocator was made ([`allocator_trim`]).
     prelude: Mutex<Option<(Prelude, u64)>>,
+    /// `DARNER_FRAME_BESIDE=1` (R7, `q2::beside_run`), a compute list only:
+    /// its prelude of compute-legal states alone, recorded as a compute list
+    /// so it runs on the compute queue in the list's own call; made when
+    /// first needed, kept with the list.
+    prelude_compute: Mutex<Option<Prelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -3551,6 +3556,19 @@ enum PreludeItem {
     /// A barrier on every resource, carried from a title list left out
     /// ([`few`]): a UAV one, and an aliasing one with `alias`.
     Carry { alias: bool },
+}
+
+/// R7 (`DARNER_FRAME_BESIDE=1`): what a prelude records is barriers alone,
+/// each naming states a compute list may name before and after: carried
+/// barriers, and plans with nothing but legal barriers (`q2::PRE_` bits).
+fn compute_prelude(items: &[PreludeItem]) -> bool {
+    items.iter().all(|item| match item {
+        PreludeItem::Carry { .. } => true,
+        PreludeItem::Plan(p) => {
+            let kind = p.q2_kind();
+            kind & !(q2::PRE_STATES | q2::PRE_LEGAL) == 0 && (kind & q2::PRE_STATES == 0 || kind & q2::PRE_LEGAL != 0)
+        }
+    })
 }
 
 impl PreludeJob {
@@ -10356,6 +10374,7 @@ impl Host {
                 allocator: Mutex::new(allocator),
                 lease: Mutex::new(lease),
                 prelude_leases: Mutex::default(),
+                prelude_compute: Mutex::default(),
                 list7: list.cast::<ID3D12GraphicsCommandList7>().ok(),
                 engine,
                 list,
@@ -16421,6 +16440,12 @@ impl HostList {
     /// and barriers carried from title lists left out, [`few`]) into this
     /// list's prelude command allocator and list.
     fn record_prelude(&self, items: &[PreludeItem]) -> Option<ID3D12CommandList> {
+        // R7 (`DARNER_FRAME_BESIDE=1`): legal states alone ahead of a compute
+        // list record as a compute list; anything else stays a direct list
+        // before it (a call of its own on the direct queue).
+        if self.engine == q2::Engine::Compute && q2::beside_run() && compute_prelude(items) {
+            return self.record_compute_prelude(items);
+        }
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_none() {
             let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
@@ -16593,6 +16618,65 @@ impl HostList {
         }
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
+        }
+        list.cast().ok()
+    }
+
+    /// [`HostList::record_prelude`] of a compute list's prelude of
+    /// compute-legal barriers alone ([`compute_prelude`]), as a compute list
+    /// on an allocator of its own (never shared, never pooled: it lives as
+    /// long as the list, and is reset only when it records again, after
+    /// every submission of the list has run, as the direct prelude's).
+    fn record_compute_prelude(&self, items: &[PreludeItem]) -> Option<ID3D12CommandList> {
+        let mut held = self.prelude_compute.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = held.is_none();
+        if fresh {
+            // SAFETY: plain object creation.
+            let made: windows::core::Result<Prelude> = unsafe {
+                host().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL)).and_then(|h| {
+                    let allocator: ID3D12CommandAllocator = h.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
+                    let list: ID3D12GraphicsCommandList =
+                        h.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None)?;
+                    list.Close()?;
+                    Ok((allocator, list))
+                })
+            };
+            match made {
+                Ok(p) => *held = Some(p),
+                Err(e) => fail(format_args!("no compute list for a state prelude ({e})")),
+            }
+        }
+        let Some((allocator, list)) = held.as_ref() else {
+            fail(format_args!("no compute list for a state prelude"));
+        };
+        // SAFETY: the list is not executing (see above); the textures are
+        // live; every barrier names compute-legal states ([`compute_prelude`]).
+        let recorded = unsafe {
+            (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
+                list.Reset(allocator, None)?;
+                let whole = crate::marks::list(list, crate::marks::ListKind::Prelude);
+                for item in items {
+                    match item {
+                        PreludeItem::Carry { alias } => {
+                            let mut carried = vec![global_uav()];
+                            if *alias {
+                                carried.push(global_aliasing());
+                            }
+                            crate::barstat::rb(list, &carried);
+                        }
+                        PreludeItem::Plan(plan) => {
+                            if !plan.barriers.is_empty() {
+                                crate::barstat::rb(list, &plan.barriers);
+                            }
+                        }
+                    }
+                }
+                drop(whole);
+                list.Close()
+            })
+        };
+        if let Err(e) = recorded {
+            fail(format_args!("a host state prelude of a compute list did not record ({e})"));
         }
         list.cast().ok()
     }
@@ -21966,6 +22050,7 @@ impl Meter {
         call_us: Option<u64>,
     ) {
         crate::pipeline::presented();
+        q2::beside_presented();
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "darner_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]

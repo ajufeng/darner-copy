@@ -813,6 +813,22 @@ pub(crate) enum Op {
     ComputeWaitsSide(u64, Why),
 }
 
+impl Op {
+    /// A queue waits on the card for another queue's fence.
+    fn waits(&self) -> bool {
+        matches!(
+            self,
+            Op::DirectWaits(..)
+                | Op::ComputeWaitsHost(..)
+                | Op::ComputeWaitsMark(..)
+                | Op::SideWaitsHost(..)
+                | Op::SideWaitsCompute(..)
+                | Op::SideWaitsMark(..)
+                | Op::ComputeWaitsSide(..)
+        )
+    }
+}
+
 /// What the planner is told of a submission.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Shape<'a> {
@@ -979,6 +995,11 @@ pub(crate) struct Planner {
     /// last flight every one up to which a title wait was passed for.
     passed: Vec<u64>,
     passed_through: u64,
+    /// `DARNER_FRAME_BESIDE=1` ([`beside_run`], R1): a submission whose last
+    /// call is on the compute queue ends there with no join, and
+    /// [`Planner::carried`] is its end until a direct call waits for it.
+    beside: bool,
+    carried: Option<End>,
 }
 
 impl Planner {
@@ -1092,7 +1113,7 @@ impl Planner {
     /// (which takes I3' for card syncs with it).
     pub(crate) fn with_ranges(narrow: Narrow, ranges: bool) -> Planner {
         let narrow = Narrow { layer: narrow.layer || ranges, ..narrow };
-        Planner { narrow, ranges, ..Default::default() }
+        Planner { narrow, ranges, beside: ranges && beside_run(), ..Default::default() }
     }
 
     /// A send of the layer's own to the direct queue (I3).
@@ -1387,6 +1408,18 @@ impl Planner {
                     }
                 }
             }
+            // R1: the first direct call after a submission that ended on the
+            // compute queue unjoined comes after all of it (the title's next
+            // submission to its queue comes after all of the one before);
+            // nothing new where a wait above covers it.
+            if engine == Engine::Direct
+                && let Some(end) = self.carried.take()
+            {
+                if end.value > self.d_waited {
+                    BESIDE_STATS[B_CARRIED].fetch_add(1, Relaxed);
+                }
+                self.direct_waits(&mut ops, end, Why::Stretch);
+            }
             // S4: a direct call behind stretches of this submission not
             // waited for waits for the latest one it may depend on: one with
             // a full title barrier after its work, any if the call has one
@@ -1445,7 +1478,12 @@ impl Planner {
         // S4: the submission's end on the direct queue stands behind its
         // stretches, also where it ended on one (the title's next submission
         // to its queue comes after all of this one).
-        if let Some((last, _)) = open.last() {
+        // R1 (`DARNER_FRAME_BESIDE=1`): not where its last call is on the
+        // compute queue: it ends there, and the next direct call waits.
+        let unjoined = self.beside && on == Some(Engine::Compute) && !s.sync && !ours && !open.is_empty();
+        if let Some((last, _)) = open.last()
+            && !unjoined
+        {
             let last = *last;
             if last.value > self.d_waited {
                 STRETCH_STATS[S_JOINED].fetch_add(1, Relaxed);
@@ -1457,7 +1495,15 @@ impl Planner {
         // fence on the direct queue always.
         let mut end = None;
         if on == Some(Engine::Compute) {
-            let ended = self.signal_compute(&mut ops);
+            // (Unjoined behind a stretch: its signal is the end.)
+            let ended = match stretch_ended {
+                Some(e) if unjoined && e.value == self.cseq => e,
+                _ => self.signal_compute(&mut ops),
+            };
+            if unjoined {
+                BESIDE_STATS[B_UNJOINED].fetch_add(1, Relaxed);
+                self.carried = Some(ended);
+            }
             if s.sync {
                 self.direct_waits(&mut ops, ended, Why::End);
             } else {
@@ -1985,6 +2031,99 @@ pub(crate) fn stretch_mode() -> StretchMode {
     })
 }
 
+/// `DARNER_FRAME_BESIDE=1` (T2c, with `DARNER_ASYNC_QUEUE=1`,
+/// `DARNER_Q2_RANGES=1` and `DARNER_STRETCH_QUEUE=1`; off by default; `check`
+/// is [`beside`]'s and changes nothing here): a submission whose last call
+/// is on the compute queue ends there, with no join of the direct queue (R1);
+/// the next direct call, of any later submission, waits on the card for that
+/// end. A prelude of compute-legal states alone ahead of a compute host list
+/// records as a compute list and runs in the stretch's call (R7).
+pub(crate) fn beside_run() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if !std::env::var("DARNER_FRAME_BESIDE").is_ok_and(|v| v.trim() == "1") {
+            return false;
+        }
+        let mut missing = Vec::new();
+        if mode() != Mode::Overlap {
+            missing.push("DARNER_ASYNC_QUEUE=1");
+        }
+        if !ranges() {
+            missing.push("DARNER_Q2_RANGES=1");
+        }
+        if stretch_mode() != StretchMode::On {
+            missing.push("DARNER_STRETCH_QUEUE=1");
+        }
+        if !missing.is_empty() {
+            tracing::warn!("DARNER_FRAME_BESIDE=1 is left off on the card: it needs {}", missing.join(", "));
+            return false;
+        }
+        tracing::info!(
+            least = stretch_least(),
+            "DARNER_FRAME_BESIDE=1: submissions ending on the compute queue end there (no join); the next direct call waits on \
+             the card; legal state preludes of compute lists run on the compute queue; a line every {BESIDE_LINE_FRAMES} frames"
+        );
+        true
+    })
+}
+
+/// Frames between two lines of [`beside_presented`].
+const BESIDE_LINE_FRAMES: u64 = 2000;
+
+/// With [`beside_run`], since the last line: frames, compute pieces (`Run`s
+/// on the compute queue), of them those that followed a compute piece with
+/// no direct one between (chained), waits on the card between the queues,
+/// submissions that ended on the compute queue without a join, and direct
+/// calls that waited for such an end.
+static BESIDE_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const B_FRAMES: usize = 0;
+const B_PIECES: usize = 1;
+const B_CHAINED: usize = 2;
+const B_CARD_WAITS: usize = 3;
+const B_UNJOINED: usize = 4;
+const B_CARRIED: usize = 5;
+
+/// The queue of the last `Run` sent (0 none, 1 direct, 2 compute; [`B_CHAINED`]).
+static LAST_RUN: AtomicU64 = AtomicU64::new(0);
+
+/// CPU waits for the compute queue ([`wait_compute`]) with [`beside_run`],
+/// by the waiting thread's name, since the last line.
+static BESIDE_CPU_WAITS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+
+fn beside_cpu_wait() {
+    let name = std::thread::current().name().unwrap_or("(unnamed)").to_owned();
+    let mut waits = BESIDE_CPU_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    match waits.iter_mut().find(|(n, _)| *n == name) {
+        Some((_, n)) => *n += 1,
+        None => waits.push((name, 1)),
+    }
+}
+
+/// A frame was presented: with [`beside_run`], a line every
+/// [`BESIDE_LINE_FRAMES`] frames.
+pub(crate) fn beside_presented() {
+    if !beside_run() {
+        return;
+    }
+    let frames = BESIDE_STATS[B_FRAMES].fetch_add(1, Relaxed) + 1;
+    if frames < BESIDE_LINE_FRAMES {
+        return;
+    }
+    BESIDE_STATS[B_FRAMES].store(0, Relaxed);
+    let per = |i: usize| BESIDE_STATS[i].swap(0, Relaxed) as f64 / frames as f64;
+    let (pieces, chained, waits, unjoined, carried) = (per(B_PIECES), per(B_CHAINED), per(B_CARD_WAITS), per(B_UNJOINED), per(B_CARRIED));
+    let cpu: Vec<(String, u64)> = std::mem::take(&mut *BESIDE_CPU_WAITS.lock().unwrap_or_else(|e| e.into_inner()));
+    let cpu_total = cpu.iter().map(|(_, n)| *n).sum::<u64>() as f64 / frames as f64;
+    let by: Vec<String> = cpu.iter().map(|(name, n)| format!("{name} {:.2}", *n as f64 / frames as f64)).collect();
+    tracing::info!(
+        "DARNER_FRAME_BESIDE=1, a frame over {frames}: {pieces:.1} pieces on the compute queue ({chained:.1} right behind \
+         another), {waits:.1} waits on the card between the queues, {unjoined:.1} submissions ended on the compute queue \
+         unjoined, {carried:.1} direct calls waited for such an end; CPU waits for the compute queue {cpu_total:.2} (by thread: \
+         {})",
+        if by.is_empty() { "none".to_owned() } else { by.join(", ") }
+    );
+}
+
 /// Whether stretches are cut out of the title's direct lists now: asked
 /// for, and the title's compute lists record as compute lists.
 pub(crate) fn stretches() -> bool {
@@ -2179,6 +2318,9 @@ fn call_marks(calls: &[(std::ops::Range<usize>, Engine)], raws: &[usize], runs: 
                         m.textures.extend_from_slice(&r.textures);
                     }
                     (None, Some(next)) if *engine == Engine::Direct => m.textures.extend_from_slice(&next.textures),
+                    // (R7, `DARNER_FRAME_BESIDE=1`: a prelude of legal states
+                    // recorded as a compute list, leading its run.)
+                    (None, Some(next)) if beside_run() => m.textures.extend_from_slice(&next.textures),
                     _ => {
                         m.stretch = false;
                         m.full = true;
@@ -2545,6 +2687,9 @@ unsafe fn send_overlap(
     let State { ring, .. } = &mut *state;
     let mut run_at = 0usize;
     for op in planned.ops {
+        if beside_run() && op.waits() {
+            BESIDE_STATS[B_CARD_WAITS].fetch_add(1, Relaxed);
+        }
         // SAFETY: the caller's closed lists, each on a queue of its type;
         // our fences and queues; each wait for a value signalled before it.
         unsafe {
@@ -2554,6 +2699,15 @@ unsafe fn send_overlap(
                         Engine::Direct => main,
                         Engine::Compute => &q.compute,
                     };
+                    if beside_run() {
+                        let was = LAST_RUN.swap(1 + engine as u64, Relaxed);
+                        if engine == Engine::Compute {
+                            BESIDE_STATS[B_PIECES].fetch_add(1, Relaxed);
+                            if was == 1 + Engine::Compute as u64 {
+                                BESIDE_STATS[B_CHAINED].fetch_add(1, Relaxed);
+                            }
+                        }
+                    }
                     if compute {
                         STATS[if engine == Engine::Compute { COMPUTE_SENT } else { DIRECT_SENT }]
                             .fetch_add(range.len() as u64, Relaxed);
@@ -2681,6 +2835,9 @@ pub(crate) fn wait_compute(value: u64, event: HANDLE) {
     unsafe {
         if q.done.GetCompletedValue() >= seq {
             return;
+        }
+        if beside_run() {
+            beside_cpu_wait();
         }
         match q.done.SetEventOnCompletion(seq, event) {
             Ok(()) if !event.0.is_null() => {
@@ -4203,6 +4360,85 @@ mod tests {
         let t = q.plan(&[(0..1, C), (1..2, D)], 2, &Shape { stretch: &first, ..shape(2, TITLE_DIRECT) }, 0, &Passed::default());
         assert_eq!(t.ops[..2], [Op::Mark(1), Op::ComputeWaitsMark(1, Why::Part)]);
         assert_eq!(stretch_pairs(&t.ops, &first), (1, 0));
+    }
+
+    /// A planner as with `DARNER_FRAME_BESIDE=1` (R1).
+    fn beside_planner() -> Planner {
+        Planner { beside: true, ..Planner::with_ranges(Narrow::default(), true) }
+    }
+
+    /// R1: a submission whose last call is a stretch ends on the compute
+    /// queue, its signal the end, with no join of the direct queue; it lands
+    /// by the compute fence (I5).
+    #[test]
+    fn lighting_ends_on_compute_without_a_join() {
+        let marks = [direct_mark(false, &[]), stretch_mark(true, &[2])];
+        let mut p = beside_planner();
+        let s = p.plan(&D_S_D[..2], 7, &Shape { stretch: &marks, ..shape(1, TITLE_DIRECT) }, 0, &Passed::default());
+        assert_eq!(
+            s.ops,
+            vec![Op::Run(0..1, D), Op::Mark(1), Op::ComputeWaitsMark(1, Why::Part), Op::Run(1..2, C), Op::SignalCompute(1), Op::SignalHost(7)]
+        );
+        assert_eq!(s.end, End { engine: C, value: 1, at: 1 });
+        assert_eq!(p.seq_at(7), 1);
+        assert_eq!(p.prefix(7, 0), 6, "not landed before the compute fence");
+        assert_eq!(p.prefix(7, 1), 7);
+    }
+
+    /// R1: the next direct call, of a later submission, waits on the card
+    /// for the end of the one before; once only.
+    #[test]
+    fn next_direct_call_of_the_frame_waits_for_open_stretches() {
+        let marks = [direct_mark(false, &[]), stretch_mark(false, &[2])];
+        let mut p = beside_planner();
+        p.plan(&D_S_D[..2], 7, &Shape { stretch: &marks, ..shape(1, TITLE_DIRECT) }, 0, &Passed::default());
+        let t = p.plan(&[(0..1, D)], 8, &shape(2, TITLE_DIRECT), 0, &Passed::default());
+        assert_eq!(t.ops, vec![Op::DirectWaits(1, Why::Stretch), Op::Run(0..1, D), Op::SignalHost(8)]);
+        let u = p.plan(&[(0..1, D)], 9, &shape(3, TITLE_DIRECT), 0, &Passed::default());
+        assert_eq!(u.ops, vec![Op::Run(0..1, D), Op::SignalHost(9)]);
+    }
+
+    /// Chaining: stretches of consecutive submissions with no direct work
+    /// between follow each other on the compute queue with no wait; a direct
+    /// call after them waits for the one before its own submission and runs
+    /// beside its own free stretch (S4); every wait is for a value signalled
+    /// before it.
+    #[test]
+    fn consecutive_stretches_chain_on_the_compute_queue() {
+        let mut p = beside_planner();
+        let a = [direct_mark(false, &[]), stretch_mark(false, &[2])];
+        p.plan(&D_S_D[..2], 7, &Shape { stretch: &a, ..shape(1, TITLE_DIRECT) }, 0, &Passed::default());
+        let b = [stretch_mark(false, &[4])];
+        let s = p.plan(&[(0..1, C)], 8, &Shape { stretch: &b, ..shape(2, TITLE_DIRECT) }, 0, &Passed::default());
+        assert_eq!(s.ops, vec![Op::Run(0..1, C), Op::SignalCompute(2), Op::SignalHost(8)]);
+        let c = [stretch_mark(false, &[5]), direct_mark(false, &[3])];
+        let t = p.plan(&[(0..1, C), (1..2, D)], 9, &Shape { stretch: &c, ..shape(3, TITLE_DIRECT) }, 0, &Passed::default());
+        assert_eq!(
+            t.ops,
+            vec![
+                Op::Run(0..1, C),
+                Op::SignalCompute(3),
+                Op::DirectWaits(2, Why::Stretch),
+                Op::Run(1..2, D),
+                Op::DirectWaits(3, Why::Stretch),
+                Op::SignalHost(9),
+            ]
+        );
+        assert_eq!(t.end.engine, D, "its last call direct: joined at the end as before");
+        assert_eq!(p.seq_at(8), 2);
+    }
+
+    /// A list cut into direct, compute and direct pieces plans as without
+    /// `DARNER_FRAME_BESIDE`: its last call is direct.
+    #[test]
+    fn a_direct_stretch_direct_cut_plans_as_before() {
+        let marks = [direct_mark(false, &[1]), stretch_mark(false, &[2]), direct_mark(false, &[3])];
+        let mut p = Planner::with_ranges(Narrow::default(), true);
+        let mut q = beside_planner();
+        let s = p.plan(&D_S_D, 1, &Shape { stretch: &marks, ..shape(1, TITLE_DIRECT) }, 0, &Passed::default());
+        let t = q.plan(&D_S_D, 1, &Shape { stretch: &marks, ..shape(1, TITLE_DIRECT) }, 0, &Passed::default());
+        assert_eq!(s.ops, t.ops);
+        assert_eq!(s.end, t.end);
     }
 
     /// The calls as the stretches see them, and the cuts they need.
