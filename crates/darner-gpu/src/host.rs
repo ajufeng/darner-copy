@@ -13528,6 +13528,8 @@ impl Host {
                 .filter(|run| run.mark_kind == crate::marks::ListKind::Title)
                 .map(|run| (&run.frame_twins, run.recording())),
         );
+        // `DARNER_FRAME_BESIDE=check`: what the learner says of these lists.
+        let beside_view = q2::beside::view(runs);
         for (run_idx, list) in runs.iter().enumerate() {
             let started = detail.then(Instant::now);
             let refreshed = batch.detail_refresh_ns;
@@ -13882,11 +13884,14 @@ impl Host {
             crate::overlap::submitted(this_submission, FINISHED.load(Ordering::Acquire), two_queues::title_kind(), kept(), listed);
         }
         let q2_ask = (late && q2::overlap()).then(|| {
-            let touches = q2::checking().then(|| q2::Touches::of(runs, &declared));
+            let frame_beside = q2::beside::on();
+            let touches = (q2::checking() || frame_beside).then(|| q2::Touches::of(runs, &declared));
             let ask =
                 q2::Ask::new(this_submission, compute_queue::Ask::new(two_queues::title(), kept(), runs), touches, q2_leads, q2_uploads);
-            // `DARNER_STRETCH_QUEUE`: what each run is to the stretches (S4).
-            if q2::stretches() && runs.iter().any(|run| run.stretch.is_stretch()) {
+            let ask = if frame_beside { ask.with_beside(q2::beside::facts(runs, beside_view)) } else { ask };
+            // `DARNER_STRETCH_QUEUE`: what each run is to the stretches (S4);
+            // `DARNER_FRAME_BESIDE=check`: always.
+            if (q2::stretches() && runs.iter().any(|run| run.stretch.is_stretch())) || frame_beside {
                 ask.with_runs(
                     runs.iter()
                         .map(|run| {
@@ -15206,7 +15211,7 @@ impl HostList {
         self.ring_notes();
         self.deferred().clear();
         self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
-        self.stretch.clear();
+        self.stretch.clear_at(self.title_calls());
         if crate::query::enabled() {
             *self.queries.lock().unwrap_or_else(|e| e.into_inner()) = crate::query::Recording::default();
         }

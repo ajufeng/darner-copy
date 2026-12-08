@@ -349,6 +349,10 @@ use windows::core::Interface;
 
 pub(crate) use super::two_queues::Engine;
 
+/// `DARNER_FRAME_BESIDE=check`: frame N's lighting beside frame N+1's early
+/// and geometry work, simulated ([`beside`]).
+pub(crate) mod beside;
+
 /// What `DARNER_ASYNC_QUEUE` asks of the second host queue.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Mode {
@@ -1706,6 +1710,7 @@ pub(crate) fn order_for(queue: &ID3D12CommandQueue, kind: SendKind) -> Option<Or
         let finished = super::FINISHED.load(std::sync::atomic::Ordering::Acquire);
         let wait = q.state.lock().unwrap_or_else(|e| e.into_inner()).plan.layer_send_as(kind, finished);
         sync = q.narrow.layer && kind == SendKind::CardSync;
+        beside::layer_sent(kind == SendKind::CardSync);
         site(std::panic::Location::caller(), wait.is_some());
         if let Some((value, why)) = wait {
             JOINS.fetch_add(1, Relaxed);
@@ -1817,6 +1822,9 @@ pub(crate) struct Ask {
     /// By run: its list (the pointer of its `ID3D12CommandList`) and what
     /// its prelude records (`PRE_` bits, 0: none).
     leads: Vec<(usize, u8)>,
+    /// `DARNER_FRAME_BESIDE=check`: what the shadow planner needs of its
+    /// runs ([`beside::facts`]).
+    beside: Option<Box<beside::Facts>>,
 }
 
 impl Ask {
@@ -1847,12 +1855,18 @@ impl Ask {
             }
             Arc::new(t)
         });
-        Ask { number, title, layer, kinds: kinds_of(kept), textures, uploads, runs: Vec::new(), touches, leads }
+        Ask { number, title, layer, kinds: kinds_of(kept), textures, uploads, runs: Vec::new(), touches, leads, beside: None }
     }
 
     /// S4: what each run is to the stretches ([`RunMarks::of`]).
     pub(crate) fn with_runs(mut self, runs: Vec<RunMarks>) -> Ask {
         self.runs = runs;
+        self
+    }
+
+    /// `DARNER_FRAME_BESIDE=check`: its runs' facts ([`beside::facts`]).
+    pub(crate) fn with_beside(mut self, facts: Option<beside::Facts>) -> Ask {
+        self.beside = facts.map(Box::new);
         self
     }
 }
@@ -1999,6 +2013,9 @@ pub(crate) struct PartMarks {
     /// A stretch: a full barrier came after its work; the next dispatch
     /// begins a new part.
     split: std::sync::atomic::AtomicBool,
+    /// The list's title calls at its reset (`super::HostList::title_calls`),
+    /// for the calls of one recording ([`beside`]).
+    calls_at: std::sync::atomic::AtomicU64,
 }
 
 impl PartMarks {
@@ -2007,6 +2024,19 @@ impl PartMarks {
         self.full.store(false, Relaxed);
         self.dispatches.store(0, Relaxed);
         self.split.store(false, Relaxed);
+    }
+
+    /// [`PartMarks::clear`] at a reset of a list that has made `calls`
+    /// title calls so far.
+    pub(crate) fn clear_at(&self, calls: u64) {
+        self.clear();
+        self.calls_at.store(calls, Relaxed);
+    }
+
+    /// The title calls of the recording, of a list at `calls` now, and the
+    /// dispatches recorded into it as a stretch.
+    pub(crate) fn recorded(&self, calls: u64) -> (u64, u32) {
+        (calls.saturating_sub(self.calls_at.load(Relaxed)), self.dispatches.load(Relaxed))
     }
 
     /// The list records a stretch from here on.
@@ -2061,13 +2091,24 @@ pub(crate) struct RunMarks {
     pub(crate) full: bool,
     /// The host textures it names, sorted.
     pub(crate) textures: Vec<usize>,
+    /// The programs (pipelines) it binds, a few, by name; with
+    /// `DARNER_FRAME_BESIDE` only (empty otherwise; [`beside`]).
+    pub(crate) programs: Vec<Box<str>>,
 }
+
+/// Programs [`RunMarks::of`] keeps of a run.
+const PROGRAMS_KEPT: usize = 8;
 
 impl RunMarks {
     pub(crate) fn of(run: &super::HostList, raw: usize) -> RunMarks {
         let mut textures: Vec<usize> = run.states.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
         textures.sort_unstable();
-        RunMarks { raw, kind: run.stretch.kind(), full: run.stretch.full.load(Relaxed), textures }
+        let programs = if beside::on() {
+            run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().take(PROGRAMS_KEPT).map(|p| p.as_str().into()).collect()
+        } else {
+            Vec::new()
+        };
+        RunMarks { raw, kind: run.stretch.kind(), full: run.stretch.full.load(Relaxed), textures, programs }
     }
 }
 
@@ -2395,7 +2436,7 @@ unsafe fn send_overlap(
     // see what each call is to them.
     let runs = ask.map_or(&[][..], |a| &a.runs[..]);
     let stretched = !runs.is_empty() && runs.iter().any(|r| r.kind != 0);
-    let raws: Vec<usize> = if stretched {
+    let raws: Vec<usize> = if stretched || beside::on() {
         lists.iter().map(|l| l.as_ref().map_or(0, |l| l.as_raw() as usize)).collect()
     } else {
         Vec::new()
@@ -2461,7 +2502,35 @@ unsafe fn send_overlap(
             finished,
         );
     }
+    // `DARNER_FRAME_BESIDE=check`: the shadow planner, on copies of what
+    // was planned (nothing sent changes), with the parts timed so far.
+    if beside::on() {
+        if let Some(stamps) = &q.stamps {
+            state.ring.collect(stamps);
+        }
+        let timed = std::mem::take(&mut state.ring.timed);
+        let own;
+        let call_marks_seen = if stretched {
+            &marks[..]
+        } else {
+            own = call_marks(&calls, &raws, runs);
+            &own[..]
+        };
+        beside::submitted(beside::Sent {
+            value,
+            ask,
+            sync: ask.is_none(),
+            calls: &calls,
+            marks: call_marks_seen,
+            raws: &raws,
+            ops: &planned.ops,
+            parts: &planned.parts,
+            timed,
+            hz: stamp_hz(q),
+        });
+    }
     let State { ring, .. } = &mut *state;
+    let mut run_at = 0usize;
     for op in planned.ops {
         // SAFETY: the caller's closed lists, each on a queue of its type;
         // our fences and queues; each wait for a value signalled before it.
@@ -2478,7 +2547,9 @@ unsafe fn send_overlap(
                     }
                     SENT[1 + engine as usize].fetch_add(1, Relaxed);
                     super::before_send(queue);
-                    match q.stamps.as_ref().and_then(|s| ring.take(s, engine, value)) {
+                    let at = planned.parts.get(run_at).map_or(0, |p| p.at);
+                    run_at += 1;
+                    match q.stamps.as_ref().and_then(|s| ring.take(s, engine, value, at)) {
                         Some((begin, end)) => {
                             let mut with = Vec::with_capacity(range.len() + 2);
                             with.push(Some(begin));
@@ -2587,6 +2658,7 @@ pub(crate) fn wait_compute(value: u64, event: HANDLE) {
     let Some(q) = queues() else {
         return;
     };
+    beside::cpu_waited();
     let seq = q.state.lock().unwrap_or_else(|e| e.into_inner()).plan.seq_at(value);
     if seq == 0 {
         return;
@@ -2702,14 +2774,23 @@ struct StampRing {
     spans: Vec<(Engine, u64, u64)>,
     /// Parts sent without stamps (their slot not back yet).
     skipped: u64,
+    /// `DARNER_FRAME_BESIDE=check`: by slot the part's place on its queue
+    /// ([`Part::at`]), and the parts read back since [`beside`] took them:
+    /// queue, place, ticks.
+    taken_at: [Vec<u64>; 2],
+    timed: Vec<(Engine, u64, u64)>,
 }
 
 impl StampRing {
-    /// A slot for a part of submission `value` on `engine`: its two lists.
-    fn take(&mut self, stamps: &Stamps, engine: Engine, value: u64) -> Option<(ID3D12CommandList, ID3D12CommandList)> {
+    /// A slot for a part of submission `value` on `engine`, the `at`-th
+    /// part given to that queue: its two lists.
+    fn take(&mut self, stamps: &Stamps, engine: Engine, value: u64, at: u64) -> Option<(ID3D12CommandList, ID3D12CommandList)> {
         let e = engine as usize;
         if self.taken[e].is_empty() {
             self.taken[e] = vec![0; STAMP_SLOTS];
+        }
+        if beside::on() && self.taken_at[e].is_empty() {
+            self.taken_at[e] = vec![0; STAMP_SLOTS];
         }
         let slot = self.next[e];
         let was = self.taken[e][slot];
@@ -2721,6 +2802,9 @@ impl StampRing {
             self.read(stamps, engine, slot);
         }
         self.taken[e][slot] = value;
+        if let Some(place) = self.taken_at[e].get_mut(slot) {
+            *place = at;
+        }
         self.next[e] = (slot + 1) % STAMP_SLOTS;
         stamps.lists[e].get(slot).cloned()
     }
@@ -2735,6 +2819,9 @@ impl StampRing {
         };
         if from != 0 && to >= from {
             self.spans.push((engine, from, to));
+            if let Some(&at) = self.taken_at[engine as usize].get(slot) {
+                self.timed.push((engine, at, to - from));
+            }
         }
         self.taken[engine as usize][slot] = 0;
     }
@@ -3005,6 +3092,17 @@ fn pc_frequency() -> f64 {
     // SAFETY: a valid out pointer.
     unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut ticks) };
     ticks.max(1) as f64
+}
+
+/// Each queue's timestamp ticks a second, by [`Engine`] (0: not known);
+/// asked once.
+fn stamp_hz(q: &Queues) -> [f64; 2] {
+    static HZ: OnceLock<[f64; 2]> = OnceLock::new();
+    *HZ.get_or_init(|| {
+        // SAFETY: plain queries of live queues.
+        let hz = |queue: &ID3D12CommandQueue| unsafe { queue.GetTimestampFrequency() }.unwrap_or(0) as f64;
+        [hz(&q.main_queue), hz(&q.compute)]
+    })
 }
 
 /// The spans of `engine`'s queue in seconds of the PC's counter, by the
@@ -4067,7 +4165,7 @@ mod tests {
     /// The calls as the stretches see them, and the cuts they need.
     #[test]
     fn calls_are_marked_and_cut_for_the_stretches() {
-        let run = |raw, kind, full, textures: &[usize]| RunMarks { raw, kind, full, textures: textures.to_vec() };
+        let run = |raw, kind, full, textures: &[usize]| RunMarks { raw, kind, full, textures: textures.to_vec(), programs: Vec::new() };
         // prelude(10), run 10 (direct), run 20 (stretch, full), run 30
         // (stretch), prelude(40), run 40 (direct, full barrier), compare 99.
         let raws = [1, 10, 20, 30, 2, 40, 99];

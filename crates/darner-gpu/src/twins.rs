@@ -1644,6 +1644,68 @@ pub(crate) fn walk<'a>(lists: impl Iterator<Item = (&'a Slot, u64)>) {
     }
 }
 
+/// What `crate::host::q2::beside` (`DARNER_FRAME_BESIDE=check`) reads of
+/// the learner at a submission, right after [`walk`], on the same thread.
+pub(crate) struct BesideView {
+    /// The submission's frame and the position its next title list would
+    /// take: the walk's lists ended just before it.
+    pub(crate) frame: u64,
+    pub(crate) next: u32,
+    /// By slot asked: its lead program, and its twinnable textures (title
+    /// resources) of class E1 (`true`) or E2 (`false`).
+    pub(crate) slots: Vec<(Option<Box<str>>, Vec<(usize, bool)>)>,
+    /// With `frame_wide`: per twinnable E1 texture read later in its frames,
+    /// the median position of its first write.
+    pub(crate) e1_writes: Option<Vec<u16>>,
+}
+
+/// The learner's view for [`BesideView`] of the title lists `slots` just
+/// walked (the mutex once); `None` without a frame.
+pub(crate) fn beside_view<'a>(slots: impl Iterator<Item = &'a Slot>, frame_wide: bool) -> Option<BesideView> {
+    if !on() || FRAME.get() == 0 {
+        return None;
+    }
+    let sim = SIM.lock().unwrap_or_else(|e| e.into_inner());
+    let sim = sim.as_ref()?;
+    let twinned = |key: usize| -> Option<bool> {
+        let t = sim.textures.get(&key).filter(|t| t.kind == Kind::Twinnable)?;
+        match class(&t.ring, t.bytes) {
+            Class::E1 => Some(true),
+            Class::E2 => Some(false),
+            Class::Neither => None,
+        }
+    };
+    let slots = slots
+        .map(|slot| {
+            let uses = slot.uses.lock().unwrap_or_else(|e| e.into_inner());
+            match uses.as_deref() {
+                Some(u) => (
+                    u.progs.first().cloned(),
+                    u.textures.keys().filter_map(|&k| twinned(k).map(|e1| (k, e1))).collect(),
+                ),
+                None => (None, Vec::new()),
+            }
+        })
+        .collect();
+    let e1_writes = frame_wide.then(|| {
+        sim.textures
+            .values()
+            .filter(|t| t.kind == Kind::Twinnable && class(&t.ring, t.bytes) == Class::E1)
+            .filter_map(|t| {
+                let mut at: Vec<u16> = t
+                    .ring
+                    .iter()
+                    .filter(|f| f.first_write != NONE && f.last_read != NONE && f.last_read > f.first_write)
+                    .map(|f| f.first_write)
+                    .collect();
+                at.sort_unstable();
+                at.get(at.len() / 2).copied()
+            })
+            .collect()
+    });
+    Some(BesideView { frame: sim.frame, next: sim.pos, slots, e1_writes })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
