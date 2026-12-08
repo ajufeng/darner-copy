@@ -271,8 +271,12 @@ impl Tally {
             }
             LISTS[class].fetch_add(1, Relaxed);
         }
-        let list = self.list;
-        *self = Tally { list, ..Tally::default() };
+        // (Field by field: an assignment of the whole would drop it, [`Tally::drop`].)
+        self.draws = 0;
+        self.passes = 0;
+        self.executions = 0;
+        self.ends = [0; ENDS];
+        self.off = [0; ENDS];
     }
 
     pub(crate) fn drew(&mut self) {
@@ -294,6 +298,16 @@ impl Tally {
     /// `why` would have ended a batch, but is switched off ([`ends`]).
     pub(crate) fn kept(&mut self, why: End) {
         self.off[why as usize] += 1;
+    }
+}
+
+/// A title list's state goes with its host list at submission
+/// (`crate::list::Detached`) and a new one counts from there: the counts
+/// of the list submitted go to the totals when it is dropped, its list's
+/// last.
+impl Drop for Tally {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -351,6 +365,28 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{ALL, Cover, End, Open, Writes, parse_ends};
+
+    /// A title list's state is taken at submission with its counts
+    /// (`crate::list::Detached`): they reach the totals when it is dropped,
+    /// split by the list's draws.
+    #[test]
+    fn a_tally_dropped_counts() {
+        use super::{LISTS, TOTALS, Tally};
+        use std::sync::atomic::Ordering::Relaxed;
+        let before = (TOTALS[1][0].load(Relaxed), TOTALS[1][1].load(Relaxed), LISTS[1].load(Relaxed));
+        let mut t = Tally::default();
+        t.begin((1, 1));
+        for _ in 0..150 {
+            t.drew();
+        }
+        t.opened();
+        t.executed();
+        t.executed();
+        t.ended(End::WaitAfterWrite);
+        drop(t);
+        let after = (TOTALS[1][0].load(Relaxed), TOTALS[1][1].load(Relaxed), LISTS[1].load(Relaxed));
+        assert!(after.0 > before.0 && after.1 >= before.1 + 2 && after.2 > before.2);
+    }
 
     #[test]
     fn the_list_of_ends() {
