@@ -282,7 +282,7 @@ pub(crate) fn light(list: &HostList, lit: This, colour: This, rect: RECT) -> boo
     let (Some(host), Some(pass)) = (host(), pass()) else {
         return false;
     };
-    let (Some(target), Some(source)) = (crate::resource::host_resource(lit), crate::resource::host_resource(colour)) else {
+    let (Some(target), Some(source)) = (crate::resource::host_resource_in(lit, list), crate::resource::host_resource_in(colour, list)) else {
         return false;
     };
     // SAFETY: live resources.

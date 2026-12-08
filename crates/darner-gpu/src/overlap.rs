@@ -549,7 +549,8 @@ pub(crate) fn whole(list: &crate::host::HostList, resource: crate::object::This)
     if !wants(list) {
         return;
     }
-    if let Some(copy) = crate::resource::host_copy(resource) {
+    // (The copy the list uses, `crate::twins`: the census keys by copy.)
+    if let Some(copy) = crate::resource::host_copy_in(resource, list) {
         let key = std::sync::Arc::as_ptr(&copy) as usize;
         with(list, |r| r.whole(key));
     }

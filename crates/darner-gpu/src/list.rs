@@ -700,6 +700,8 @@ fn cut(this: This, wait: ValueWait) {
     if current.stretch.is_stretch() {
         fresh.stretch.begin();
     }
+    // (The copies of frame twins the recording chose, `crate::twins`.)
+    crate::twins::hand_to(&current.frame_twins, &fresh.frame_twins);
     current.close();
     // (After the close: it may take the allocator the part just closed.)
     fresh.open_for_recording();
@@ -773,6 +775,7 @@ pub(crate) fn type_cut(this: This, why: crate::host::q2::Cut) {
     // (Also a part with no work in it: what it recorded, a barrier before
     // any work, stays where it was in the order.)
     current.hand_twins_to(&fresh);
+    crate::twins::hand_to(&current.frame_twins, &fresh.frame_twins);
     current.close();
     // (After the close: it may take the allocator the part just closed.)
     fresh.open_for_recording();
@@ -823,6 +826,7 @@ pub(crate) fn stretch_cut(this: This) {
     held_out(this, current);
     fresh.stretch.begin();
     current.hand_twins_to(&fresh);
+    crate::twins::hand_to(&current.frame_twins, &fresh.frame_twins);
     current.close();
     // (After the close: it may take the allocator the part just closed.)
     fresh.open_for_recording();
@@ -1412,7 +1416,7 @@ pub(crate) struct Barrier {
 #[cfg(windows)]
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     use windows::core::Interface;
-    let host = |r: This| crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast());
+    let host = |r: This| crate::resource::host_resource_in(r, list).map(|h| h.as_raw().cast_const().cast());
     match b.kind {
         0 => {
             // A split barrier's first half: its second half transitions.
@@ -2087,8 +2091,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             return;
         };
         if let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
-            crate::resource::host_resource(src),
+            crate::resource::host_resource_in(dst, list),
+            crate::resource::host_resource_in(src, list),
         ) {
             if unlike(dst, src) {
                 return;
@@ -2265,7 +2269,7 @@ extern "system" fn copy_texture_region(
         crate::overlap::work(list, crate::overlap::Work::Copy, None);
         #[cfg(feature = "diagnostics")]
         let mut laps = CopyLaps::new();
-        let Some(to) = crate::resource::host_resource(dst.resource) else {
+        let Some(to) = crate::resource::host_resource_in(dst.resource, list) else {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
             // title's buffer (`HostList::defer_read_back`).
@@ -2345,7 +2349,7 @@ extern "system" fn copy_texture_region(
             }
             _upload = buffer;
         } else {
-            let Some(texture) = crate::resource::host_resource(src.resource) else {
+            let Some(texture) = crate::resource::host_resource_in(src.resource, list) else {
                 return;
             };
             source_texture = Some(texture);
@@ -2591,7 +2595,7 @@ fn read_back(
         return Err("not a texture subresource into a placed footprint");
     }
     let host = crate::host::host().ok_or("no host")?;
-    let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    let texture = crate::resource::host_resource_in(src.resource, list).ok_or("no host texture")?;
     // SAFETY: the title supplies either no box or six coordinates in the D3D12 layout.
     let extent = if let Some(&[left, top, front, right, bottom, back]) = unsafe { source_box.as_ref() } {
         if right <= left || bottom <= top || back <= front { return Ok(()); }
@@ -2678,8 +2682,8 @@ extern "system" fn resolve(
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
-            crate::resource::host_resource(src),
+            crate::resource::host_resource_in(dst, list),
+            crate::resource::host_resource_in(src, list),
         )
     {
         use windows::Win32::Foundation::RECT;
@@ -2789,7 +2793,7 @@ extern "system" fn clear_rtv(
             return clear_lost(1, handle, std::ptr::null());
         };
         let (Some(texture), Some(host)) = (
-            crate::resource::host_resource(record.resource),
+            crate::resource::host_resource_in(record.resource, list),
             crate::host::host(),
         ) else {
             return clear_lost(2, handle, record.resource);
@@ -2859,7 +2863,7 @@ extern "system" fn clear_dsv(
             return clear_lost(4, handle, std::ptr::null());
         };
         let (Some(texture), Some(host)) = (
-            crate::resource::host_resource(record.resource),
+            crate::resource::host_resource_in(record.resource, list),
             crate::host::host(),
         ) else {
             return clear_lost(5, handle, record.resource);
@@ -5003,6 +5007,7 @@ fn value_written(this: This, address: u64, value: u64) {
         let Some(fresh) = fresh_list_of(current.engine()) else {
             return;
         };
+        crate::twins::hand_to(&current.frame_twins, &fresh.frame_twins);
         current.close();
         if let Some(done) = list.host.replace(fresh) {
             // The part so far keeps its waits; nothing stands before the

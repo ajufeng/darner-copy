@@ -3254,8 +3254,9 @@ pub(crate) struct HostList {
     /// `DARNER_OVERLAP_CENSUS=1`: what the recording uses, in sampled frames
     /// (`crate::overlap`).
     pub(crate) overlap: crate::overlap::Slot,
-    /// `DARNER_FRAME_TWINS=check`: the recording's parity guess and its
-    /// title textures' uses (`crate::twins`).
+    /// `DARNER_FRAME_TWINS=check|1`: the recording's parity guess and its
+    /// title textures' uses; with `=1` also the copies it chose and its
+    /// preludes' carries (`crate::twins`).
     pub(crate) frame_twins: crate::twins::Slot,
     /// `DARNER_STRETCH_QUEUE`: what the recording is to the stretches of
     /// compute moved to the compute queue (`q2::PartMarks`).
@@ -3505,6 +3506,10 @@ struct TwinUse {
 
 struct PreludePlan {
     syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
+    /// `DARNER_FRAME_TWINS=1`: whole copies into the frame twin the list
+    /// uses from the one that holds the texture's latest content
+    /// (`crate::twins::carries`), recorded with the twin copies.
+    carries: Vec<crate::twins::Carry>,
     aliasing: Vec<D3D12_RESOURCE_BARRIER>,
     to_copy: Vec<D3D12_RESOURCE_BARRIER>,
     barriers: Vec<D3D12_RESOURCE_BARRIER>,
@@ -3808,7 +3813,7 @@ impl PreludePlan {
                 kind |= q2::PRE_LEGAL;
             }
         }
-        if !self.syncs.is_empty() {
+        if !self.syncs.is_empty() || !self.carries.is_empty() {
             kind |= q2::PRE_TWINS;
         }
         if !self.uploads.is_empty() {
@@ -13514,9 +13519,10 @@ impl Host {
         // Uploads hoisted into its first prelude keep a compute submission
         // on the direct queue (`DARNER_COMPUTE_QUEUE`).
         let hoisted_any = !hoisted.is_empty();
-        // `DARNER_FRAME_TWINS=check`: the title's lists in the order their
-        // preludes are prepared below, which is the card's order (counting
-        // only; `crate::twins`).
+        // `DARNER_FRAME_TWINS=check|1`: the title's lists in the order their
+        // preludes are prepared below, which is the card's order (`=1`: the
+        // frame twins' masks and the carries `prepare_prelude` takes, on
+        // this thread; `crate::twins`).
         crate::twins::walk(
             runs.iter()
                 .filter(|run| run.mark_kind == crate::marks::ListKind::Title)
@@ -13566,13 +13572,22 @@ impl Host {
             0 => None,
             level => {
                 let mut with_prelude = vec![false; runs.len()];
-                for (run, _) in &pending_preludes {
+                // `DARNER_FRAME_TWINS=1`: a list whose prelude carries a
+                // frame twin is given to the queue (it names the copy, so
+                // it is never untouched anyway; said here so it stays so).
+                let mut carrying = vec![false; runs.len()];
+                for (run, job) in &pending_preludes {
                     with_prelude[*run] = true;
+                    carrying[*run] = job.plans().any(|p| !p.carries.is_empty());
                 }
                 let few_runs: Vec<few::Run> = runs
                     .iter()
                     .enumerate()
-                    .map(|(k, run)| few::Run { title: run.few_class(), prelude: with_prelude[k], cut_before: parts.contains(&k) })
+                    .map(|(k, run)| few::Run {
+                        title: if carrying[k] { few::Title::Keep } else { run.few_class() },
+                        prelude: with_prelude[k],
+                        cut_before: parts.contains(&k),
+                    })
                     .collect();
                 let plan = few::plan(&few_runs, level);
                 let (dropped, carried, merged) = plan.counts(&few_runs);
@@ -15465,7 +15480,13 @@ impl HostList {
         resource: crate::object::This,
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32, u32)> {
-        let copy = crate::resource::host_copy(resource)?;
+        // `DARNER_FRAME_TWINS=1`: a use a heap view serves (or one in a list
+        // not the title's) demotes a twinned texture before this list's
+        // first lookup of it chooses a copy (`crate::twins`).
+        if crate::twins::copies() {
+            crate::resource::twin_noted(resource, self, wanted);
+        }
+        let copy = crate::resource::host_copy_in(resource, self)?;
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
@@ -15625,6 +15646,19 @@ impl HostList {
     /// title compute queue's recording ([`q2`]), else direct.
     pub(crate) fn engine(&self) -> q2::Engine {
         self.engine
+    }
+
+    /// Whether the list records the title's commands (not one of the
+    /// layer's own lists).
+    pub(crate) fn is_title(&self) -> bool {
+        self.mark_kind == crate::marks::ListKind::Title
+    }
+
+    /// Tests: host texture `copy` used in host state `state` by this list,
+    /// as [`HostList::settle`] notes it (its first use: no barrier).
+    #[cfg(test)]
+    pub(crate) fn use_copy_for_test(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, state: u32) {
+        self.settle(copy, state);
     }
 
     /// `state` as this list may name it: in a compute list a shader's read
@@ -16164,7 +16198,18 @@ impl HostList {
             }
         }
         let card = self.card_plan();
-        if twins_empty && uploads.is_empty() && states.is_empty() && detiles.is_empty() && aliased_prelude.is_empty() && card.is_none() {
+        // `DARNER_FRAME_TWINS=1`: the carries the walk found for this
+        // submission of the list, in the same order (`crate::twins::walk`;
+        // none otherwise).
+        let carries = crate::twins::carries(&self.frame_twins);
+        if twins_empty
+            && uploads.is_empty()
+            && states.is_empty()
+            && detiles.is_empty()
+            && aliased_prelude.is_empty()
+            && card.is_none()
+            && carries.is_empty()
+        {
             return None;
         }
         // A copy runs with its textures in the copy states: each moves
@@ -16176,7 +16221,7 @@ impl HostList {
         // (Whether a compute list could record these barriers, for the
         // second host queue's counts.)
         let mut legal = true;
-        if syncs.is_empty() && uploads.is_empty() {
+        if syncs.is_empty() && uploads.is_empty() && carries.is_empty() {
             barriers.extend(states.values().filter_map(|(first, last, copy)| {
                 let real = copy.state.swap(*last, Ordering::Relaxed);
                 (real != *first).then(|| {
@@ -16187,12 +16232,20 @@ impl HostList {
         } else {
             legal = false;
             let mut copying: ByCopy<u32> = ByCopy::default();
-            for (depth, twin, colour) in &syncs {
-                let (from, to) = if *colour {
-                    (depth, &twin.colour)
-                } else {
-                    (&twin.colour, depth)
-                };
+            // The twin copies, then the frame twins' carries, alike: their
+            // source and destination to the copy states. Each texture's
+            // tracked state is read here and not changed: a source the list
+            // does not use (a carry's always: a recording uses one copy of a
+            // texture, `crate::twins::copy_in`) goes back to it below in
+            // `barriers`, so its tracked state stays true after the
+            // prelude; a destination the list uses (a carry's always) is in
+            // `states`, and the loop over them below moves it from the copy
+            // state (`copying`) to the state the list starts with and sets
+            // its tracked state to the one the list leaves it in. Both are
+            // what the next list's prelude, prepared after this one in the
+            // card's order, reads.
+            let syncing = syncs.iter().map(|(depth, twin, colour)| if *colour { (depth, &twin.colour) } else { (&twin.colour, depth) });
+            for (from, to) in syncing.chain(carries.iter().map(|c| (&c.from, &c.to))) {
                 for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
                     let key = std::sync::Arc::as_ptr(texture) as usize;
                     let real = texture.state.load(Ordering::Relaxed);
@@ -16267,6 +16320,7 @@ impl HostList {
         }
         if barriers.is_empty()
             && syncs.is_empty()
+            && carries.is_empty()
             && uploads.is_empty()
             && detiles.is_empty()
             && aliasing.is_empty()
@@ -16277,6 +16331,7 @@ impl HostList {
         }
         Some(PreludePlan {
             syncs,
+            carries,
             aliasing,
             to_copy,
             barriers,
@@ -16347,6 +16402,16 @@ impl HostList {
                         let _m = crate::marks::event_n(list, "prelude: twin copies", plan.syncs.len() as u64);
                         for (depth, twin, colour) in &plan.syncs {
                             record_twin_copy(list, &depth.texture, twin, *colour, crate::twintrace::Trigger::Prelude);
+                        }
+                    }
+                    if !plan.carries.is_empty() {
+                        // (Both ends in the copy states, `to_copy`; the
+                        // destination then to the list's first state and the
+                        // source back to its own, `barriers`.)
+                        let _m = crate::marks::event_n(list, "prelude: frame twins' carries", plan.carries.len() as u64);
+                        for carry in &plan.carries {
+                            crate::texcopy::resource(crate::texcopy::Cause::Twin, &carry.to.texture, &carry.from.texture);
+                            list.CopyResource(&carry.to.texture, &carry.from.texture);
                         }
                     }
                     if !plan.uploads.is_empty() {
