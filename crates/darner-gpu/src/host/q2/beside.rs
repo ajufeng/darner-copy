@@ -64,8 +64,18 @@
 //!   title memory one writes; a schedule that cannot finish (a wait for a
 //!   held signal); the host fence's values in plan order. Should be 0.
 //!
-//! What is not modelled: the CPU's own timing (every submission is taken as
-//! there in time: card time only), sends of the layer's own between
+//! - The CPU against the card: every call starts no sooner than its
+//!   submission was sent, on the direct queue's clock (the PC counter at
+//!   the send, by the queue's calibration), placed by frame N's first
+//!   stamped direct part. A CPU wait releases a held tail only if it waits
+//!   for a held value. A line says how much of N+1's E/G work was sent when
+//!   the card reached the swap point, and when the first wait for a held
+//!   value came; every 30 s one pair's schedule under (c) is traced. (Run
+//!   `bes-2`, before these: every wait, mostly frame pacing on older values,
+//!   ended the slice at once, and N+1's work counted as waiting from the
+//!   pair's start: 0.00 ms beside everywhere.)
+//!
+//! What is not modelled: sends of the layer's own between
 //! submissions other than as bounds and waits, the side queue (taken as the
 //! direct queue), the line's and wall-clock bounds of the hold, and per-list
 //! card meter times for parts without a stamp.
@@ -205,8 +215,17 @@ pub(crate) fn work(list: &super::super::HostList, compute: bool) {
 /// Sends of the layer's own to the direct queue since the last submission:
 /// other sends, card syncs (`super::order_for`).
 static SENDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-/// CPU waits for a value since the last submission (`super::wait_compute`).
-static CPU_WAITS: AtomicU64 = AtomicU64::new(0);
+/// CPU waits for a value since the last submission (`super::wait_compute`):
+/// the value, and the PC's counter when the wait began. (A leaf lock, of
+/// any thread that waits; [`WAITS_KEPT`] at most, more counted.)
+static CPU_WAITS: Mutex<Vec<(u64, i64)>> = Mutex::new(Vec::new());
+static WAITS_DROPPED: AtomicU64 = AtomicU64::new(0);
+const WAITS_KEPT: usize = 256;
+
+thread_local! {
+    /// When this thread began the wait it is in (`cpu_wait_begins`).
+    static WAIT_BEGAN: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
 
 /// A send of the layer's own went to the direct queue.
 pub(crate) fn layer_sent(card_sync: bool) {
@@ -215,10 +234,29 @@ pub(crate) fn layer_sent(card_sync: bool) {
     }
 }
 
-/// The CPU waited for a value.
-pub(crate) fn cpu_waited() {
+/// This thread begins a CPU wait for the host fence (`super::super`'s
+/// `wait_host_fence` and settle): [`cpu_waited`] dates it from here.
+pub(crate) fn cpu_wait_begins() {
     if on() {
-        CPU_WAITS.fetch_add(1, Relaxed);
+        WAIT_BEGAN.set(super::pc_now());
+    }
+}
+
+/// The CPU waited for `value` (`super::wait_compute`, after the host
+/// fence), since [`cpu_wait_begins`] on this thread if it was called.
+pub(crate) fn cpu_waited(value: u64) {
+    if !on() {
+        return;
+    }
+    let began = match WAIT_BEGAN.replace(0) {
+        0 => super::pc_now(),
+        at => at,
+    };
+    let mut waits = CPU_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    if waits.len() < WAITS_KEPT {
+        waits.push((value, began));
+    } else {
+        WAITS_DROPPED.fetch_add(1, Relaxed);
     }
 }
 
@@ -454,6 +492,15 @@ pub(crate) struct Sent<'a> {
     pub(super) timed: Vec<(Engine, u64, u64, u64)>,
     /// Each queue's ticks a second.
     pub(super) hz: [f64; 2],
+    /// The PC's counter as it is sent, and the direct queue's clock against
+    /// it: card ticks, PC ticks, card ticks per PC tick.
+    pub(super) qpc: i64,
+    pub(super) clock: Option<(f64, f64, f64)>,
+}
+
+/// The PC counter's `qpc` on the direct queue's clock.
+fn on_card(clock: Option<(f64, f64, f64)>, qpc: i64) -> Option<f64> {
+    clock.map(|(card, cpu, per)| card + (qpc as f64 - cpu) * per)
 }
 
 static SHADOW: Mutex<Option<Shadowing>> = Mutex::new(None);
@@ -508,7 +555,10 @@ struct SubRec {
     reads: Vec<(usize, usize)>,
     writes: Vec<(usize, usize)>,
     sends: [u32; 2],
-    cpu: u32,
+    /// When it was sent, and the CPU waits since the submission before
+    /// (value, when the wait began), on the direct queue's clock (ticks).
+    submit: Option<f64>,
+    waits: Vec<(u64, Option<f64>)>,
     ord: u16,
     lead: u32,
 }
@@ -539,6 +589,16 @@ struct Acc {
     ms: [f64; 3],
     no_learned: u64,
     skipped: u64,
+    /// Pairs with no timeline; CPU waits for a held value and for an
+    /// earlier one; the first for a held value (ms after the swap point,
+    /// N+1 submissions sent by then); N+1's E/G work sent when the card
+    /// reached the swap point; all of N+1's E/G work (ms).
+    no_timeline: u64,
+    cpu_held: f64,
+    cpu_earlier: f64,
+    first_held: Vec<(f64, f64)>,
+    lead: Vec<f64>,
+    n1_eg: f64,
 }
 
 /// The 30 s lines: swap candidates and islands by list position.
@@ -589,6 +649,8 @@ struct Shadowing {
     /// Starts over for too many calls, learned times or names dropped.
     caps: [u64; 3],
     line_at: Instant,
+    /// The last trace of a pair ([`TraceRow`]).
+    trace_at: Instant,
     long_at: Instant,
 }
 
@@ -640,6 +702,7 @@ impl Shadowing {
             logged: 0,
             caps: [0; 3],
             line_at: now,
+            trace_at: now,
             long_at: now,
         }
     }
@@ -784,7 +847,11 @@ impl Shadowing {
                 match self.pair(i, phases) {
                     Some(p) => {
                         let learned = self.learned();
-                        let e = evaluate(&p, learned);
+                        let trace = self.trace_at.elapsed() >= Duration::from_secs(30);
+                        if trace {
+                            self.trace_at = Instant::now();
+                        }
+                        let e = evaluate_traced(&p, learned, trace);
                         self.absorb(&p, &e);
                     }
                     None => self.acc.skipped += 1,
@@ -827,6 +894,8 @@ impl Shadowing {
                     timed: n.dur.is_some(),
                     filled: false,
                     draws: n.draws,
+                    // (Stamps of the direct queue only: one clock.)
+                    span: n.span.filter(|_| n.q == D).map(|(a, b)| (a as f64, b as f64)),
                     title: n.title,
                     ord: n.ord,
                     lead: n.lead,
@@ -862,13 +931,14 @@ impl Shadowing {
                     reads: s.reads.clone(),
                     writes: s.writes.clone(),
                     sends: s.sends,
-                    cpu: s.cpu,
+                    submit: s.submit,
+                    waits: s.waits.clone(),
                     ord: s.ord,
                     lead: s.lead,
                 }
             })
             .collect();
-        Some(Pair { nodes, subs })
+        Some(Pair { nodes, subs, hz: self.hz })
     }
 
     /// What was found of a pair goes on the lines.
@@ -899,6 +969,18 @@ impl Shadowing {
             a.ms[k] += e.ms[k];
         }
         a.no_learned += u64::from(e.no_learned);
+        if e.timeline {
+            a.cpu_held += e.cpu_held;
+            a.cpu_earlier += e.cpu_earlier;
+            a.first_held.extend(e.first_held);
+            a.lead.extend(e.lead);
+            a.n1_eg += e.n1_eg;
+        } else {
+            a.no_timeline += 1;
+        }
+        if !e.trace.is_empty() {
+            self.trace_lines(p, e);
+        }
         self.long.pairs += 1;
         for x in p.nodes.iter().filter(|x| !x.n1 && !x.timed && (x.est <= 0.0 || x.filled)) {
             let u = &mut self.long.unknown[usize::from(x.q.min(1))][x.kind as usize];
@@ -943,6 +1025,30 @@ impl Shadowing {
                 self.logged
             );
         }
+    }
+
+    /// A traced pair's lines ([`trace_rows`]).
+    fn trace_lines(&self, p: &Pair, e: &Eval) {
+        let (direct, compute, span) = e.real.unwrap_or_default();
+        tracing::info!(
+            target: "darner_gpu::beside",
+            "frame beside (check) trace of a frame pair (swap per island, buffers free): frame N card {:.2} ms and both frames \
+             {:.2} ms today, both {:.2} ms so; the real frame N on the card: direct queue busy {direct:.2} ms, compute queue busy \
+             {compute:.2} ms, direct queue from its first stamp to its last {span:.2} ms; {} parts shown of {}{}",
+            e.today,
+            e.mk_today,
+            e.traced_mk,
+            e.trace.len(),
+            p.nodes.len(),
+            if e.timeline { "" } else { " (no timeline: submissions all at the start)" }
+        );
+        for r in &e.trace {
+            tracing::info!(target: "darner_gpu::beside", "{}", self.trace_line(p, r));
+        }
+    }
+
+    fn trace_line(&self, p: &Pair, r: &TraceRow) -> String {
+        trace_text(p, r, |l| self.lead_name(l))
     }
 
     /// Lets go of frames past [`KEEP`], and of everything if too much.
@@ -1170,7 +1276,11 @@ impl Shadowing {
             reads: touches.map_or_else(Vec::new, |t| t.reads.clone()),
             writes: touches.map_or_else(Vec::new, |t| t.writes.clone()),
             sends: [SENDS[0].swap(0, Relaxed) as u32, SENDS[1].swap(0, Relaxed) as u32],
-            cpu: CPU_WAITS.swap(0, Relaxed) as u32,
+            submit: on_card(s.clock, s.qpc),
+            waits: std::mem::take(&mut *CPU_WAITS.lock().unwrap_or_else(|e| e.into_inner()))
+                .into_iter()
+                .map(|(v, at)| (v, on_card(s.clock, at)))
+                .collect(),
             ord,
             lead,
         });
@@ -1193,6 +1303,7 @@ impl Shadowing {
                 for pi in 0..POLICIES {
                     tracing::info!(target: "darner_gpu::beside", "{}", policy_line(pi, &acc, phases));
                 }
+                tracing::info!(target: "darner_gpu::beside", "{}", timeline_line(&acc));
             }
         }
         if self.long_at.elapsed() >= Duration::from_secs(30) {
@@ -1205,7 +1316,7 @@ impl Shadowing {
                 .iter()
                 .take(8)
                 .map(|(ord, (lead, gs, gf, n))| {
-                    format!("list {ord} [{}] {:.2}/{:.2} ms ({n} pairs)", self.lead_name(*lead), gs / *n as f64, gf / *n as f64)
+                    format!("list {ord} [{}] {:.2}/{:.2} ms ({n} pairs)", self.lead_name(*lead), z(gs / *n as f64), z(gf / *n as f64))
                 })
                 .collect();
             tracing::info!(
@@ -1239,7 +1350,7 @@ fn policy_line(pi: usize, a: &Acc, phases: Option<(u16, u16, u16)>) -> String {
     let n = a.pairs.max(1) as f64;
     let today = a.today / n;
     let (ps, pf) = (a.pred[pi][0] / n, a.pred[pi][1] / n);
-    let (bs, bf) = (a.beside[pi][0] / n, a.beside[pi][1] / n);
+    let (bs, bf) = (z(a.beside[pi][0] / n), z(a.beside[pi][1] / n));
     let mut waits: Vec<String> = (0..CAUSES)
         .filter(|&c| c != usize::from(C_KEPT) && c != usize::from(C_R1) && a.waits[pi][c].0 > 0.0)
         .map(|c| format!("{} {:.1} ({:.2} ms)", cause_name(c), a.waits[pi][c].0 / n, a.waits[pi][c].1 / n))
@@ -1285,6 +1396,45 @@ fn policy_line(pi: usize, a: &Acc, phases: Option<(u16, u16, u16)>) -> String {
         a.filled_ms / n,
         a.pairs
     )
+}
+
+/// The value at `at` (0..=1) of `v` sorted.
+fn quantile(v: &[f64], at: f64) -> Option<f64> {
+    if v.is_empty() {
+        return None;
+    }
+    let mut v = v.to_vec();
+    v.sort_by(f64::total_cmp);
+    Some(v[((v.len() - 1) as f64 * at).round() as usize])
+}
+
+/// The 5 s line of when things happen on the CPU against the card, at the
+/// swap point (the learned one, else the best).
+fn timeline_line(a: &Acc) -> String {
+    let n = a.pairs.saturating_sub(a.no_timeline).max(1) as f64;
+    let shown = |v: Option<f64>| v.map_or("-".to_owned(), |v| format!("{v:.2}"));
+    let firsts: Vec<f64> = a.first_held.iter().map(|f| f.0).collect();
+    let sent: Vec<f64> = a.first_held.iter().map(|f| f.1).collect();
+    format!(
+        "frame beside (check) timeline at the swap point: CPU waits a frame for a held value {:.2}, for an earlier value {:.2}; \
+         the first wait for a held value {} ms of card time after the swap point (median), {} N+1 submissions sent by then \
+         ({} pairs with one); N+1's early and geometry card work sent when the card reached the swap point: median {} ms, \
+         10th percentile {} ms, of {:.2} ms; pairs without a timeline {}",
+        a.cpu_held / n,
+        a.cpu_earlier / n,
+        shown(quantile(&firsts, 0.5)),
+        shown(quantile(&sent, 0.5)),
+        a.first_held.len(),
+        shown(quantile(&a.lead, 0.5)),
+        shown(quantile(&a.lead, 0.1)),
+        a.n1_eg / n,
+        a.no_timeline
+    )
+}
+
+/// Shown as 0 when it rounds to it (not "-0.00").
+fn z(x: f64) -> f64 {
+    if x.abs() < 0.005 { 0.0 } else { x }
 }
 
 const KINDS: usize = 6;
@@ -1371,6 +1521,8 @@ struct PNode {
     filled: bool,
     /// The title's draws recorded into it.
     draws: u32,
+    /// A direct part's stamps (ticks of the direct queue).
+    span: Option<(f64, f64)>,
     title: bool,
     ord: u16,
     lead: u32,
@@ -1397,16 +1549,21 @@ struct PSub {
     writes: Vec<(usize, usize)>,
     /// Sends of the layer's own before it: other, card syncs.
     sends: [u32; 2],
-    cpu: u32,
+    /// When it was sent, and the CPU waits since the submission before
+    /// (value, when it began), in direct queue ticks.
+    submit: Option<f64>,
+    waits: Vec<(u64, Option<f64>)>,
     ord: u16,
     lead: u32,
 }
 
-/// Frames N and N+1, in submission order.
+/// Frames N and N+1, in submission order, and the direct queue's ticks a
+/// second.
 #[derive(Default)]
 struct Pair {
     nodes: Vec<PNode>,
     subs: Vec<PSub>,
+    hz: f64,
 }
 
 impl Pair {
@@ -1427,6 +1584,9 @@ struct Shadow {
     gone: Vec<bool>,
     strict: Vec<Vec<(usize, u8)>>,
     free: Vec<Vec<(usize, u8)>>,
+    /// When each call's submission was sent, on the schedule's timeline (ms;
+    /// empty: not known, all at once; [`availability`]).
+    avail: Vec<f64>,
 }
 
 /// The rules (R1, R2, R3-R6 for N+1's E/G calls, R7).
@@ -1567,7 +1727,7 @@ fn shadow(p: &Pair) -> Shadow {
         }
     }
     let free = strict.iter().map(|d| d.iter().copied().filter(|&(_, c)| c != C_UNKNOWN).collect()).collect();
-    Shadow { q, dur, gone, strict, free }
+    Shadow { q, dur, gone, strict, free, avail: Vec::new() }
 }
 
 /// When each call starts and ends on two FIFO queues in `orders`, each
@@ -1582,6 +1742,12 @@ struct Sched {
 }
 
 fn schedule(dur: &[f64], deps: &[Vec<(usize, u8)>], orders: &[Vec<usize>; 2]) -> Sched {
+    schedule_from(dur, &[], deps, orders)
+}
+
+/// [`schedule`] where call `i` starts no sooner than `avail[i]` (ms: when
+/// its submission was sent, on the card's timeline; empty: all at once).
+fn schedule_from(dur: &[f64], avail: &[f64], deps: &[Vec<(usize, u8)>], orders: &[Vec<usize>; 2]) -> Sched {
     let n = dur.len();
     let mut placed = vec![false; n];
     for o in orders {
@@ -1595,7 +1761,7 @@ fn schedule(dur: &[f64], deps: &[Vec<(usize, u8)>], orders: &[Vec<usize>; 2]) ->
         let mut moved = false;
         for k in 0..2 {
             while let Some(&i) = orders[k].get(at[k]) {
-                let mut ready = free[k];
+                let mut ready = free[k].max(avail.get(i).copied().unwrap_or(0.0));
                 let mut blocked = false;
                 for &(t, _) in &deps[i] {
                     if t == i || !placed[t] {
@@ -1634,7 +1800,7 @@ fn schedule(dur: &[f64], deps: &[Vec<(usize, u8)>], orders: &[Vec<usize>; 2]) ->
 /// when its own frame let it start (its waits for N+1 calls, its queue's
 /// call before if that is N+1's) to its start, put on a wait for an N call
 /// that ends then, else on its queue's call before if that is N's (FIFO).
-fn waits(p: &Pair, deps: &[Vec<(usize, u8)>], orders: &[Vec<usize>; 2], s: &Sched, acc: &mut [(f64, f64); CAUSES]) {
+fn waits(p: &Pair, deps: &[Vec<(usize, u8)>], avail: &[f64], orders: &[Vec<usize>; 2], s: &Sched, acc: &mut [(f64, f64); CAUSES]) {
     for (k, order) in orders.iter().enumerate() {
         let mut prev: Option<usize> = None;
         for &i in order {
@@ -1644,7 +1810,10 @@ fn waits(p: &Pair, deps: &[Vec<(usize, u8)>], orders: &[Vec<usize>; 2], s: &Sche
             let x = &p.nodes[i];
             let start = s.start[i];
             if x.n1 && x.phase != Phase::L {
-                let mut own = prev.filter(|&j| p.nodes[j].n1).map_or(0.0, |j| s.end[j]);
+                // (From when its own frame, and its submission, let it go:
+                // without the submission's time every wait counted from the
+                // pair's start, run `bes-2`'s 25.72 ms of island order.)
+                let mut own = prev.filter(|&j| p.nodes[j].n1).map_or(0.0, |j| s.end[j]).max(avail.get(i).copied().unwrap_or(0.0));
                 for &(t, _) in &deps[i] {
                     if t != i && s.done[t] && p.nodes[t].n1 {
                         own = own.max(s.end[t]);
@@ -1756,13 +1925,17 @@ fn order_a(p: &Pair, sh: &Shadow) -> [Vec<usize>; 2] {
 }
 
 /// What keeps N+1's submission `k` from going ahead of N's held tail.
-fn bound(p: &Pair, k: usize) -> Option<usize> {
+/// A CPU wait before it releases the tail only if it waits for a held value
+/// (`held`, the first, and on): one for an earlier value (frame pacing on an
+/// older frame) is met without the tail. (Run `bes-2` counted every wait,
+/// 0.9 a frame, most at N+1's first submission: no slice at all.)
+fn bound(p: &Pair, k: usize, held: u64) -> Option<usize> {
     let xs = &p.subs[k];
     if xs.ours || xs.sync {
         Some(B_OURS)
     } else if xs.sends[0] > 0 || xs.kinds & UNRANGED != 0 || (xs.layer && xs.kinds == 0) {
         Some(B_LAYER)
-    } else if xs.cpu > 0 {
+    } else if xs.waits.iter().any(|w| w.0 >= held) {
         Some(B_CPU)
     } else if p.nodes[xs.first..xs.end].iter().any(|x| x.phase == Phase::L) {
         Some(B_LIGHTING)
@@ -1787,7 +1960,7 @@ fn order_b(p: &Pair, sh: &Shadow, deps: &[Vec<(usize, u8)>], from: usize) -> ([V
     let mut bounds = [0; BOUNDS];
     let mut end = fs;
     while end < p.subs.len() {
-        if let Some(b) = bound(p, end) {
+        if let Some(b) = bound(p, end, p.subs[from].value) {
             bounds[b] += 1;
             break;
         }
@@ -1845,6 +2018,7 @@ fn order_c(p: &Pair, sh: &Shadow, deps: &[Vec<(usize, u8)>]) -> ([Vec<usize>; 2]
         Some(c) => (0..fs).filter_map(|k| first_direct(k).filter(|&d| d > c).map(|d| (k, d))).collect(),
         None => Vec::new(),
     };
+    let held_value = held.first().map_or(u64::MAX, |h| p.subs[h.0].value);
     let mut o: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
     // The direct calls of N not held, every compute call in its order.
     push(&mut o, sh, 0..n_end, |i| sh.q[i] == D && !held.iter().any(|h| h.0 == p.nodes[i].sub));
@@ -1897,7 +2071,7 @@ fn order_c(p: &Pair, sh: &Shadow, deps: &[Vec<(usize, u8)>]) -> ([Vec<usize>; 2]
             ahead = 0;
             continue;
         }
-        if let Some(b) = bound(p, xs) {
+        if let Some(b) = bound(p, xs, held_value) {
             bounds[b] += 1;
             closed = true;
             continue;
@@ -1977,6 +2151,179 @@ struct Eval {
     /// Frame N's draws and card ms by phase.
     draws: [f64; 3],
     ms: [f64; 3],
+    /// The timeline (submissions placed by when they were sent) was known.
+    timeline: bool,
+    /// At the swap point (the learned one, else the best): N+1's E/G card
+    /// work sent by the time the card reached it in the real run (ms), and
+    /// all of N+1's E/G card work.
+    lead: Option<f64>,
+    n1_eg: f64,
+    /// CPU waits from the swap point on, for a held value and for an
+    /// earlier one; the first for a held value: ms of card time after the
+    /// swap point, N+1 submissions sent by then.
+    cpu_held: f64,
+    cpu_earlier: f64,
+    first_held: Option<(f64, f64)>,
+    /// With a trace asked: (c)'s schedule with buffers free, and the real
+    /// frame N's totals (direct busy, compute busy, direct span, ms).
+    trace: Vec<TraceRow>,
+    real: Option<(f64, f64, f64)>,
+    traced_mk: f64,
+}
+
+/// A part of a traced schedule.
+#[derive(Clone, Copy, Debug)]
+struct TraceRow {
+    i: usize,
+    q: u8,
+    start: f64,
+    end: f64,
+    /// From its submission's time to its start (ms), and what it started
+    /// behind.
+    waited: f64,
+    behind: Behind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Behind {
+    /// A wait for a call, by cause.
+    Dep(usize, u8),
+    /// The call before it on its queue.
+    Queue(usize),
+    /// Its submission was sent then.
+    Sent,
+    Nothing,
+}
+
+/// Parts traced at most, and the longest of them always shown.
+const TRACE_MOST: usize = 100;
+const TRACE_LONGEST: usize = 60;
+/// A wait shown in the trace, at least (ms).
+const TRACE_WAIT: f64 = 0.2;
+
+/// The rows of a traced schedule: the [`TRACE_LONGEST`] longest parts, and
+/// then those that waited longest past [`TRACE_WAIT`], [`TRACE_MOST`] at
+/// most, in start order.
+fn trace_rows(sh: &Shadow, deps: &[Vec<(usize, u8)>], orders: &[Vec<usize>; 2], s: &Sched) -> Vec<TraceRow> {
+    let mut rows = Vec::new();
+    for (k, order) in orders.iter().enumerate() {
+        let mut prev: Option<usize> = None;
+        for &i in order {
+            if !s.done[i] {
+                continue;
+            }
+            let start = s.start[i];
+            let sent = sh.avail.get(i).copied().unwrap_or(0.0);
+            let dep = deps[i]
+                .iter()
+                .filter(|&&(t, _)| t != i && s.done[t] && s.end[t] >= start - EPS)
+                .max_by(|a, b| a.1.cmp(&b.1).reverse())
+                .map(|&(t, c)| Behind::Dep(t, c));
+            let behind = dep
+                .or_else(|| prev.filter(|&j| s.end[j] >= start - EPS && start > EPS).map(Behind::Queue))
+                .unwrap_or(if sent > EPS && sent >= start - EPS { Behind::Sent } else { Behind::Nothing });
+            rows.push(TraceRow { i, q: k as u8, start, end: s.end[i], waited: (start - sent).max(0.0), behind });
+            prev = Some(i);
+        }
+    }
+    let mut by_length: Vec<usize> = (0..rows.len()).collect();
+    by_length.sort_by(|&a, &b| (rows[b].end - rows[b].start).total_cmp(&(rows[a].end - rows[a].start)));
+    let mut keep: Vec<usize> = by_length.into_iter().take(TRACE_LONGEST).collect();
+    let mut by_wait: Vec<usize> = (0..rows.len()).filter(|&r| rows[r].waited > TRACE_WAIT && !keep.contains(&r)).collect();
+    by_wait.sort_by(|&a, &b| rows[b].waited.total_cmp(&rows[a].waited));
+    keep.extend(by_wait.into_iter().take(TRACE_MOST.saturating_sub(keep.len())));
+    let mut out: Vec<TraceRow> = keep.into_iter().map(|r| rows[r]).collect();
+    out.sort_by(|a, b| a.start.total_cmp(&b.start));
+    out
+}
+
+/// A trace line of `r`, with program names from `name`.
+fn trace_text<'a>(p: &Pair, r: &TraceRow, name: impl Fn(u32) -> &'a str) -> String {
+    let at = |i: usize| {
+        let x = &p.nodes[i];
+        let phase = match x.phase {
+            Phase::E => "E",
+            Phase::G => "G",
+            Phase::L => "L",
+        };
+        (format!("{phase}{}", if x.ord == NONE { "-".to_owned() } else { x.ord.to_string() }), if x.n1 { "N+1" } else { "N" })
+    };
+    let x = &p.nodes[r.i];
+    let kind = match x.kind {
+        Kind::Stretch => "stretch",
+        Kind::TitleCompute => "compute",
+        Kind::Title if !x.n1 && x.phase == Phase::L => "island",
+        Kind::Title => "direct",
+        Kind::Legal | Kind::Prelude => "prelude",
+        Kind::Layer => "layer",
+    };
+    let what = match r.behind {
+        Behind::Dep(t, c) => {
+            let (place, frame) = at(t);
+            format!("{} ({place} of {frame})", cause_name(usize::from(c)))
+        }
+        Behind::Queue(j) => {
+            let (place, frame) = at(j);
+            format!("the queue ({place} of {frame})")
+        }
+        Behind::Sent => "its submission".to_owned(),
+        Behind::Nothing => "nothing".to_owned(),
+    };
+    let (place, frame) = at(r.i);
+    format!(
+        "frame beside (check) trace: {} {:.2}-{:.2} {place} of {frame} {kind} [{}] waited {:.2} ms for {what}",
+        if r.q == D { "direct" } else { "compute" },
+        r.start,
+        r.end,
+        name(x.lead),
+        r.waited
+    )
+}
+
+/// When each call's submission was sent, on the schedule's timeline (ms):
+/// the direct queue's ticks of its sending, placed by frame N's first
+/// stamped direct part, whose start `today` (with none of this) says.
+/// Empty without a clock or a stamp.
+fn availability(p: &Pair, today: &Sched) -> Vec<f64> {
+    if p.hz <= 0.0 || p.subs.iter().all(|s| s.submit.is_none()) {
+        return Vec::new();
+    }
+    let n1 = p.n1_node();
+    let Some(a) = (0..n1).find(|&i| p.nodes[i].span.is_some()) else { return Vec::new() };
+    let tick = p.nodes[a].span.map_or(0.0, |s| s.0);
+    let (per, at) = (1e3 / p.hz, today.start[a]);
+    p.nodes.iter().map(|x| p.subs[x.sub].submit.map_or(0.0, |t| ((t - tick) * per + at).max(0.0))).collect()
+}
+
+/// The real run's tick at which the card reached N's submission `k`: its
+/// first stamped direct part's start.
+fn reached(p: &Pair, k: usize) -> Option<f64> {
+    (p.subs[k].first..p.n1_node()).find_map(|i| p.nodes[i].span.map(|s| s.0))
+}
+
+/// The timeline at swap point `k` ([`Eval::lead`] and the CPU waits).
+fn timeline(p: &Pair, k: usize, e: &mut Eval) {
+    let per = if p.hz > 0.0 { 1e3 / p.hz } else { 0.0 };
+    let eg = |x: &PNode| x.n1 && x.phase != Phase::L;
+    e.n1_eg = p.nodes.iter().filter(|x| eg(x)).map(|x| x.dur).sum();
+    let Some(at) = reached(p, k) else { return };
+    e.lead = Some(p.nodes.iter().filter(|x| eg(x) && p.subs[x.sub].submit.is_some_and(|t| t <= at)).map(|x| x.dur).sum());
+    let held = p.subs[k].value;
+    for s in &p.subs[k..] {
+        for &(value, when) in &s.waits {
+            if value < held {
+                e.cpu_earlier += 1.0;
+                continue;
+            }
+            e.cpu_held += 1.0;
+            if e.first_held.is_none()
+                && let Some(t) = when
+            {
+                let sent = p.subs.iter().filter(|x| x.n1 && x.submit.is_some_and(|u| u <= t)).count();
+                e.first_held = Some(((t - at) * per, sent as f64));
+            }
+        }
+    }
 }
 
 /// The host fence's values in the order they are planned: rising.
@@ -1994,9 +2341,9 @@ fn column(
     found: &mut Vec<(usize, usize, &'static str)>,
 ) -> Column {
     let deps = if strict { &sh.strict } else { &sh.free };
-    let s = schedule(&sh.dur, deps, orders);
+    let s = schedule_from(&sh.dur, &sh.avail, deps, orders);
     if let Some(w) = waits_into {
-        waits(p, deps, orders, &s, w);
+        waits(p, deps, &sh.avail, orders, &s, w);
     }
     let v = violations(p, sh, today, &s, strict, found) + u64::from(s.deadlock);
     Column { mk: s.makespan, beside: beside_ms(p, sh, &s), violations: v }
@@ -2005,17 +2352,28 @@ fn column(
 /// The three policies on a pair; (b) at the swap point `learned` (or the
 /// first after it).
 fn evaluate(p: &Pair, learned: Option<u16>) -> Eval {
+    evaluate_traced(p, learned, false)
+}
+
+/// [`evaluate`]; with `trace`, (c)'s schedule with buffers free too.
+fn evaluate_traced(p: &Pair, learned: Option<u16>, trace: bool) -> Eval {
     let n = p.nodes.len();
-    let sh = shadow(p);
+    let mut sh = shadow(p);
     let today_deps: Vec<Vec<(usize, u8)>> = p.nodes.iter().map(|x| x.deps.iter().map(|&(t, _, _)| (t, C_KEPT)).collect()).collect();
     let mut today_orders = [Vec::new(), Vec::new()];
     for (i, x) in p.nodes.iter().enumerate() {
         today_orders[usize::from(x.q)].push(i);
     }
-    let today = schedule(&p.nodes.iter().map(|x| x.dur).collect::<Vec<_>>(), &today_deps, &today_orders);
+    let durs: Vec<f64> = p.nodes.iter().map(|x| x.dur).collect();
+    // Every call no sooner than its submission was sent: without it N+1's
+    // work could start at the pair's start in every policy.
+    let first = schedule(&durs, &today_deps, &today_orders);
+    sh.avail = availability(p, &first);
+    let today = schedule_from(&durs, &sh.avail, &today_deps, &today_orders);
     let mut e = Eval {
         today: (0..n).filter(|&i| !p.nodes[i].n1).map(|i| today.end[i]).fold(0.0, f64::max),
         mk_today: today.makespan,
+        timeline: !sh.avail.is_empty(),
         ..Eval::default()
     };
     for x in p.nodes.iter().filter(|x| !x.n1) {
@@ -2049,16 +2407,31 @@ fn evaluate(p: &Pair, learned: Option<u16>) -> Eval {
     e.pol[0].waits = w;
     // (b): every swap point, then the learned one in full.
     let points = candidates(p, &sh);
+    let mut best: Option<(usize, f64)> = None;
     for &k in &points {
         let (os, _) = order_b(p, &sh, &sh.strict, k);
         let (of, _) = order_b(p, &sh, &sh.free, k);
-        let ms = schedule(&sh.dur, &sh.strict, &os);
-        let mf = schedule(&sh.dur, &sh.free, &of);
+        let ms = schedule_from(&sh.dur, &sh.avail, &sh.strict, &os);
+        let mf = schedule_from(&sh.dur, &sh.avail, &sh.free, &of);
         let gain = |s: &Sched| if s.deadlock { 0.0 } else { today.makespan - s.makespan };
-        e.candidates.push((p.subs[k].ord, p.subs[k].lead, gain(&ms), gain(&mf)));
+        let (gs, gf) = (gain(&ms), gain(&mf));
+        if best.is_none_or(|b| gf > b.1) {
+            best = Some((k, gf));
+        }
+        // (One entry a position a pair, its best: several submissions share
+        // a title list's position, run `bes-2` counted 1059 for 96 pairs.)
+        let ord = p.subs[k].ord;
+        match e.candidates.iter_mut().find(|c| c.0 == ord) {
+            Some(c) if gf > c.3 => *c = (ord, p.subs[k].lead, gs, gf),
+            Some(_) => {}
+            None => e.candidates.push((ord, p.subs[k].lead, gs, gf)),
+        }
     }
     let chosen = learned.and_then(|l| points.iter().copied().find(|&k| p.subs[k].ord >= l));
     e.no_learned = chosen.is_none();
+    if let Some(k) = chosen.or(best.map(|b| b.0)).or(points.first().copied()) {
+        timeline(p, k, &mut e);
+    }
     match chosen {
         Some(k) => {
             let (os, bs) = order_b(p, &sh, &sh.strict, k);
@@ -2084,6 +2457,17 @@ fn evaluate(p: &Pair, learned: Option<u16>) -> Eval {
     e.pol[2].waits = w;
     e.pol[2].bounds = bs;
     e.islands = islands;
+    if trace {
+        let s = schedule_from(&sh.dur, &sh.avail, &sh.free, &of);
+        e.trace = trace_rows(&sh, &sh.free, &of, &s);
+        e.traced_mk = s.makespan;
+        let per = if p.hz > 0.0 { 1e3 / p.hz } else { 0.0 };
+        let mine = || p.nodes.iter().filter(|x| !x.n1 && x.timed);
+        let busy = |q: u8| mine().filter(|x| x.q == q).map(|x| x.dur).sum::<f64>();
+        let from = mine().filter_map(|x| x.span.map(|s| s.0)).fold(f64::MAX, f64::min);
+        let to = mine().filter_map(|x| x.span.map(|s| s.1)).fold(0.0, f64::max);
+        e.real = Some((busy(D), busy(C), if to > from { (to - from) * per } else { 0.0 }));
+    }
     for pol in &mut e.pol {
         pol.col[0].violations += fence;
     }
@@ -2109,7 +2493,7 @@ mod tests {
                 subs[x.sub].end = i + 1;
             }
         }
-        Pair { nodes, subs }
+        Pair { nodes, subs, hz: 0.0 }
     }
 
     fn orders(p: &Pair) -> [Vec<usize>; 2] {
@@ -2358,16 +2742,107 @@ mod tests {
         let o = order_a(&p, &sh);
         let s = schedule(&sh.dur, &sh.free, &o);
         let mut acc = [(0.0, 0.0); CAUSES];
-        waits(&p, &sh.free, &o, &s, &mut acc);
+        waits(&p, &sh.free, &[], &o, &s, &mut acc);
         assert!(near(acc[usize::from(C_ISLAND)].0, 1.0) && near(acc[usize::from(C_ISLAND)].1, 5.0), "{acc:?}");
+        // Sent at 3 ms, it waited 2 ms for the island, not 5.
+        let mut acc = [(0.0, 0.0); CAUSES];
+        waits(&p, &sh.free, &[0.0, 0.0, 3.0], &o, &s, &mut acc);
+        assert!(near(acc[usize::from(C_ISLAND)].1, 2.0), "{acc:?}");
         // Layer work not ranged waits for all of N's compute.
         let mut p = one_island();
         p.subs[2].kinds = K_BESIDE;
         p.subs[2].layer = true;
         let sh = shadow(&p);
         assert!(sh.strict[2].contains(&(0, C_LAYER + 3)), "{:?}", sh.strict[2]);
-        assert_eq!(bound(&p, 2), Some(B_LAYER));
+        assert_eq!(bound(&p, 2, 2), Some(B_LAYER));
         assert_eq!(cause_name(usize::from(C_LAYER + 3)), "layer fills beside");
+    }
+
+    /// A CPU wait releases the held tail only if it waits for a held value.
+    #[test]
+    fn only_a_wait_for_a_held_value_releases_the_tail() {
+        // Held from submission 1 (value 2); N+1's submission (value 3) came
+        // after a CPU wait.
+        let mut p = one_island();
+        p.subs[2].waits = vec![(1, None)];
+        assert_eq!(bound(&p, 2, 2), None);
+        let e = evaluate(&p, Some(1));
+        assert!(near(e.pol[1].col[1].mk, 5.0), "{:?}", e.pol[1]);
+        p.subs[2].waits = vec![(1, None), (2, None)];
+        assert_eq!(bound(&p, 2, 2), Some(B_CPU));
+        let e = evaluate(&p, Some(1));
+        assert!(near(e.pol[1].col[1].mk, 7.0), "{:?}", e.pol[1]);
+        assert_eq!(e.pol[1].bounds[B_CPU], 1);
+    }
+
+    /// One island, on a timeline: 1,000 ticks a ms, N's stretch stamped
+    /// from tick 0; N+1's submission sent at `sent` ms.
+    fn one_island_sent(sent: f64) -> Pair {
+        let mut p = one_island();
+        p.hz = 1e6;
+        p.nodes[1].span = Some((4000.0, 5000.0));
+        p.subs[0].submit = Some(0.0);
+        p.subs[1].submit = Some(0.0);
+        p.subs[2].submit = Some(sent * 1000.0);
+        p
+    }
+
+    #[test]
+    fn a_part_starts_no_sooner_than_it_was_sent() {
+        // Sent at once: as without a timeline.
+        let e = evaluate(&one_island_sent(0.0), Some(1));
+        assert!(e.timeline);
+        assert!(near(e.pol[1].col[1].mk, 5.0), "{:?}", e.pol[1]);
+        assert!(near(e.lead.unwrap(), 2.0), "{:?}", e.lead);
+        // Sent at 3 ms (the island is reached at 4): 1 ms beside, both end
+        // at 6.
+        let e = evaluate(&one_island_sent(3.0), Some(1));
+        assert!(near(e.pol[1].col[1].beside, 1.0), "{:?}", e.pol[1]);
+        assert!(near(e.pol[1].col[1].mk, 6.0), "{:?}", e.pol[1]);
+        assert!(near(e.lead.unwrap(), 2.0));
+        // Sent at 6 ms, after the island was reached: nothing beside, and
+        // none of N+1's work was there when the card reached the swap point.
+        let e = evaluate(&one_island_sent(6.0), Some(1));
+        assert!(near(e.pol[1].col[1].beside, 0.0), "{:?}", e.pol[1]);
+        assert!(near(e.lead.unwrap(), 0.0));
+        // Today with the timeline: N+1 starts when sent, not at N's end.
+        assert!(near(e.mk_today, 8.0), "{}", e.mk_today);
+    }
+
+    #[test]
+    fn cpu_waits_are_told_by_value_and_time() {
+        let mut p = one_island_sent(0.0);
+        // At 4.5 ms a wait for value 2 (held), one for 1 (earlier).
+        p.subs[2].waits = vec![(1, Some(1000.0)), (2, Some(4500.0))];
+        p.subs[2].submit = Some(5000.0);
+        let mut e = Eval::default();
+        timeline(&p, 1, &mut e);
+        assert_eq!((e.cpu_held, e.cpu_earlier), (1.0, 1.0));
+        let (ms, sent) = e.first_held.unwrap();
+        assert!(near(ms, 0.5) && near(sent, 0.0), "{ms} {sent}");
+    }
+
+    #[test]
+    fn swap_points_count_once_a_pair_and_the_trace_reads() {
+        // Two submissions of one title list's position: one entry.
+        let mut p = one_island();
+        p.subs[0].ord = 1;
+        p.nodes[0].ord = 1;
+        p.nodes[0].kind = Kind::Title;
+        p.nodes[0].q = D;
+        let e = evaluate(&p, None);
+        assert_eq!(e.candidates.iter().filter(|c| c.0 == 1).count(), 1, "{:?}", e.candidates);
+        assert_eq!(z(-0.001), 0.0);
+        let e = evaluate_traced(&one_island(), Some(1), true);
+        assert_eq!(e.trace.len(), 3);
+        let p = one_island();
+        let last = e.trace.iter().find(|r| r.i == 1).unwrap();
+        assert_eq!(
+            trace_text(&p, last, |_| "p"),
+            "frame beside (check) trace: direct 4.00-5.00 L1 of N island [p] waited 4.00 ms for R1 (L0 of N)"
+        );
+        let first = e.trace.iter().find(|r| r.i == 2).unwrap();
+        assert_eq!(trace_text(&p, first, |_| "p"), "frame beside (check) trace: direct 0.00-2.00 G2 of N+1 layer [p] waited 0.00 ms for nothing");
     }
 
     #[test]
@@ -2498,7 +2973,8 @@ mod tests {
                 reads: Vec::new(),
                 writes: Vec::new(),
                 sends: [0; 2],
-                cpu: 0,
+                submit: None,
+                waits: Vec::new(),
                 ord: 0,
                 lead: 0,
             });

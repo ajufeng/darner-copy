@@ -8907,6 +8907,8 @@ fn fence_short(context: &str, completed: u64, target: u64) -> String {
 ///
 /// `event` is the calling thread's own, never closed while it waits.
 unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, context: &str) {
+    // (`DARNER_FRAME_BESIDE=check`: when the CPU began to wait.)
+    q2::beside::cpu_wait_begins();
     // SAFETY: the caller's fence and event, alive for the whole wait.
     if let Err(e) = unsafe { fence.SetEventOnCompletion(target, event) } {
         fail(format_args!(
@@ -12732,6 +12734,7 @@ impl Host {
             if flights > 0 {
                 submitting(2, flights);
                 let waiting = std::time::Instant::now();
+                q2::beside::cpu_wait_begins();
                 // SAFETY: the fence and event are ours, under the
                 // submission lock; `submitted` is the last value signalled.
                 unsafe {

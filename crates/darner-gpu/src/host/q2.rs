@@ -2538,6 +2538,8 @@ unsafe fn send_overlap(
             parts: &planned.parts,
             timed,
             hz: stamp_hz(q),
+            qpc: pc_now(),
+            clock: direct_clock(q),
         });
     }
     let State { ring, .. } = &mut *state;
@@ -2669,7 +2671,7 @@ pub(crate) fn wait_compute(value: u64, event: HANDLE) {
     let Some(q) = queues() else {
         return;
     };
-    beside::cpu_waited();
+    beside::cpu_waited(value);
     let seq = q.state.lock().unwrap_or_else(|e| e.into_inner()).plan.seq_at(value);
     if seq == 0 {
         return;
@@ -3103,6 +3105,36 @@ fn pc_frequency() -> f64 {
     // SAFETY: a valid out pointer.
     unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut ticks) };
     ticks.max(1) as f64
+}
+
+/// The PC's counter now.
+pub(crate) fn pc_now() -> i64 {
+    let mut ticks = 0i64;
+    // SAFETY: a valid out pointer.
+    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut ticks) };
+    ticks
+}
+
+/// `DARNER_FRAME_BESIDE=check`: the direct queue's clock against the PC's
+/// counter (card ticks, PC ticks, card ticks per PC tick), asked again
+/// every quarter second.
+fn direct_clock(q: &Queues) -> Option<(f64, f64, f64)> {
+    static CLOCK: Mutex<Option<(std::time::Instant, (f64, f64, f64))>> = Mutex::new(None);
+    let mut clock = CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, c)) = *clock
+        && at.elapsed() < std::time::Duration::from_millis(250)
+    {
+        return Some(c);
+    }
+    let hz = stamp_hz(q)[Engine::Direct as usize];
+    let (mut card, mut cpu) = (0u64, 0u64);
+    // SAFETY: a plain query of a live queue.
+    if hz <= 0.0 || unsafe { q.main_queue.GetClockCalibration(&mut card, &mut cpu) }.is_err() {
+        return None;
+    }
+    let c = (card as f64, cpu as f64, hz / pc_frequency());
+    *clock = Some((std::time::Instant::now(), c));
+    Some(c)
 }
 
 /// Each queue's timestamp ticks a second, by [`Engine`] (0: not known);
