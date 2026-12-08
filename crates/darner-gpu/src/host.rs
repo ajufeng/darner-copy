@@ -15551,7 +15551,11 @@ impl HostList {
         if crate::twins::copies() {
             crate::resource::twin_noted(resource, self);
         }
-        let copy = crate::resource::host_copy_in(resource, self)?;
+        let copy = {
+            // (`DARNER_FRAME_TWINS=phase`: what the lookup is for.)
+            let _wanted = crate::twins::wanted(wanted);
+            crate::resource::host_copy_in(resource, self)?
+        };
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
