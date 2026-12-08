@@ -357,6 +357,10 @@ pub(crate) mod beside;
 /// geometry submissions sent ahead of it ([`hold`]).
 pub(crate) mod hold;
 
+/// `DARNER_Q2_TIES=1|check`: the queues wait for each other where the data
+/// asks, not by order ([`ties`]).
+pub(crate) mod ties;
+
 /// What `DARNER_ASYNC_QUEUE` asks of the second host queue.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Mode {
@@ -768,8 +772,11 @@ pub(crate) enum Why {
     /// S4: a direct part, for a stretch of its submission before it, or the
     /// submission's end for all of them.
     Stretch,
+    /// `DARNER_Q2_TIES=1`: a part, for the latest part on the other queue
+    /// that touches what it touches, one of them writing it ([`ties`]).
+    Tie,
 }
-const WHYS: usize = 10;
+const WHYS: usize = 11;
 const WHY_NAMES: [&str; WHYS] = [
     "within a submission",
     "the layer's sends",
@@ -781,6 +788,7 @@ const WHY_NAMES: [&str; WHYS] = [
     "card syncs (narrowed)",
     "a prelude on the side queue",
     "a stretch",
+    "a tie",
 ];
 
 /// Where a flight is done: the queue it ended on, the value of the signal
@@ -873,6 +881,9 @@ pub(crate) struct Shape<'a> {
     /// By call, with `DARNER_STRETCH_QUEUE` (S4; empty: none): what each is
     /// to the stretches.
     pub(crate) stretch: &'a [CallMarks],
+    /// By call, with `DARNER_Q2_TIES` (empty: nothing known), what it
+    /// touches ([`ties`]).
+    pub(crate) ties: &'a [Arc<ties::Touch>],
 }
 
 /// A planned submission.
@@ -1020,6 +1031,9 @@ pub(crate) struct Planner {
     /// [`Planner::carried`] is its end until a direct call waits for it.
     beside: bool,
     carried: Option<End>,
+    /// `DARNER_Q2_TIES` ([`ties`]): as asked, and the parts in the air.
+    ties: ties::Ties,
+    tied: ties::Book,
 }
 
 impl Planner {
@@ -1118,10 +1132,6 @@ impl Planner {
         self.layer_compute.filter(|(n, _)| *n > finished).map(|(_, e)| e)
     }
 
-    /// The end of the remembered submission `number`.
-    fn end_of(&self, number: u64) -> Option<End> {
-        self.recent.iter().rev().find(|r| r.0 == number).map(|r| r.1)
-    }
 
     /// A planner with the narrower waits `narrow`.
     #[cfg(test)]
@@ -1133,7 +1143,55 @@ impl Planner {
     /// (which takes I3' for card syncs with it).
     pub(crate) fn with_ranges(narrow: Narrow, ranges: bool) -> Planner {
         let narrow = Narrow { layer: narrow.layer || ranges, ..narrow };
-        Planner { narrow, ranges, beside: ranges && beside_run(), ..Default::default() }
+        Planner { narrow, ranges, beside: ranges && beside_run(), ties: ties::mode(), ..Default::default() }
+    }
+
+    /// `DARNER_Q2_TIES=1`: a part to `engine` that touches `touch` waits for the latest part on the other queue it ties
+    /// with, if its queue does not wait behind that already.
+    fn tie_waits(&mut self, ops: &mut Vec<Op>, engine: Engine, finished: u64, touch: &ties::Touch) {
+        self.tied.prune(finished, [self.c_waited_mark, self.d_waited]);
+        match engine {
+            Engine::Direct => {
+                if let Some(n) = self.tied.need(Engine::Compute, self.d_waited, touch) {
+                    ties::counted(&n, touch);
+                    self.direct_waits(ops, End { engine: Engine::Compute, value: n.value, at: n.at }, Why::Tie);
+                }
+            }
+            Engine::Compute => {
+                if let Some(n) = self.tied.need(Engine::Direct, self.c_waited_mark, touch) {
+                    ties::counted(&n, touch);
+                    ops.push(Op::ComputeWaitsMark(n.value, Why::Tie));
+                    self.c_waited_mark = n.value;
+                    self.c_waited_host = self.c_waited_host.max(n.host);
+                    let behind = &mut self.behind[Engine::Compute as usize];
+                    *behind = (*behind).max(n.at);
+                }
+            }
+        }
+    }
+
+    /// `DARNER_Q2_TIES=1`: a part of submission `number` was put on
+    /// `engine`: the value behind it (a mark on the direct queue, none for a
+    /// direct part that touches nothing), kept with what it touches. The
+    /// compute part's end, if it was one.
+    fn tie_sent(&mut self, ops: &mut Vec<Op>, engine: Engine, number: u64, touch: Arc<ties::Touch>) -> Option<End> {
+        match engine {
+            Engine::Compute => {
+                let end = self.signal_compute(ops);
+                self.tied.push(engine, number, end.value, self.host, end.at, touch);
+                Some(end)
+            }
+            Engine::Direct if touch.is_empty() => None,
+            Engine::Direct => {
+                self.marks += 1;
+                ops.push(Op::Mark(self.marks));
+                self.mark_host = self.host;
+                self.mark_at = self.sent[Engine::Direct as usize];
+                self.direct_new = false;
+                self.tied.push(engine, number, self.marks, self.host, self.mark_at, touch);
+                None
+            }
+        }
     }
 
     /// A send of the layer's own to the direct queue (I3).
@@ -1217,6 +1275,18 @@ impl Planner {
         self.passed_through = self.passed_through.max(passed.through);
         let ours = s.title.is_none();
         let first = calls.first().map_or(Engine::Direct, |c| c.1);
+        // `DARNER_Q2_TIES` ([`ties`]): a title submission's parts by what they
+        // touch; with `=1` the tie rule in place of I1, S4 and R1 (ours and
+        // synchronous ones keep them).
+        let tie_mode = if ours || s.sync || s.number == 0 { ties::Ties::Off } else { self.ties };
+        let tie = tie_mode == ties::Ties::On;
+        let touch_of = |i: usize| match s.ties.get(i) {
+            Some(t) if s.ties.len() == calls.len() => t.clone(),
+            _ => Arc::new(ties::Touch::all("a submission without its lists' facts")),
+        };
+        // (The compute part of it whose end the direct queue has not waited
+        // for: with `=1` its end is then on both queues.)
+        let mut tie_tail: Option<End> = None;
         // I3'': uploads, steps on the card and card copies of a submission of
         // a title queue other than a compute one, ordered by what they share.
         let ranged = self.ranges
@@ -1238,7 +1308,9 @@ impl Planner {
         // (S4: not with stretches, which come after all the direct work of
         // their title queue before them.)
         let stretched = s.stretch.iter().any(|m| m.stretch);
-        let side_allowed = self.narrow.prelude && !ours && !s.sync && !s.layer && !self.layer_full && !stretched;
+        // (Not with `DARNER_Q2_TIES=1`: a prelude goes as a direct part, tied
+        // by what it touches.)
+        let side_allowed = self.narrow.prelude && !ours && !s.sync && !s.layer && !self.layer_full && !stretched && !tie;
         let side_at = |i: usize| {
             side_allowed
                 && calls[i].1 == Engine::Direct
@@ -1267,8 +1339,9 @@ impl Planner {
             }
         };
         for &n in &self.passed {
-            if let Some(end) = self.end_of(n) {
-                behind(end, Why::Value);
+            // (`DARNER_Q2_TIES=1`: a flight may have an end on each queue.)
+            for r in self.recent.iter().rev().filter(|r| r.0 == n) {
+                behind(r.1, Why::Value);
             }
         }
         if self.passed_through > finished {
@@ -1341,7 +1414,7 @@ impl Planner {
                 }
             }
             Engine::Compute => {
-                if s.stretch.first().is_some_and(|m| m.stretch) {
+                if !tie && s.stretch.first().is_some_and(|m| m.stretch) {
                     // S4: a stretch heading its submission comes after all
                     // the direct work before it (its title queue's, I1).
                     self.compute_waits_all(&mut ops, Why::Part);
@@ -1417,7 +1490,7 @@ impl Planner {
                 direct_part = true;
             }
             let mark = s.stretch.get(i);
-            if on.is_some_and(|prev| prev != engine) {
+            if !tie && on.is_some_and(|prev| prev != engine) {
                 match engine {
                     Engine::Compute => self.compute_waits_all(&mut ops, Why::Part),
                     // S4: behind a stretch, signalled already, as below.
@@ -1433,6 +1506,7 @@ impl Planner {
             // submission to its queue comes after all of the one before);
             // nothing new where a wait above covers it.
             if engine == Engine::Direct
+                && !tie
                 && let Some(end) = self.carried.take()
             {
                 if end.value > self.d_waited {
@@ -1474,6 +1548,14 @@ impl Planner {
                 let waited = self.d_waited;
                 open.retain(|(e, _)| e.value > waited);
             }
+            // `DARNER_Q2_TIES`: behind the latest part on the other queue it
+            // ties with (`=check`: counted only).
+            let touch = (tie_mode != ties::Ties::Off).then(|| touch_of(i));
+            match (&touch, tie_mode) {
+                (Some(t), ties::Ties::On) => self.tie_waits(&mut ops, engine, finished, t),
+                (Some(t), ties::Ties::Check) => self.tied.check_part(engine, s.number, finished, t.clone()),
+                _ => {}
+            }
             stretch_ended = None;
             self.sent[engine as usize] += 1;
             if engine == Engine::Direct {
@@ -1482,6 +1564,16 @@ impl Planner {
             parts.push(Part { engine, at: self.sent[engine as usize], behind: self.behind[engine as usize] });
             ops.push(Op::Run(range.clone(), engine));
             on = Some(engine);
+            if tie && let Some(t) = touch {
+                if mark.is_some_and(|m| m.stretch) {
+                    STRETCH_STATS[S_SENT].fetch_add(1, Relaxed);
+                }
+                if let Some(end) = self.tie_sent(&mut ops, engine, s.number, t) {
+                    stretch_ended = Some(end);
+                    tie_tail = Some(end);
+                }
+                continue;
+            }
             // S4: a stretch is signalled behind, and stays open.
             if engine == Engine::Compute
                 && let Some(m) = mark.filter(|m| m.stretch)
@@ -1500,6 +1592,7 @@ impl Planner {
         // to its queue comes after all of this one).
         // R1 (`DARNER_FRAME_BESIDE=1`): not where its last call is on the
         // compute queue: it ends there, and the next direct call waits.
+        // (`DARNER_Q2_TIES=1`: nothing is open; its end is on both queues.)
         let unjoined = self.beside && on == Some(Engine::Compute) && !s.sync && !ours && !open.is_empty();
         if let Some((last, _)) = open.last()
             && !unjoined
@@ -1517,7 +1610,7 @@ impl Planner {
         if on == Some(Engine::Compute) {
             // (Unjoined behind a stretch: its signal is the end.)
             let ended = match stretch_ended {
-                Some(e) if unjoined && e.value == self.cseq => e,
+                Some(e) if (unjoined || tie) && e.value == self.cseq => e,
                 _ => self.signal_compute(&mut ops),
             };
             if unjoined {
@@ -1530,10 +1623,31 @@ impl Planner {
                 self.book.push_back((value, ended.value));
                 end = Some(ended);
             }
+        } else if let Some(tail) = tie_tail.filter(|t| t.value > self.d_waited) {
+            // `DARNER_Q2_TIES=1`: ended on the direct queue with compute parts
+            // it did not wait for: done once the compute fence is past them
+            // too (I5, for the CPU's waits and the landing).
+            self.book.push_back((value, tail.value));
         }
         ops.push(Op::SignalHost(value));
         self.host = value;
         let end = end.unwrap_or(End { engine: Engine::Direct, value, at: self.sent[Engine::Direct as usize] });
+        // `DARNER_Q2_TIES=1`: what waits for this submission (I2, I3', I4)
+        // waits for its end on each queue it has work on not covered there.
+        let mut ends = [Some(end), None];
+        if tie {
+            let direct = parts.iter().any(|p| p.engine == Engine::Direct);
+            ends[1] = match end.engine {
+                Engine::Compute if direct => Some(End { engine: Engine::Direct, value, at: self.sent[Engine::Direct as usize] }),
+                Engine::Direct => tie_tail.filter(|t| t.value > self.d_waited),
+                Engine::Compute => None,
+            };
+        }
+        if tie_mode == ties::Ties::On {
+            ties::planned(&ops);
+        } else if tie_mode == ties::Ties::Check {
+            ties::order_waits(&ops);
+        }
         if (ours || s.layer) && on != Some(Engine::Compute) {
             if full || (ranged && s.kinds & K_STEPS != 0) {
                 // (I3'': a compute part with no work of its own still waits
@@ -1546,16 +1660,20 @@ impl Planner {
             }
             self.layer_kinds |= s.kinds | ours_kind | if s.layer && s.kinds == 0 { K_SEND } else { 0 };
         }
-        if (ours || s.layer) && end.engine == Engine::Compute && s.number != 0 {
-            self.layer_compute = Some((s.number, end));
+        for end in ends.into_iter().flatten() {
+            if (ours || s.layer) && end.engine == Engine::Compute && s.number != 0 {
+                self.layer_compute = Some((s.number, end));
+            }
         }
         if s.number != 0 {
-            self.recent.push_back((s.number, end));
-            if self.recent.len() > REMEMBERED {
-                self.recent.pop_front();
+            for end in ends.into_iter().flatten() {
+                self.recent.push_back((s.number, end));
+                for &t in s.textures.iter().chain(s.uploads) {
+                    self.textures.entry(t).or_default()[end.engine as usize] = Some((s.number, end));
+                }
             }
-            for &t in s.textures.iter().chain(s.uploads) {
-                self.textures.entry(t).or_default()[end.engine as usize] = Some((s.number, end));
+            while self.recent.len() > REMEMBERED {
+                self.recent.pop_front();
             }
             if self.textures.len() > 4 * REMEMBERED {
                 self.textures.retain(|_, e| e.iter().flatten().any(|(n, _)| *n > finished));
@@ -2371,10 +2489,40 @@ pub(crate) struct PartMarks {
     draws: std::sync::atomic::AtomicU32,
     works: std::sync::atomic::AtomicU32,
     continued: std::sync::atomic::AtomicBool,
+    /// With `DARNER_Q2_TIES` ([`ties`]): the states it used its textures in,
+    /// and what its prelude changes.
+    uses: Mutex<ties::Uses>,
 }
 
 impl PartMarks {
+    /// `DARNER_Q2_TIES`: host texture `key` used in `state` (`changed`: moved
+    /// there in the list).
+    pub(crate) fn tie_use(&self, key: usize, state: u32, changed: bool) {
+        if ties::wanted() {
+            self.uses.lock().unwrap_or_else(|e| e.into_inner()).used(key, state, changed);
+        }
+    }
+
+    /// `DARNER_Q2_TIES`: the prelude of this submission changes the states of
+    /// `keys` (`card`: it does steps on the card).
+    pub(crate) fn tie_prelude(&self, keys: Vec<usize>, card: bool) {
+        if ties::wanted() {
+            self.uses.lock().unwrap_or_else(|e| e.into_inner()).prelude(keys, card);
+        }
+    }
+
+    fn uses(&self) -> MutexGuard<'_, ties::Uses> {
+        self.uses.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn dispatch_count(&self) -> u32 {
+        self.dispatches.load(Relaxed)
+    }
+
     pub(crate) fn clear(&self) {
+        if ties::wanted() {
+            self.uses().clear();
+        }
         self.kind.store(0, Relaxed);
         self.full.store(false, Relaxed);
         self.dispatches.store(0, Relaxed);
@@ -2462,6 +2610,8 @@ pub(crate) struct RunMarks {
     /// The programs (pipelines) it binds, a few, by name; with
     /// `DARNER_FRAME_BESIDE` only (empty otherwise; [`beside`]).
     pub(crate) programs: Vec<Box<str>>,
+    /// With `DARNER_Q2_TIES`: what it and its prelude touch ([`ties`]).
+    pub(crate) ties: Option<Arc<ties::ListTouch>>,
 }
 
 /// Programs [`RunMarks::of`] keeps of a run.
@@ -2476,7 +2626,8 @@ impl RunMarks {
         } else {
             Vec::new()
         };
-        RunMarks { raw, kind: run.stretch.kind(), full: run.stretch.full.load(Relaxed), textures, programs }
+        let ties = ties::wanted().then(|| Arc::new(ties::ListTouch::of(run)));
+        RunMarks { raw, kind: run.stretch.kind(), full: run.stretch.full.load(Relaxed), textures, programs, ties }
     }
 }
 
@@ -2814,14 +2965,19 @@ unsafe fn send_overlap(
     // see what each call is to them.
     let runs = ask.map_or(&[][..], |a| &a.runs[..]);
     let stretched = !runs.is_empty() && runs.iter().any(|r| r.kind != 0);
-    let raws: Vec<usize> = if stretched || beside::on() {
+    // `DARNER_Q2_TIES`: what each call touches, by its lists (with `=1` the
+    // layer's own lists cut out as with stretches: they touch everything).
+    let tied = ties::wanted() && !runs.is_empty();
+    let cut = stretched || (tied && ties::mode() == ties::Ties::On);
+    let raws: Vec<usize> = if stretched || beside::on() || tied {
         lists.iter().map(|l| l.as_ref().map_or(0, |l| l.as_raw() as usize)).collect()
     } else {
         Vec::new()
     };
-    let more_cuts = if stretched { stretch_cuts(&engines, &raws, runs, cuts) } else { Vec::new() };
-    let calls = calls(&engines, if stretched { &more_cuts } else { cuts });
+    let more_cuts = if cut { stretch_cuts(&engines, &raws, runs, cuts) } else { Vec::new() };
+    let calls = calls(&engines, if cut { &more_cuts } else { cuts });
     let marks = if stretched { call_marks(&calls, &raws, runs) } else { Vec::new() };
+    let touches = if tied { ties::calls(&calls, &raws, runs) } else { Vec::new() };
     let finished = super::FINISHED.load(std::sync::atomic::Ordering::Acquire);
     let passed: Passed = std::mem::take(&mut *PASSED.lock().unwrap_or_else(|e| e.into_inner()));
     let compute = engines.contains(&Engine::Compute);
@@ -2841,8 +2997,20 @@ unsafe fn send_overlap(
             uploads: &a.uploads,
             side: &side,
             stretch: &marks,
+            ties: &touches,
         },
-        None => Shape { number: 0, title: None, layer: true, kinds: K_OURS, sync: true, textures: &[], uploads: &[], side: &[], stretch: &[] },
+        None => Shape {
+            number: 0,
+            title: None,
+            layer: true,
+            kinds: K_OURS,
+            sync: true,
+            textures: &[],
+            uploads: &[],
+            side: &[],
+            stretch: &[],
+            ties: &[],
+        },
     };
     let mut state = q.state.lock().unwrap_or_else(|e| e.into_inner());
     // `DARNER_FRAME_BESIDE=2`: what to do with it beside the tail held.
@@ -4298,7 +4466,7 @@ mod tests {
     const TITLE_COMPUTE: Option<u32> = Some(2);
 
     fn shape(number: u64, title: Option<u32>) -> Shape<'static> {
-        Shape { number, title, layer: false, kinds: 0, sync: false, textures: &[], uploads: &[], side: &[], stretch: &[] }
+        Shape { number, title, layer: false, kinds: 0, sync: false, textures: &[], uploads: &[], side: &[], stretch: &[], ties: &[] }
     }
 
     /// The waits a plan holds, in order.
@@ -4492,7 +4660,7 @@ mod tests {
         let a = one(&mut p, C, 1, shape(1, TITLE_COMPUTE), 0);
         let ours = one(&mut p, D, 2, shape(2, None), 0);
         assert_eq!(waits(&ours), vec![Op::DirectWaits(a.end.value, Why::Ours)]);
-        let sync = Shape { number: 0, title: None, layer: true, kinds: K_OURS, sync: true, textures: &[], uploads: &[], side: &[], stretch: &[] };
+        let sync = Shape { number: 0, title: None, layer: true, kinds: K_OURS, sync: true, textures: &[], uploads: &[], side: &[], stretch: &[], ties: &[] };
         let s = p.plan(&[(0..1, C)], 3, &sync, 0, &Passed::default());
         assert_eq!(s.end.engine, D);
         assert!(s.ops.ends_with(&[Op::SignalCompute(2), Op::DirectWaits(2, Why::End), Op::SignalHost(3)]));
@@ -5109,7 +5277,7 @@ mod tests {
     /// The calls as the stretches see them, and the cuts they need.
     #[test]
     fn calls_are_marked_and_cut_for_the_stretches() {
-        let run = |raw, kind, full, textures: &[usize]| RunMarks { raw, kind, full, textures: textures.to_vec(), programs: Vec::new() };
+        let run = |raw, kind, full, textures: &[usize]| RunMarks { raw, kind, full, textures: textures.to_vec(), programs: Vec::new(), ties: None };
         // prelude(10), run 10 (direct), run 20 (stretch, full), run 30
         // (stretch), prelude(40), run 40 (direct, full barrier), compare 99.
         let raws = [1, 10, 20, 30, 2, 40, 99];

@@ -13959,8 +13959,8 @@ impl Host {
             // `DARNER_FRAME_BESIDE=2`: its frame and title lists, for the hold.
             let ask = ask.with_hold(q2::hold::facts(runs));
             // `DARNER_STRETCH_QUEUE`: what each run is to the stretches (S4);
-            // `DARNER_FRAME_BESIDE=check`: always.
-            if (q2::stretches() && runs.iter().any(|run| run.stretch.is_stretch())) || frame_beside {
+            // `DARNER_FRAME_BESIDE=check` and `DARNER_Q2_TIES`: always.
+            if (q2::stretches() && runs.iter().any(|run| run.stretch.is_stretch())) || frame_beside || q2::ties::wanted() {
                 ask.with_runs(
                     runs.iter()
                         .map(|run| {
@@ -15573,8 +15573,9 @@ impl HostList {
         let wanted = self.engine_state(legal_for(copy.flags(), wanted));
         crate::overlap::texture(self, resource, std::sync::Arc::as_ptr(&copy) as usize, wanted);
         crate::twins::texture(&self.frame_twins, self.mark_kind == crate::marks::ListKind::Title, resource, &copy, wanted);
+        let key = std::sync::Arc::as_ptr(&copy) as usize;
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        let out = match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
+        let out = match states.entry(key) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
                 self.changed_something();
@@ -15589,6 +15590,8 @@ impl HostList {
             }
         };
         drop(states);
+        // (`DARNER_Q2_TIES`: every state it is used in.)
+        self.stretch.tie_use(key, wanted, out.is_some());
         // Track physical-page ownership for aliased transient RTs so an
         // intra-list aliasing barrier is emitted only when a write takes over
         // pages previously touched by a different aliased resource in this list.
@@ -15767,6 +15770,7 @@ impl HostList {
             }
         };
         drop(states);
+        self.stretch.tie_use(std::sync::Arc::as_ptr(copy) as usize, wanted, before.is_some());
         if let Some(before) = before {
             let barrier = transition(
                 &copy.texture,
@@ -16327,7 +16331,15 @@ impl HostList {
             && carries.is_empty()
             && poisons.is_empty()
         {
+            self.stretch.tie_prelude(Vec::new(), false);
             return None;
+        }
+        // `DARNER_Q2_TIES`: the textures whose states the prelude changes
+        // (with detiles on the card: every texture the list names).
+        let tie = q2::ties::wanted();
+        let mut changed: Vec<usize> = Vec::new();
+        if tie && !detiles.is_empty() {
+            changed.extend(states.keys().copied());
         }
         // A copy runs with its textures in the copy states: each moves
         // there from its real state, and from there to the state the list
@@ -16339,9 +16351,12 @@ impl HostList {
         // second host queue's counts.)
         let mut legal = true;
         if syncs.is_empty() && uploads.is_empty() && carries.is_empty() {
-            barriers.extend(states.values().filter_map(|(first, last, copy)| {
+            barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
                 let real = copy.state.swap(*last, Ordering::Relaxed);
                 (real != *first).then(|| {
+                    if tie {
+                        changed.push(*key);
+                    }
                     legal &= q2::compute_legal(real) && q2::compute_legal(*first);
                     transition(&copy.texture, host_state(real), host_state(*first))
                 })
@@ -16421,9 +16436,20 @@ impl HostList {
             barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
                 let real = copy.state.swap(*last, Ordering::Relaxed);
                 let real = copying.get(key).copied().unwrap_or(real);
+                if tie && real != *first {
+                    changed.push(*key);
+                }
                 (real != *first)
                     .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
             }));
+            if tie {
+                changed.extend(copying.keys().copied());
+            }
+        }
+        if tie {
+            changed.sort_unstable();
+            changed.dedup();
+            self.stretch.tie_prelude(changed, card.is_some());
         }
         let mut activations = Vec::new();
         if crate::alias_rt::strict() {
@@ -22102,6 +22128,7 @@ impl Meter {
     ) {
         crate::pipeline::presented();
         q2::beside_presented();
+        q2::ties::presented();
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "darner_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
