@@ -556,7 +556,7 @@ pub(crate) fn copy_in(
     let mut c = Chosen { copy: a, pair, q: 0 };
     if let Some(p) = &c.pair
         && parity(slot) == 1
-        && let Some(b) = p.b_for(|| make_b(&p.a))
+        && let Some(b) = p.b_in(slot.guessed_at.load(Relaxed), || make_b(&p.a))
     {
         c.copy = b;
         c.q = 1;
@@ -605,7 +605,31 @@ pub(crate) fn views_key(slot: &Slot) -> u64 {
     if !copies() {
         return 0;
     }
-    ((GENERATION.load(Relaxed) << 1) | u64::from(parity(slot))) + 1
+    let key = ((GENERATION.load(Relaxed) << 1) | u64::from(parity(slot))) + 1;
+    // A frame for which a pair is told apart from the frames around it (not
+    // yet in use, on A for that frame, paused: [`PairState`]) has views of
+    // its own.
+    let frame = slot.guessed_at.load(Relaxed);
+    if frame <= FRAME_KEYED.load(Relaxed) {
+        return (key ^ frame.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15)).max(1);
+    }
+    key
+}
+
+/// The latest frame for which some pair's copy may differ from what the
+/// parity says ([`views_key`]).
+static FRAME_KEYED: AtomicU64 = AtomicU64::new(0);
+
+/// `=1`: the title's frame of the recording of `slot` if it has parity B
+/// (a table it binds in place reads copy A: `crate::descriptor::host::HostHeap::bound_in_place`).
+pub(crate) fn in_place_frame(slot: &Slot) -> Option<u64> {
+    (copies() && parity(slot) == 1).then(|| slot.guessed_at.load(Relaxed))
+}
+
+/// `=1`: a table kept for twins was found changed and made again
+/// (`crate::draw::TwinTables`).
+pub(crate) fn table_stale() {
+    T1C[T1C_STALE].fetch_add(1, Relaxed);
 }
 
 /// Lookups of twinned textures with no title list in hand.
@@ -642,12 +666,14 @@ fn pair_of_raw(raw: usize) -> Option<Arc<Pair>> {
 /// programs that pick views from the whole heap, pairs demoted because the
 /// sampled marks showed a picked read of their A's slot, and such tables a
 /// list took as kept for its parity (`crate::draw::TwinTables`).
-static T1C: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// And such kept tables found changed (made again).
+static T1C: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 const T1C_TABLES: usize = 0;
 const T1C_B_ENTRIES: usize = 1;
 const T1C_PICKS: usize = 2;
 const T1C_MARKED: usize = 3;
 const T1C_REUSED: usize = 4;
+const T1C_STALE: usize = 5;
 
 /// `=1`: a table that spans a twinned slot was made for the list binding it
 /// (`crate::draw::State::tables`).
@@ -722,12 +748,14 @@ pub(crate) fn picked(name: &str) {
 /// copy A (its pair refused, `crate::resource::host_copy_in`); carries left
 /// out of a prelude for a texture in two roles ([`prelude_conflict`]);
 /// prelude barrier calls naming a texture twice ([`prelude_doubled`]);
-/// pairs refused because a view heap slot turned to show their A while a
-/// table spanning it was bound in place ([`slot_turned`]); copies poisoned
-/// by kind (render target, depth, unordered access); copies not poisoned,
-/// by why ([`UNPOISONED_NAMES`]); pairs demoted because their texture
-/// stopped crossing the split ([`Sim::promote`]).
-static T1D: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+/// lists of parity B reading a pair's A through a table bound in place
+/// ([`slot_turned`]); copies poisoned by kind (render target, depth,
+/// unordered access); copies not poisoned, by why ([`UNPOISONED_NAMES`]);
+/// pairs demoted because their texture stopped crossing the split
+/// ([`Sim::promote`]); and of [`slot_turned`]: frames put on copy A, pauses,
+/// pairs stopped after [`PAUSES_MOST`] pauses.
+static T1D: [AtomicU64; T1D_N] = [const { AtomicU64::new(0) }; T1D_N];
+const T1D_N: usize = 17;
 const D_SHARED: usize = 0;
 const D_CONFLICT: usize = 1;
 const D_DOUBLED: usize = 2;
@@ -736,28 +764,67 @@ const D_POISONED: usize = 4;
 const D_UNPOISONED: usize = 7;
 const UNPOISONED_NAMES: [&str; 5] = ["no second copy", "not 2D or multisampled", "typeless with no typed view", "no target, depth or unordered access", "unordered access to an integer format"];
 const D_UNCROSSED: usize = 12;
+const D_ON_A: usize = 14;
+const D_PAUSED: usize = 15;
+const D_STOPPED: usize = 16;
 /// Lines logged one by one for the errors above.
 const ERROR_LINES: u64 = 16;
 
-/// A view heap slot that a table bound in place spans (in this frame or
-/// the last) was set to show copy A (host texture `raw`) of an active
-/// pair, or a table spanning such a slot was bound in place: the list reads
-/// A whichever copy it chose. The pair is demoted (refused for new
-/// recordings).
-pub(crate) fn slot_turned(raw: usize) {
+/// Frames a pair is paused for ([`slot_turned`]), and the pauses after
+/// which it is demoted for good.
+const PAUSE_FRAMES: u64 = 64;
+const PAUSES_MOST: u8 = 4;
+/// Frames after its activation before a pair is used as one
+/// ([`Pair::activate`]): a table bound in place before it was registered
+/// then belongs to a frame that uses A.
+const ACTIVE_AFTER: u64 = 2;
+/// Frames told apart per pair ([`PairState::on_a`], [`PairState::b_chosen`]).
+const FRAMES_TOLD: usize = 8;
+
+/// `=1`: a list of parity B of the title's frame `frame` reads copy A
+/// (host texture `raw`) of a pair through a table bound in place (a slot
+/// under it set to show A after the bind, or a table spanning such a slot
+/// that could not be made for the list). If that frame uses B of the pair,
+/// the frame is put on A instead when no recording of it chose B yet (both
+/// parities on A for one frame: no flip that frame); else the pair is
+/// paused for [`PAUSE_FRAMES`] frames from it (a recording of that frame
+/// that chose B keeps it: counted), and demoted for good at the
+/// [`PAUSES_MOST`]th pause.
+pub(crate) fn slot_turned(raw: usize, frame: u64) {
     let Some(pair) = pair_of_raw(raw) else { return };
-    let active = pair.state.lock().unwrap_or_else(|e| e.into_inner()).active;
-    if active && pair.demote() {
+    let mut s = pair.state.lock().unwrap_or_else(|e| e.into_inner());
+    if !s.uses_b(frame) {
+        return;
+    }
+    let logged = T1D[D_LATE_SLOT].fetch_add(1, Relaxed) < ERROR_LINES;
+    let at = frame as usize % FRAMES_TOLD;
+    let what = if s.b_chosen[at] != frame + 1 {
+        s.on_a[at] = frame + 1;
+        FRAME_KEYED.fetch_max(frame, Relaxed);
+        T1D[D_ON_A].fetch_add(1, Relaxed);
+        "its copy A for that frame"
+    } else if s.pauses + 1 < PAUSES_MOST {
+        s.pauses += 1;
+        s.paused = (frame, frame + PAUSE_FRAMES);
+        FRAME_KEYED.fetch_max(frame + PAUSE_FRAMES, Relaxed);
+        T1D[D_PAUSED].fetch_add(1, Relaxed);
+        "paused (a recording of that frame had chosen B)"
+    } else {
+        s.demoted = true;
         DEMOTED[0].fetch_add(1, Relaxed);
-        if T1D[D_LATE_SLOT].fetch_add(1, Relaxed) < ERROR_LINES {
-            tracing::info!(
-                "frame twins: demoted {}x{} f{} @{:#x}: a table bound in place reads a slot that shows its copy A",
-                pair.id.width,
-                pair.id.height,
-                pair.id.format,
-                pair.id.at
-            );
-        }
+        DEMOTED[1].fetch_add(1, Relaxed);
+        T1D[D_STOPPED].fetch_add(1, Relaxed);
+        "demoted after its pauses"
+    };
+    GENERATION.fetch_add(1, Relaxed);
+    if logged {
+        tracing::info!(
+            "frame twins: {}x{} f{} @{:#x} {what}: a table bound in place by a list of parity B of frame {frame} reads a slot that shows its copy A",
+            pair.id.width,
+            pair.id.height,
+            pair.id.format,
+            pair.id.at
+        );
     }
 }
 
@@ -1154,6 +1221,30 @@ struct PairState {
     failed: bool,
     /// Let go by its title resource ([`Pair::done`]).
     unpaired: bool,
+    /// The title's first frame whose recordings may choose B
+    /// ([`ACTIVE_AFTER`] past the activation).
+    active_from: u64,
+    /// By frame modulo [`FRAMES_TOLD`], the frame (plus one) put on A
+    /// ([`slot_turned`]), and the last frame (plus one) a recording of which
+    /// chose B.
+    on_a: [u64; FRAMES_TOLD],
+    b_chosen: [u64; FRAMES_TOLD],
+    /// Frames from, to (not with) which recordings use A ([`slot_turned`]),
+    /// and the pauses so far.
+    paused: (u64, u64),
+    pauses: u8,
+}
+
+impl PairState {
+    /// Whether recordings of the title's frame `frame` may choose B.
+    fn uses_b(&self, frame: u64) -> bool {
+        self.active
+            && !self.demoted
+            && !self.failed
+            && frame >= self.active_from
+            && self.on_a[frame as usize % FRAMES_TOLD] != frame + 1
+            && !(self.paused.0..self.paused.1).contains(&frame)
+    }
 }
 
 impl Pair {
@@ -1206,21 +1297,40 @@ impl Pair {
         GENERATION.fetch_add(1, Relaxed);
     }
 
-    /// Recordings may choose B from now on (every slot showing A is a
-    /// twinned slot, [`Pair::register`]).
+    /// Recordings of the title's frames from [`ACTIVE_AFTER`] past this one
+    /// may choose B (every slot showing A is a twinned slot,
+    /// [`Pair::register`]): a table bound in place before is of a frame that
+    /// uses A.
     pub(crate) fn activate(&self) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).active = true;
+        let from = crate::queue::presented() + 1 + ACTIVE_AFTER;
+        {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.active = true;
+            s.active_from = from;
+        }
+        FRAME_KEYED.fetch_max(from - 1, Relaxed);
         GENERATION.fetch_add(1, Relaxed);
     }
 
-    /// Copy B, made now by `make` if it is not; none before it is active,
-    /// once demoted or if the card refused it. Under the state's lock, so
-    /// that a demotion and the pair's end ([`Pair::done`]) see every
-    /// recording that took B.
+    /// [`Pair::b_in`] with no frame told (tests).
+    #[cfg(test)]
     fn b_for(&self, make: impl FnOnce() -> Option<Arc<HostTexture>>) -> Option<Arc<HostTexture>> {
+        self.b_in(u64::MAX, make)
+    }
+
+    /// Copy B for a recording of the title's frame `frame` (`u64::MAX`: any),
+    /// made now by `make` if it is not; none before it is active, for a
+    /// frame before [`PairState::active_from`], on A or paused
+    /// ([`slot_turned`]), once demoted or if the card refused it. Under the
+    /// state's lock, so that a demotion, a frame put on A and the pair's end
+    /// ([`Pair::done`]) see every recording that took B.
+    fn b_in(&self, frame: u64, make: impl FnOnce() -> Option<Arc<HostTexture>>) -> Option<Arc<HostTexture>> {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !s.active || s.demoted || s.failed {
+        if !s.active || s.demoted || s.failed || (frame != u64::MAX && !s.uses_b(frame)) {
             return None;
+        }
+        if frame != u64::MAX {
+            s.b_chosen[frame as usize % FRAMES_TOLD] = frame + 1;
         }
         if let Some(b) = self.b.get() {
             return Some(b.clone());
@@ -1674,8 +1784,9 @@ struct Sim {
     /// `=1`: the counters of [`SOURCES`], [`OUTSIDE_LOOKUPS`] and
     /// [`DEMOTED`] at the last summary.
     real_at: [u64; 6],
-    /// `=1`: [`T1C`] at the last summary.
-    t1c_at: [u64; 5],
+    /// `=1`: [`T1C`] at the last summary, and `crate::shadow::changes`.
+    t1c_at: [u64; 6],
+    buffers_at: u64,
     /// `=1`: the count of picks at the last check of the marks
     /// ([`marked_check`]).
     picks_at: u64,
@@ -1692,7 +1803,7 @@ struct Sim {
     /// The last [`W`] frames' splits ([`split_of`]).
     splits: VecDeque<u16>,
     /// [`T1D`] at the last summary.
-    t1d_at: [u64; 14],
+    t1d_at: [u64; T1D_N],
     /// Frames since the last listing.
     listing_frames: u64,
 }
@@ -1714,14 +1825,15 @@ impl Sim {
             listing_at: now,
             promoted_at: 0,
             real_at: [0; 6],
-            t1c_at: [0; 5],
+            t1c_at: [0; 6],
+            buffers_at: 0,
             picks_at: 0,
             poisons: Vec::new(),
             poison_for_test: false,
             ords: Default::default(),
             draws: Vec::new(),
             splits: VecDeque::new(),
-            t1d_at: [0; 14],
+            t1d_at: [0; T1D_N],
             listing_frames: 0,
         }
     }
@@ -2088,6 +2200,8 @@ impl Sim {
             let t1c_now = T1C.each_ref().map(|c| c.load(Relaxed));
             let t1c = std::array::from_fn(|k| t1c_now[k] - self.t1c_at[k]);
             self.t1c_at = t1c_now;
+            let buffers_now = crate::shadow::changes();
+            let buffer_moves = buffers_now.saturating_sub(std::mem::replace(&mut self.buffers_at, buffers_now));
             let t1d_now = T1D.each_ref().map(|c| c.load(Relaxed));
             let t1d = std::array::from_fn(|k| t1d_now[k] - self.t1d_at[k]);
             self.t1d_at = t1d_now;
@@ -2095,6 +2209,7 @@ impl Sim {
             s.on = Some(On {
                 t1c,
                 t1d,
+                buffer_moves,
                 split: self.split().map(|g| (g, if all == 0 { 0.0 } else { before as f64 * 100.0 / all as f64 })),
                 poison: poison_on(),
                 pairs: [(PAIRS[0].load(Relaxed), PAIRS[1].load(Relaxed)), (PAIRS[2].load(Relaxed), PAIRS[3].load(Relaxed))],
@@ -2263,13 +2378,17 @@ struct On {
     described: (u64, u64),
     /// In the window ([`T1C`]): tables made for a list because they span a
     /// twinned slot, entries made from copy B, binds of programs picking
-    /// views from the whole heap, pairs demoted for a picked read.
-    t1c: [u64; 5],
+    /// views from the whole heap, pairs demoted for a picked read, kept
+    /// tables reused, kept tables found changed.
+    t1c: [u64; 6],
+    /// Moves of the buffer copies' serial (`crate::shadow::changes`) in the
+    /// window: each makes a kept table with a buffer's entry again.
+    buffer_moves: u64,
     /// The split in use and the percent of the window's draws at or before
     /// it (`None`: not learned yet).
     split: Option<(u16, f64)>,
     /// In the window ([`T1D`]).
-    t1d: [u64; 14],
+    t1d: [u64; T1D_N],
     /// Whether the poison is on.
     poison: bool,
 }
@@ -2343,8 +2462,16 @@ impl Summary {
         };
         let d = &on.t1d;
         let mut checks = format!(
-            "; stopped crossing {}; shared copies {}; late slots {}; errors: carries left out {}, doubled barriers {}",
-            d[D_UNCROSSED], d[D_SHARED], d[D_LATE_SLOT], d[D_CONFLICT], d[D_DOUBLED]
+            "; stopped crossing {}; shared copies {}; late slots {} (frames on A {:.2}/frame, pauses {}, stopped {}); \
+             errors: carries left out {}, doubled barriers {}",
+            d[D_UNCROSSED],
+            d[D_SHARED],
+            d[D_LATE_SLOT],
+            per(d[D_ON_A]),
+            d[D_PAUSED],
+            d[D_STOPPED],
+            d[D_CONFLICT],
+            d[D_DOUBLED]
         );
         if on.poison {
             let not: Vec<String> = UNPOISONED_NAMES.iter().enumerate().map(|(k, n)| format!("{n} {:.1}", per(d[D_UNPOISONED + k]))).collect();
@@ -2360,7 +2487,8 @@ impl Summary {
             "frame twins (on): twins {} ({:.1} MB; E1 {} {:.1} MB, E2 {} {:.1} MB; second copies made {} {:.1} MB, refused {}); \
              lists A {:.1} B {:.1}/frame; parity from the recording's frame {:.1}, from the present count {:.1}/frame, flipped {:.1}; \
              parity misses {:.1}/frame; carries {:.1}/frame {:.1} MB ({}); breaks {} ({} in all); {}; \
-             tables for twins made {:.1}, reused {:.1}/frame, entries from B {:.1}/frame; picks {:.1}/frame ({} demoted by the marks); \
+             tables for twins made {:.1}, reused {:.1}, found changed {:.1}/frame (buffer copies moved {:.1}/frame), entries from B {:.1}/frame; \
+             picks {:.1}/frame ({} demoted by the marks); \
              demotions {} ({} after B was chosen; {} in all); outside lookups {:.1}/frame; refused: {}; learner dropped {}; frames {}{}",
             e1 + e2,
             mb(e1_bytes + e2_bytes),
@@ -2385,6 +2513,8 @@ impl Summary {
             split,
             per(on.t1c[T1C_TABLES]),
             per(on.t1c[T1C_REUSED]),
+            per(on.t1c[T1C_STALE]),
+            per(on.buffer_moves),
             per(on.t1c[T1C_B_ENTRIES]),
             per(on.t1c[T1C_PICKS]),
             on.t1c[T1C_MARKED],
@@ -2713,9 +2843,10 @@ mod tests {
                 outside: 20,
                 demoted: (1, 0, 2),
                 described: (3, 30 << 20),
-                t1c: [4120, 2050, 30, 1, 9000],
+                t1c: [4120, 2050, 30, 1, 9000, 25],
+                buffer_moves: 5,
                 split: Some((96, 88.4)),
-                t1d: [1, 0, 0, 2, 20, 0, 4, 0, 0, 0, 0, 0, 3, 0],
+                t1d: [1, 0, 0, 2, 20, 0, 4, 0, 0, 0, 0, 0, 3, 0, 5, 1, 0],
                 poison: true,
             }),
             ..Summary::default()
@@ -2724,7 +2855,8 @@ mod tests {
         assert!(text.contains("breaks 10 (12 in all); split at title list 96 (draws before it 88.4 %); tables for twins"), "{text}");
         assert!(
             text.ends_with(
-                "frames 10; stopped crossing 3; shared copies 1; late slots 2; errors: carries left out 0, doubled barriers 0; \
+                "frames 10; stopped crossing 3; shared copies 1; late slots 2 (frames on A 0.50/frame, pauses 1, stopped 0); \
+                 errors: carries left out 0, doubled barriers 0; \
                  poisoned 2.0 targets, 0.0 depth, 0.4 unordered/frame; not poisoned: no second copy 0.0, not 2D or multisampled 0.0, \
                  typeless with no typed view 0.0, no target, depth or unordered access 0.0, unordered access to an integer format 0.0"
             ),
@@ -2742,7 +2874,10 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("tables for twins made 412.0, reused 900.0/frame, entries from B 205.0/frame; picks 3.0/frame (1 demoted by the marks); "),
+            text.contains(
+                "tables for twins made 412.0, reused 900.0, found changed 2.5/frame (buffer copies moved 0.5/frame), entries from B 205.0/frame; \
+                 picks 3.0/frame (1 demoted by the marks); "
+            ),
             "{text}"
         );
         assert!(text.contains("demotions 1 (0 after B was chosen; 2 in all); outside lookups 2.0/frame; "), "{text}");
@@ -3290,12 +3425,13 @@ void main() {
     /// Tables spanning a twinned slot, kept per parity
     /// (`crate::draw::TwinTables`): a second bind of a parity takes the
     /// run made for the first; the other parity gets its own; a record
-    /// written, a pair let go or another epoch makes it again; a run a list
+    /// written, a pair let go or another stamp makes it again; a run a list
     /// holds goes back only once let go.
     #[test]
     fn a_table_spanning_twins_is_kept_per_parity_and_made_again_after_a_write_or_a_pair_let_go() {
         use crate::draw::{TwinTables, table_key};
         TEST_COPIES.set(true);
+        let kept_stale = T1C[T1C_STALE].load(Relaxed);
         let (even, odd) = (Slot::default(), Slot::default());
         even.parity.store(0, Relaxed);
         even.guessed_at.store(10, Relaxed);
@@ -3315,27 +3451,29 @@ void main() {
         let mut kept = TwinTables::default();
         // The first bind of the even parity finds none: made and kept.
         let k_even = key(&records, &even);
-        assert_eq!(kept.find_in(k_even, 5), None);
-        assert!(kept.add_in(k_even, 100, 4, 5));
+        assert_eq!(kept.find_in(k_even, |_| 5), None);
+        assert!(kept.add_in(k_even, 100, 4, 5, false));
         kept.let_go_in(at(100));
-        // The second takes it.
-        assert_eq!(kept.find_in(key(&records, &even), 5), Some(100), "the same parity reuses");
+        // The second takes it, frames later too.
+        kept.sweep(200);
+        assert_eq!(kept.find_in(key(&records, &even), |_| 5), Some(100), "the same parity reuses");
         kept.let_go_in(at(100));
         // The other parity gets its own.
         let k_odd = key(&records, &odd);
         assert_ne!(k_odd, k_even);
-        assert_eq!(kept.find_in(k_odd, 5), None);
-        assert!(kept.add_in(k_odd, 104, 4, 5));
-        assert!(!kept.add_in(k_odd, 108, 4, 5), "one run kept a key");
+        assert_eq!(kept.find_in(k_odd, |_| 5), None);
+        assert!(kept.add_in(k_odd, 104, 4, 5, true));
+        assert!(!kept.add_in(k_odd, 108, 4, 5, true), "one run kept a key");
         kept.let_go_in(at(104));
-        assert_eq!(kept.find_in(k_even, 5), Some(100));
-        assert_eq!(kept.find_in(k_odd, 5), Some(104));
+        assert_eq!(kept.find_in(k_even, |_| 5), Some(100));
+        // (The stamp asked for is the one of the run's kind.)
+        assert_eq!(kept.find_in(k_odd, |buffers| if buffers { 5 } else { 9 }), Some(104));
         kept.let_go_in(at(104));
         // A record written: the next bind makes it again.
         records[2][1] ^= 1;
         let k_written = key(&records, &even);
         assert_ne!(k_written, k_even);
-        assert_eq!(kept.find_in(k_written, 5), None, "a slot written is made again");
+        assert_eq!(kept.find_in(k_written, |_| 5), None, "a record written is made again");
         records[2][1] ^= 1;
         assert_eq!(key(&records, &even), k_even);
         // A pair let go: so does the next bind of either parity.
@@ -3354,18 +3492,115 @@ void main() {
             GENERATION.fetch_add(1, Relaxed);
         }
         assert_ne!(views_key(&even), before);
-        assert_eq!(kept.find_in(key(&records, &even), 5), None, "a pair let go is made again");
-        assert_eq!(kept.find_in(key(&records, &odd), 5), None);
-        // Another epoch: no longer found; the run still held by a list goes
-        // back once that list lets it go, the other at once.
+        assert_eq!(kept.find_in(key(&records, &even), |_| 5), None, "a pair let go is made again");
+        assert_eq!(kept.find_in(key(&records, &odd), |_| 5), None);
+        // Another stamp (a slot of its span written): no longer found; the
+        // run still held by a list goes back once that list lets it go, the
+        // other at once.
         assert!(kept.taken_gone().is_empty());
-        assert_eq!(kept.find_in(k_even, 6), None, "stale");
+        assert_eq!(kept.find_in(k_even, |_| 6), None, "stale");
         kept.let_go_in(at(100));
         assert_eq!(kept.taken_gone(), vec![(heap, id, 100, 4)]);
-        assert_eq!(kept.find_in(k_odd, 6), None);
+        assert_eq!(kept.find_in(k_odd, |_| 6), None);
         assert_eq!(kept.taken_gone(), vec![(heap, id, 104, 4)]);
+        assert!(T1C[T1C_STALE].load(Relaxed) >= kept_stale + 2);
+        // (What the stamp reads: a host slot written moves the serials of a
+        // span over it, nothing else does.)
+        if crate::host::host().is_some() {
+            use crate::descriptor::host::HostHeap;
+            let host_heap = HostHeap::new(false, 8).expect("a view heap");
+            let s0 = host_heap.serials(0, 4).expect("serials with the switch");
+            assert_eq!(host_heap.serials(0, 4), Some(s0), "untouched");
+            host_heap.make_null(2);
+            assert_ne!(host_heap.serials(0, 4), Some(s0), "a slot written");
+            let s4 = host_heap.serials(4, 4);
+            host_heap.make_null(2);
+            assert_eq!(host_heap.serials(4, 4), s4, "a write beside the span");
+            assert_eq!(host_heap.serials(6, 4), None, "past the title's slots");
+            TEST_COPIES.set(false);
+            let without = HostHeap::new(false, 8).expect("a view heap");
+            assert_eq!(without.serials(0, 4), None, "none without the switch");
+            TEST_COPIES.set(true);
+        }
+        // A run no list found for long goes back at a sweep.
+        let k_idle = key(&records, &odd);
+        assert!(kept.add_in(k_idle, 120, 4, 5, false));
+        kept.let_go_in(at(120));
+        kept.sweep(1000);
+        assert_eq!(kept.taken_gone(), vec![(heap, id, 120, 4)]);
         TEST_COPIES.set(false);
         assert_eq!(views_key(&even), 0, "nothing kept by parity without the switch");
+    }
+
+    /// A slot of parity B of the title's frame `frame`.
+    fn odd_of(frame: u64) -> Slot {
+        let slot = Slot::default();
+        slot.parity.store(1, Relaxed);
+        slot.guessed_at.store(frame, Relaxed);
+        slot
+    }
+
+    /// A pair is used as one from [`ACTIVE_AFTER`] frames past its
+    /// activation: a recording of an earlier frame uses A.
+    #[test]
+    fn a_pair_is_used_from_the_second_frame_after_its_activation() {
+        let Some((this, pair, b)) = real_pair() else { return };
+        let a = pair.a.clone();
+        let from = pair.state.lock().unwrap().active_from;
+        assert!(from >= ACTIVE_AFTER + 1);
+        let no_b = |_: &HostTexture| -> Option<Arc<HostTexture>> { panic!("B is made") };
+        let early = copy_in(&odd_of(from - 1), true, this as usize, a.clone(), || Some(pair.clone()), no_b);
+        assert!(Arc::ptr_eq(&early, &a), "a frame before uses A");
+        let late = copy_in(&odd_of(from), true, this as usize, a.clone(), || Some(pair.clone()), no_b);
+        assert!(Arc::ptr_eq(&late, &b), "from then on B");
+        // (Views of a frame before are told apart from those after.)
+        TEST_COPIES.set(true);
+        assert_ne!(views_key(&odd_of(from - 1)), views_key(&odd_of(from + 1)));
+        TEST_COPIES.set(false);
+        drop((early, late, pair, a, b));
+        release(this);
+    }
+
+    /// A list of parity B reading A through a table bound in place: its
+    /// frame goes on A while no recording of it chose B; else the pair is
+    /// paused, and demoted for good at the last pause.
+    #[test]
+    fn a_slot_turned_puts_its_frame_on_a_or_pauses_the_pair() {
+        let Some(this) = target() else { return };
+        let Some((pair, b)) = title_pair(this) else {
+            release(this);
+            return;
+        };
+        let a = pair.a.clone();
+        let key = this as usize;
+        let no_b = |_: &HostTexture| -> Option<Arc<HostTexture>> { panic!("B is made") };
+        let pick = |frame: u64| copy_in(&odd_of(frame), true, key, a.clone(), || Some(pair.clone()), no_b);
+        let f = pair.state.lock().unwrap().active_from + 10;
+        let (on_a, paused) = (T1D[D_ON_A].load(Relaxed), T1D[D_PAUSED].load(Relaxed));
+        // No recording of frame f chose B: the frame goes on A.
+        slot_turned(raw(&a.texture), f);
+        assert!(T1D[D_ON_A].load(Relaxed) > on_a);
+        assert!(Arc::ptr_eq(&pick(f), &a), "frame f on A");
+        assert!(Arc::ptr_eq(&pick(f + 2), &b), "the next frame of parity B on B");
+        TEST_COPIES.set(true);
+        assert_ne!(views_key(&odd_of(f)), views_key(&odd_of(f + 2)), "views of frame f its own");
+        TEST_COPIES.set(false);
+        // Frame f + 2 chose B: the pair is paused from it.
+        slot_turned(raw(&a.texture), f + 2);
+        assert!(T1D[D_PAUSED].load(Relaxed) > paused);
+        assert!(Arc::ptr_eq(&pick(f + 4), &a), "paused");
+        assert!(Arc::ptr_eq(&pick(f + 2 + PAUSE_FRAMES), &b), "the pause over");
+        assert!(!pair.demoted());
+        // At the last pause it is demoted for good.
+        for k in 1..u64::from(PAUSES_MOST) {
+            let g = f + 1000 * k;
+            assert!(Arc::ptr_eq(&pick(g), &b));
+            slot_turned(raw(&a.texture), g);
+        }
+        assert!(pair.demoted());
+        crate::resource::unpair(key, &pair);
+        drop((pair, a, b));
+        release(this);
     }
 
     // ------------------------------------------ stage T1d: split, checks

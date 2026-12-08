@@ -9200,13 +9200,14 @@ impl State {
                     fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
                     twin_tables[usize::from(slot / 64)] |= 1u64 << (slot % 64);
                     crate::tally::add(&TABLES[1], 1);
-                } else {
-                    // Bound in place: a slot of it set later to show a
-                    // twinned texture's copy A (deferred mirroring, the
-                    // texture pass, the title's own write before the list
-                    // runs) refuses that texture
-                    // (`HostHeap::bound_in_place`).
-                    host.bound_in_place(first, n);
+                } else if let Some(frame) = crate::twins::in_place_frame(&list.frame_twins) {
+                    // Bound in place by a list of parity B: a slot of it set
+                    // later in its frame to show a twinned texture's copy A
+                    // (deferred mirroring, the texture pass) has that frame
+                    // use A of it, or the pair paused
+                    // (`HostHeap::bound_in_place`, `crate::twins::slot_turned`).
+                    // A list of parity A reads A as it should.
+                    host.bound_in_place(first, n, frame);
                 }
             }
         }
@@ -9350,7 +9351,14 @@ impl State {
             // parity and kept since ([`TwinTables`]): its slots as they are,
             // what the draw reads of them brought up to date for this list.
             let twin_key = if keep_twins && twin_table { crate::twins::views_key(&list.frame_twins) } else { 0 };
-            if twin_key != 0 && let Some(first) = TwinTables::find(heap_key, host.id(), twin_key) {
+            if twin_key != 0
+                && let Some(first) = TwinTables::find(
+                    heap_key,
+                    host.id(),
+                    twin_key,
+                    TwinStamp::now(host, heap.index(table).filter(|first| first + n <= host.count()), n),
+                )
+            {
                 crate::twins::table_reused();
                 self.twin_kept.push((heap_key.0, host.id(), first));
                 self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
@@ -9459,7 +9467,10 @@ impl State {
             let list_epoch = list.epoch();
             // (Read before the slots are made: a change meanwhile leaves the
             // kept table stale, never one made before it current.)
-            let born = if twin_key != 0 { table_epoch() } else { 0 };
+            let born = (twin_key != 0).then(|| TwinStamp::now(host, title_first, n));
+            // (Whether an entry is a buffer's: then the kept table also
+            // depends on the buffer copies, [`TwinStamp`].)
+            let mut buffers = false;
             // (Its calls counted; timed with `DARNER_CALL_STATS=1` only.)
             #[cfg(feature = "diagnostics")]
             let fill_started = {
@@ -9514,6 +9525,7 @@ impl State {
                     }
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::ListedHits, 1);
+                    buffers |= !listed.texture;
                     let kind = used
                         .map(|u| u.kind)
                         .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
@@ -9582,6 +9594,7 @@ impl State {
                         crate::copystat::add(crate::copystat::C::CreateViews, 1);
                         // (`DARNER_FRAME_TWINS=1`: a twinned texture's view of
                         // the list's copy.)
+                        buffers |= !crate::descriptor::host::is_texture_view(&view);
                         let made = host.make_at_in(index, &view, Some(list));
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
@@ -9634,7 +9647,10 @@ impl State {
                 crate::twins::table_made();
             }
             // (One with a constant view or a card copy is this list's alone.)
-            if twin_key != 0 && !constants && TwinTables::add(heap_key, host.id(), twin_key, first, n, born) {
+            if let Some(born) = born
+                && !constants
+                && TwinTables::add(heap_key, host.id(), twin_key, first, n, born.value(buffers), buffers)
+            {
                 self.twin_kept.push((heap_key.0, host.id(), first));
             } else if shared && !constants {
                 SharedTables::add(heap_key, host.id(), first, n);
@@ -9648,14 +9664,15 @@ impl State {
         }
         // `DARNER_FRAME_TWINS=1`: a table spanning a twinned slot that could
         // not be made for the list (not on 32 bytes, past the most a table
-        // takes) is bound in place: its twinned textures are refused.
-        if twins {
+        // takes) is bound in place: a list of parity B reads A of its twinned
+        // textures (`crate::twins::slot_turned`).
+        if twins && let Some(frame) = crate::twins::in_place_frame(&list.frame_twins) {
             for group in &plan.groups {
                 if selected_slot(&twin_tables, group.slot)
                     && !made.iter().any(|m| m.0 == group.slot)
                     && let Some((host, first, n)) = self.table_span(group, compute)
                 {
-                    host.refuse_twinned_span(first, n);
+                    host.refuse_twinned_span(first, n, frame);
                 }
             }
         }
@@ -11586,10 +11603,45 @@ struct TwinRun {
     /// Its key while it is found; `None` once dropped (stale or put out)
     /// with lists still holding it: it goes back with the last.
     key: Option<TwinKey>,
-    /// The [`table_epoch`] read before it was made.
+    /// [`TwinStamp::value`] as read before it was made.
     born: u64,
-    /// When it was last found or made ([`TwinTables::tick`]).
+    /// Whether an entry is a buffer's ([`TwinStamp`]).
+    buffers: bool,
+    /// When it was last found or made ([`TwinTables::tick`]), and the frame.
     used: u64,
+    frame: u64,
+}
+
+/// A kept run no list found for this many frames goes back.
+const TWIN_IDLE_FRAMES: u64 = 240;
+
+/// What a table kept for twins ([`TwinTables`]) depends on beside its key:
+/// the write serials of its title slots
+/// (`crate::descriptor::host::HostHeap::serials`: every write of one, the
+/// title's, a view remade or let go, a stand-in shown, moves it), and, for a
+/// table with a buffer's entry, the buffer copies (`crate::shadow::changes`,
+/// not told per slot). A table past the host heap's title slots goes by
+/// [`table_epoch`] as before.
+#[derive(Clone, Copy)]
+struct TwinStamp {
+    serials: Option<u64>,
+    buffers: u64,
+    epoch: u64,
+}
+
+impl TwinStamp {
+    fn now(host: &crate::descriptor::host::HostHeap, title: Option<u32>, n: u32) -> TwinStamp {
+        let serials = title.and_then(|first| host.serials(first, n));
+        TwinStamp { serials, buffers: crate::shadow::changes(), epoch: if serials.is_none() { table_epoch() } else { 0 } }
+    }
+
+    /// For a table with a buffer's entry (`buffers`) or none.
+    fn value(self, buffers: bool) -> u64 {
+        match self.serials {
+            Some(s) => s.wrapping_add(if buffers { self.buffers << 32 } else { 0 }),
+            None => self.epoch,
+        }
+    }
 }
 
 /// `DARNER_FRAME_TWINS=1`: tables spanning a title slot that shows a twinned
@@ -11602,10 +11654,11 @@ struct TwinRun {
 /// - a pair was registered, let go or changed (another
 ///   `crate::twins::views_key`),
 /// - the host heap was made again (another id), or
-/// - what host descriptors depend on changed ([`table_epoch`], as
-///   `DARNER_KEEP_TABLES`: views made late or released, buffer copies).
+/// - what host descriptors depend on changed ([`TwinStamp`]: a host slot of
+///   its span written, or for one with a buffer's entry the buffer copies).
 ///
-/// Runs no list holds go back when found stale, at a frame's sweep, past
+/// Runs no list holds go back when found stale, unused for
+/// [`TWIN_IDLE_FRAMES`] at a frame's sweep, past
 /// [`TWIN_RUNS_MOST`] or [`TWIN_SLOTS_MOST`] (least recently used first),
 /// and when a heap runs out of dynamic slots.
 #[derive(Default)]
@@ -11642,23 +11695,31 @@ impl TwinTables {
         }
     }
 
-    /// Once a frame: runs made at another epoch than `now` are dropped.
-    fn sweep(&mut self, frame: u64, now: u64) {
+    /// Once a frame: runs no list found for [`TWIN_IDLE_FRAMES`] are dropped.
+    pub(crate) fn sweep(&mut self, frame: u64) {
         if self.swept == frame {
             return;
         }
         self.swept = frame;
-        let stale: Vec<_> = self.runs.iter().filter(|(_, r)| r.key.is_some() && r.born != now).map(|(&at, _)| at).collect();
-        for at in stale {
+        let idle: Vec<_> = self
+            .runs
+            .iter()
+            .filter(|(_, r)| r.key.is_some() && r.frame + TWIN_IDLE_FRAMES < frame)
+            .map(|(&at, _)| at)
+            .collect();
+        for at in idle {
             self.drop_run(at);
         }
     }
 
-    /// The first slot of the run kept for `key`, now held by one list more.
-    pub(crate) fn find_in(&mut self, key: TwinKey, now: u64) -> Option<u32> {
+    /// The first slot of the run kept for `key`, now held by one list more,
+    /// if its stamp is `now(buffers)` (`buffers`: the run's, [`TwinStamp`]);
+    /// one found with another stamp is dropped (counted, `crate::twins`).
+    pub(crate) fn find_in(&mut self, key: TwinKey, now: impl Fn(bool) -> u64) -> Option<u32> {
         let first = *self.found.get(&key)?;
         let at = (key.0.0, key.1, first);
-        if self.runs.get(&at).is_none_or(|r| r.born != now) {
+        if self.runs.get(&at).is_none_or(|r| r.born != now(r.buffers)) {
+            crate::twins::table_stale();
             self.drop_run(at);
             return None;
         }
@@ -11666,13 +11727,15 @@ impl TwinTables {
         let run = self.runs.get_mut(&at)?;
         run.users += 1;
         run.used = self.tick;
+        run.frame = run.frame.max(self.swept);
         Some(first)
     }
 
-    /// The run of `n` slots at `first`, just made for `key` (at epoch `born`)
-    /// by a list that holds it, is kept; false (the list keeps it as its own)
-    /// if another is kept for the key or no room is left.
-    pub(crate) fn add_in(&mut self, key: TwinKey, first: u32, n: u32, born: u64) -> bool {
+    /// The run of `n` slots at `first`, just made for `key` (stamped `born`;
+    /// `buffers`: an entry is a buffer's) by a list that holds it, is kept;
+    /// false (the list keeps it as its own) if another is kept for the key
+    /// or no room is left.
+    pub(crate) fn add_in(&mut self, key: TwinKey, first: u32, n: u32, born: u64, buffers: bool) -> bool {
         if self.found.contains_key(&key) {
             return false;
         }
@@ -11683,7 +11746,7 @@ impl TwinTables {
             self.drop_run(oldest);
         }
         self.tick += 1;
-        self.runs.insert((key.0.0, key.1, first), TwinRun { n, users: 1, key: Some(key), born, used: self.tick });
+        self.runs.insert((key.0.0, key.1, first), TwinRun { n, users: 1, key: Some(key), born, buffers, used: self.tick, frame: self.swept });
         self.found.insert(key, first);
         self.slots += u64::from(n);
         true
@@ -11728,16 +11791,18 @@ impl TwinTables {
         out
     }
 
-    fn find(key: FreshKey, id: u64, twins: u64) -> Option<u32> {
-        let now = table_epoch();
+    fn find(key: FreshKey, id: u64, twins: u64, now: TwinStamp) -> Option<u32> {
         Self::with(|kept| {
-            kept.sweep(crate::frame::current(), now);
-            kept.find_in((key, id, twins), now)
+            kept.sweep(crate::frame::current());
+            kept.find_in((key, id, twins), |buffers| now.value(buffers))
         })
     }
 
-    fn add(key: FreshKey, id: u64, twins: u64, first: u32, n: u32, born: u64) -> bool {
-        Self::with(|kept| kept.add_in((key, id, twins), first, n, born))
+    fn add(key: FreshKey, id: u64, twins: u64, first: u32, n: u32, born: u64, buffers: bool) -> bool {
+        Self::with(|kept| {
+            kept.sweep(crate::frame::current());
+            kept.add_in((key, id, twins), first, n, born, buffers)
+        })
     }
 
     /// As [`SharedTables::unpark`]: given back to `host` itself (the caller

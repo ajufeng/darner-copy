@@ -529,12 +529,18 @@ pub(crate) struct HostHeap {
     /// (`crate::twins::twinned_raw`): a pair let go leaves no stale bit. A
     /// table spanning a set bit is made for the list that binds it.
     twinned: Slots,
-    /// `DARNER_FRAME_TWINS=1`: the title slots tables bound in place spanned
-    /// in a frame, by the frame modulo 3 (this frame's and the last one's
-    /// are read; the next one's is cleared at the first bind of a frame,
-    /// `inplace_frame`), [`HostHeap::bound_in_place`].
+    /// `DARNER_FRAME_TWINS=1`: the title slots tables bound in place by lists
+    /// of parity B spanned, by the lists' frame modulo 3 (the set of the
+    /// frame after a frame first seen is cleared then; `inplace_frame` is the
+    /// latest frame seen), [`HostHeap::bound_in_place`].
     inplace: [Slots; 3],
     inplace_frame: std::sync::atomic::AtomicU64,
+    /// `DARNER_FRAME_TWINS=1`: per title slot, a serial moved by every write
+    /// of the host slot ([`HostHeap::cpu_unsettled`]): a table kept for
+    /// twins (`crate::draw::TwinTables`) is used again while the serials of
+    /// its span sum as they did when it was made ([`HostHeap::serials`]).
+    /// Empty without the switch and in sampler heaps.
+    serial: Box<[std::sync::atomic::AtomicU32]>,
     /// Two-level 64-bit bitmap allocator for dynamic slots (taken by lists
     /// not yet reset), with its next-fit cursor and `too_long` watermark.
     next: Mutex<DynamicSlots>,
@@ -4183,7 +4189,10 @@ impl HostHeap {
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             twinned: Slots::new(if sampler { 0 } else { count as usize }),
             inplace: [(); 3].map(|()| Slots::new(if sampler { 0 } else { count as usize })),
-            inplace_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
+            inplace_frame: std::sync::atomic::AtomicU64::new(0),
+            serial: (0..if sampler || !crate::twins::copies() { 0 } else { count })
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
             next: Mutex::new(DynamicSlots::new(extra)),
             free: std::sync::atomic::AtomicU32::new(extra),
             strides,
@@ -7522,13 +7531,17 @@ impl HostHeap {
         }
         let raw = resource.map_or(0, |r| windows::core::Interface::as_raw(r) as usize);
         if crate::twins::twinned_raw(raw) {
-            // A table bound in place over it in this frame or the last
-            // reads it when its list runs: copy A, whichever copy the list
-            // chose. The texture is refused (`crate::twins::slot_turned`).
-            let frame = crate::frame::current();
-            let bound = [frame % 3, (frame + 2) % 3].iter().any(|&k| self.inplace[k as usize].contains(index));
+            // A table bound in place over it by a list of parity B of the
+            // title's frame now reads it when that list runs: copy A,
+            // whichever copy the list chose (`crate::twins::slot_turned`
+            // decides what that frame uses). A bind of an earlier frame's list
+            // is not: the title rewrites a slot such a list reads only once
+            // it has run, and lists translated after this see the slot.
+            let now = crate::queue::presented() + 1;
+            let seen = self.inplace_frame.load(Ordering::Acquire);
+            let bound = (now..=now + 1).contains(&seen) && self.inplace[(now % 3) as usize].contains(index);
             if self.twinned.put(index) && bound {
-                crate::twins::slot_turned(raw);
+                crate::twins::slot_turned(raw, now);
             }
         } else {
             self.twinned.remove(index);
@@ -7536,23 +7549,24 @@ impl HostHeap {
     }
 
     /// `DARNER_FRAME_TWINS=1`: a table spanning the `n` title slots from
-    /// `first` is bound in place (`crate::draw::State::tables`: none of them
-    /// showed a twinned copy A then). Should one of them be set to show one
-    /// before the list has run (kept for this frame and the last), the
-    /// texture is refused ([`HostHeap::twinned_is`]).
-    pub(crate) fn bound_in_place(&self, first: u32, n: u32) {
+    /// `first` is bound in place by a list of parity B of the title's frame
+    /// `frame` (`crate::draw::State::tables`: none of them showed a twinned
+    /// copy A then). Should one of them be set to show one in that frame,
+    /// [`HostHeap::twinned_is`] tells `crate::twins::slot_turned`.
+    pub(crate) fn bound_in_place(&self, first: u32, n: u32, frame: u64) {
         if self.sampler || self.twinned.0.is_empty() || first >= self.count {
             return;
         }
-        let frame = crate::frame::current();
         let set = &self.inplace[(frame % 3) as usize];
-        if self.inplace_frame.swap(frame, Ordering::Relaxed) != frame {
-            // (The next frame's set, of the frame before the last: its
-            // lists have run, and no list binds for the next frame yet, so
-            // no bit set now is lost to this.)
+        if self.inplace_frame.fetch_max(frame, Ordering::AcqRel) < frame {
+            // (The set of the frame after it, of the frame before the last:
+            // its lists are no longer of the title's frame.)
             for word in &self.inplace[((frame + 1) % 3) as usize].0 {
                 word.store(0, Ordering::Relaxed);
             }
+        } else if self.inplace_frame.load(Ordering::Relaxed) > frame + 1 {
+            // (A list translated late, of a frame whose set is gone.)
+            return;
         }
         let end = first.saturating_add(n).min(self.count);
         let mut at = first;
@@ -7571,17 +7585,27 @@ impl HostHeap {
     }
 
     /// `DARNER_FRAME_TWINS=1`: a table spanning the `n` title slots from
-    /// `first` is bound in place although one of them shows a twinned copy
-    /// A: those textures are refused.
-    pub(crate) fn refuse_twinned_span(&self, first: u32, n: u32) {
+    /// `first` is bound in place by a list of parity B of the title's frame
+    /// `frame` although one of them shows a twinned copy A: what that frame
+    /// uses of those textures is `crate::twins::slot_turned`'s to say.
+    pub(crate) fn refuse_twinned_span(&self, first: u32, n: u32, frame: u64) {
         let end = first.saturating_add(n).min(self.count);
         for index in first..end {
             if self.twinned_now(index)
                 && let Some(r) = self.kept_in(index)
             {
-                crate::twins::slot_turned(windows::core::Interface::as_raw(&r) as usize);
+                crate::twins::slot_turned(windows::core::Interface::as_raw(&r) as usize, frame);
             }
         }
+    }
+
+    /// `DARNER_FRAME_TWINS=1`: the sum of the write serials of the `n` title
+    /// slots from `first` ([`HostHeap::serial`]): it moves whenever one of
+    /// them is written. `None` without the switch or past the title's slots.
+    pub(crate) fn serials(&self, first: u32, n: u32) -> Option<u64> {
+        let end = first.checked_add(n)?;
+        let span = self.serial.get(first as usize..end as usize)?;
+        Some(span.iter().map(|s| u64::from(s.load(Ordering::Acquire))).sum())
     }
 
     /// `DARNER_FRAME_TWINS=1`: whether title slot `index`'s `twinned` bit is
@@ -7952,6 +7976,9 @@ impl HostHeap {
     fn cpu_unsettled(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         // (Every handle to a slot is had here: one may write it.)
         self.null_shown.forget(index);
+        if let Some(serial) = self.serial.get(index as usize) {
+            serial.fetch_add(1, Ordering::AcqRel);
+        }
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,
         }
