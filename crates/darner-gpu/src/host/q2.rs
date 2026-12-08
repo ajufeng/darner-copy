@@ -2859,10 +2859,9 @@ unsafe fn send_overlap(
             let (out, pieces) = state.hold.slot_in(completed);
             hold::count(hold::H_SLOTTED, pieces);
             hold::count(hold::H_HELD, pieces);
-            for held in out {
-                // SAFETY: under `ORDER`, in the held order.
-                unsafe { put_held(q, fence, &mut state.given, held)? };
-            }
+            // SAFETY: under `ORDER`, in the held order.
+            unsafe { put_ready(q, fence, &mut state.given, out, completed)? };
+            hold::count(hold::H_UNSENT, state.hold.len() as u64);
         }
     }
     let planned = if decision == hold::Decision::Ahead {
@@ -3094,10 +3093,10 @@ unsafe fn send_overlap(
         // SAFETY: a plain query.
         let completed = unsafe { q.done.GetCompletedValue() };
         let (out, _) = held.slot_in(completed);
-        for item in out {
-            // SAFETY: under `ORDER`, in the held order.
-            unsafe { put_held(q, fence, given, item)? };
-        }
+        // SAFETY: under `ORDER`, in the held order.
+        unsafe { put_ready(q, fence, given, out, completed)? };
+        // (The hold's thread waits for what the front now waits for.)
+        hold::wake();
     }
     if timed {
         cost(C_ALL, began);
@@ -3150,6 +3149,9 @@ unsafe fn put_op(
             Op::SignalHost(v) => main.Signal(fence, v)?,
             Op::DirectWaits(s, why) => {
                 WAITS[Engine::Direct as usize][why as usize].fetch_add(1, Relaxed);
+                if hold::on() {
+                    hold::count(hold::H_DWAITS, 1);
+                }
                 main.Wait(&q.done, s)?;
             }
             Op::ComputeWaitsHost(v, why) => {
@@ -3237,11 +3239,11 @@ unsafe fn flush_held(q: &Queues, state: &mut State, reason: hold::Reason) {
     let Some(fence) = state.fence.clone() else {
         super::fail(format_args!("DARNER_FRAME_BESIDE=2: a tail was held before the host fence was known"));
     };
-    for item in items {
-        // SAFETY: as the caller says.
-        if let Err(e) = unsafe { put_held(q, &fence, &mut state.given, item) } {
-            super::fail(format_args!("DARNER_FRAME_BESIDE=2: a held piece could not be put on its queue ({e})"));
-        }
+    // (Waits on the card only where the compute is not done yet.)
+    // SAFETY: a plain query; then as the caller says.
+    let completed = unsafe { q.done.GetCompletedValue() };
+    if let Err(e) = unsafe { put_ready(q, &fence, &mut state.given, items, completed) } {
+        super::fail(format_args!("DARNER_FRAME_BESIDE=2: a held piece could not be put on its queue ({e})"));
     }
 }
 
@@ -3295,27 +3297,104 @@ pub(crate) fn release_waiter() {
     }
 }
 
-/// The hold's timer ([`hold`]): what was asked of it from a title thread,
-/// or the tail held too long (reason c).
-pub(super) fn release_due() {
+/// Puts held items on their queues in order, leaving out a direct queue's
+/// wait for a compute value already `completed` (nothing to wait for on the
+/// card); the direct pieces among them are counted as sent on completion
+/// `woke` after the hold's thread woke.
+///
+/// # Safety
+/// Under [`ORDER`], in the held order; `fence` the host fence.
+unsafe fn put_ready(
+    q: &Queues,
+    fence: &ID3D12Fence,
+    given: &mut Given,
+    items: Vec<Held>,
+    completed: u64,
+) -> windows::core::Result<()> {
+    for item in items {
+        if let Held::Op(Op::DirectWaits(v, _)) = item
+            && v <= completed
+        {
+            given.d_waited = given.d_waited.max(v);
+            hold::count(hold::H_DWAITS_LEFT, 1);
+            continue;
+        }
+        // SAFETY: as the caller says.
+        unsafe { put_held(q, fence, given, item)? };
+    }
+    Ok(())
+}
+
+/// The hold's thread ([`hold`]): what a title thread asked for; the tail
+/// held past the safety time (reason c); else the held direct pieces whose
+/// compute has completed, sent now with no wait on the card, and what
+/// follows them. Then what to wait for.
+pub(super) fn hold_step(woke: std::time::Instant) -> hold::Next {
     let Some(q) = queues() else {
-        return;
+        return hold::Next::Idle;
     };
     let _order = OrderGuard::lock();
     let mut state = q.state.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
     let reason = match hold::take_request() {
-        Some(reason) => reason,
-        None if state.hold.expired(std::time::Instant::now(), hold::hold_ms()) => hold::Reason::Timeout,
-        None => {
-            // (Still held and not due: the timer is set again, never left off.)
-            if let Some(since) = state.hold.since() {
-                hold::armed(since);
-            }
-            return;
-        }
+        Some(reason) => Some(reason),
+        None if state.hold.expired(now, hold::hold_ms()) => Some(hold::Reason::Timeout),
+        None => None,
     };
-    // SAFETY: under `ORDER`.
-    unsafe { flush_held(q, &mut state, reason) };
+    if let Some(reason) = reason {
+        // SAFETY: under `ORDER`.
+        unsafe { flush_held(q, &mut state, reason) };
+        return hold::Next::Idle;
+    }
+    let Some(since) = state.hold.since() else {
+        return hold::Next::Idle;
+    };
+    // SAFETY: a plain query.
+    let completed = unsafe { q.done.GetCompletedValue() };
+    let (out, pieces) = state.hold.slot_in(completed);
+    if !out.is_empty() {
+        let Some(fence) = state.fence.clone() else {
+            return hold::Next::Idle;
+        };
+        let st = &mut *state;
+        // SAFETY: under `ORDER`, in the held order.
+        if let Err(e) = unsafe { put_ready(q, &fence, &mut st.given, out, completed) } {
+            super::fail(format_args!("DARNER_FRAME_BESIDE=2: a held piece could not be put on its queue ({e})"));
+        }
+        if pieces > 0 {
+            let lag = woke.elapsed().as_micros() as u64;
+            hold::count(hold::H_ON_DONE, pieces);
+            hold::count(hold::H_HELD, pieces);
+            hold::count(hold::H_LAG_US, lag * pieces);
+            hold::most(hold::H_LAG_MOST_US, lag);
+        }
+    }
+    hold::Next::Until(state.hold.front_wait(completed).unwrap_or(0), since + hold::hold_ms())
+}
+
+/// The hold's thread waits until the compute fence reaches `value` (0: not
+/// on it), `wake` is set, or `until`.
+pub(super) fn hold_wait(value: u64, until: std::time::Instant, wake: HANDLE) {
+    use windows::Win32::System::Threading::WaitForMultipleObjects;
+    thread_local! {
+        static EVENT: HANDLE = {
+            // SAFETY: a plain event of this thread's own, never closed.
+            unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.unwrap_or_default()
+        };
+    }
+    let ms = until.saturating_duration_since(std::time::Instant::now()).as_millis().min(u128::from(u32::MAX - 1)) as u32;
+    let Some(q) = queues() else {
+        return;
+    };
+    let event = EVENT.with(|e| *e);
+    // SAFETY: our fence and events, live while this waits.
+    unsafe {
+        if value > 0 && !event.is_invalid() && q.done.SetEventOnCompletion(value, event).is_ok() {
+            WaitForMultipleObjects(&[event, wake], false, ms);
+        } else {
+            WaitForSingleObject(wake, ms);
+        }
+    }
 }
 
 /// A signal of a fence of the layer's own on the direct queue (`fence` at

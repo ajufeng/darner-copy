@@ -20,7 +20,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Whether `DARNER_FRAME_BESIDE=2` is asked for (`=1` with
@@ -75,7 +75,7 @@ pub(crate) fn serial() -> bool {
 pub(crate) fn hold_ms() -> Duration {
     static MS: OnceLock<Duration> = OnceLock::new();
     *MS.get_or_init(|| {
-        Duration::from_millis(std::env::var("DARNER_FRAME_BESIDE_HOLD_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8).max(1))
+        Duration::from_millis(std::env::var("DARNER_FRAME_BESIDE_HOLD_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(100).max(1))
     })
 }
 
@@ -391,6 +391,17 @@ impl<T> Hold<T> {
         (out, pieces)
     }
 
+    /// The compute value the front held item waits for, if it is a direct
+    /// one not met at `completed` (what [`Hold::slot_in`] stops at).
+    pub(crate) fn front_wait(&self, completed: u64) -> Option<u64> {
+        self.items.front().filter(|i| i.side == Side::Direct && i.waits > completed).map(|i| i.waits)
+    }
+
+    /// Items held.
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+
     /// Everything held, in order, and the direct pieces among it; the tail
     /// ends (its time held).
     pub(crate) fn drain(&mut self, now: Instant) -> (Vec<T>, u64, Option<Duration>) {
@@ -403,11 +414,6 @@ impl<T> Hold<T> {
     pub(crate) fn expired(&self, now: Instant, limit: Duration) -> bool {
         self.since.is_some_and(|s| now.saturating_duration_since(s) >= limit)
     }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.items.len()
-    }
 }
 
 // ------------------------------------------------------------- the counts
@@ -416,9 +422,23 @@ impl<T> Hold<T> {
 /// ahead, held direct pieces slotted in early, of those sent ahead the ones
 /// that waited on the card for the tail's compute, tails ended and their
 /// microseconds held, then releases by [`Reason`].
-static STATS: [AtomicU64; 8 + REASONS] = [const { AtomicU64::new(0) }; 8 + REASONS];
+static STATS: [AtomicU64; 14 + REASONS] = [const { AtomicU64::new(0) }; 14 + REASONS];
 /// Title signals kept in order behind a held tail ([`title_signal_kept`]).
 pub(crate) const H_SIGNALS_KEPT: usize = 7 + REASONS;
+/// Held direct pieces the hold thread sent on their compute's completion;
+/// microseconds from its wake to the send, summed and the most; the direct
+/// queue's waits for the compute queue put on the card, and held ones left
+/// out as complete; held items still unsent when one of N+1 went ahead.
+pub(crate) const H_ON_DONE: usize = 8 + REASONS;
+pub(crate) const H_LAG_US: usize = 9 + REASONS;
+pub(crate) const H_LAG_MOST_US: usize = 10 + REASONS;
+pub(crate) const H_DWAITS: usize = 11 + REASONS;
+pub(crate) const H_DWAITS_LEFT: usize = 12 + REASONS;
+pub(crate) const H_UNSENT: usize = 13 + REASONS;
+
+pub(crate) fn most(at: usize, n: u64) {
+    STATS[at].fetch_max(n, Relaxed);
+}
 pub(crate) const H_TAILS: usize = 0;
 pub(crate) const H_HELD: usize = 1;
 pub(crate) const H_AHEAD: usize = 2;
@@ -445,6 +465,18 @@ pub(crate) fn line(frames: u64) {
     let [tails, held, ahead, slotted, waited, ended, held_us] = [0, 1, 2, 3, 4, 5, 6].map(take);
     let reasons: Vec<String> = (0..REASONS).map(|r| format!("{} {:.2}", REASON_NAMES[r], take(7 + r) as f64 / f)).collect();
     let kept = take(H_SIGNALS_KEPT) as f64 / f;
+    let (on_done, lag, lag_most) = (take(H_ON_DONE), take(H_LAG_US), take(H_LAG_MOST_US));
+    let (dwaits, left, unsent) = (take(H_DWAITS) as f64 / f, take(H_DWAITS_LEFT) as f64 / f, take(H_UNSENT));
+    tracing::info!(
+        "DARNER_FRAME_BESIDE=2, the hold's thread a frame over {frames}: held direct pieces sent on their compute's completion \
+         {:.2} (from its wake to the send {:.3} ms mean, {:.3} ms most); the direct queue's waits for the compute queue on the \
+         card {dwaits:.1}, held ones left out as complete {left:.1}; held items still unsent when one of N+1 went ahead {:.1} \
+         (mean)",
+        on_done as f64 / f,
+        if on_done == 0 { 0.0 } else { lag as f64 / on_done as f64 / 1000.0 },
+        lag_most as f64 / 1000.0,
+        if ahead == 0 { 0.0 } else { unsent as f64 / ahead as f64 }
+    );
     tracing::info!(
         "DARNER_FRAME_BESIDE=2, a frame over {frames}: tails held {:.2} (split {}, held on {}), held direct pieces {:.1}, N+1 \
          submissions sent ahead {:.1} (of them waited on the card for the tail's compute {:.1}), held pieces slotted in early \
@@ -461,39 +493,73 @@ pub(crate) fn line(frames: u64) {
     );
 }
 
-// ------------------------------------------------------------- the timer
+// ------------------------------------------------------------- the thread
 
 /// Something is held ([`super::release`]'s quick look).
 pub(crate) static HELD: AtomicBool = AtomicBool::new(false);
 
-/// When the hold begun last must be let go, as nanoseconds since [`base`]
-/// (0: nothing held), and the timer's wake.
-static DEADLINE: Mutex<u64> = Mutex::new(0);
-static WAKE: Condvar = Condvar::new();
-
-fn base() -> Instant {
-    static BASE: OnceLock<Instant> = OnceLock::new();
-    *BASE.get_or_init(Instant::now)
+/// The hold thread's wake (an auto-reset event, as its raw handle): a tail
+/// begun, more held, a release asked for.
+fn wake_event() -> windows::Win32::Foundation::HANDLE {
+    static EVENT: OnceLock<usize> = OnceLock::new();
+    let raw = *EVENT.get_or_init(|| {
+        // SAFETY: a plain event of our own, never closed.
+        match unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) } {
+            Ok(event) => event.0 as usize,
+            Err(e) => super::super::fail(format_args!("DARNER_FRAME_BESIDE=2: no event for the hold's thread ({e})")),
+        }
+    });
+    windows::Win32::Foundation::HANDLE(raw as *mut std::ffi::c_void)
 }
 
-/// A tail was begun at `since`: the timer releases it [`hold_ms`] later
-/// unless something else does first.
-pub(crate) fn armed(since: Instant) {
+/// Wakes the hold thread: something new is held, or asked for.
+pub(crate) fn wake() {
+    // SAFETY: our own live event.
+    let _ = unsafe { windows::Win32::System::Threading::SetEvent(wake_event()) };
+}
+
+/// A tail was begun: the hold thread (started here once) sends its held
+/// pieces as their compute completes, and lets it go [`hold_ms`] after
+/// `_since` at the latest.
+pub(crate) fn armed(_since: Instant) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        if let Err(e) = std::thread::Builder::new().name("darner-hold".into()).spawn(timer) {
+        if let Err(e) = std::thread::Builder::new().name("darner-hold".into()).spawn(thread) {
             super::super::fail(format_args!("DARNER_FRAME_BESIDE=2: no thread to let held tails go ({e})"));
         }
     });
-    let at = (since + hold_ms()).saturating_duration_since(base()).as_nanos() as u64;
-    *DEADLINE.lock().unwrap_or_else(|e| e.into_inner()) = at.max(1);
-    WAKE.notify_all();
+    wake();
 }
 
 /// The hold is empty.
 pub(crate) fn disarmed() {
     REQUESTED.store(0, Relaxed);
-    *DEADLINE.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+}
+
+/// What the hold thread does next ([`super::hold_step`]).
+pub(crate) enum Next {
+    /// Nothing held: sleep until woken.
+    Idle,
+    /// Wait until the compute fence reaches the value (0: no wait on it),
+    /// a wake, or the time.
+    Until(u64, Instant),
+}
+
+/// `darner-hold`: sends held direct pieces the moment the compute piece
+/// each waits for has completed, and what follows them; lets a tail go at
+/// the safety time [`hold_ms`]; does what title threads asked.
+fn thread() {
+    let mut woke = Instant::now();
+    loop {
+        match super::hold_step(woke) {
+            Next::Idle => {
+                // SAFETY: our own live event.
+                unsafe { windows::Win32::System::Threading::WaitForSingleObject(wake_event(), windows::Win32::System::Threading::INFINITE) };
+            }
+            Next::Until(value, until) => super::hold_wait(value, until, wake_event()),
+        }
+        woke = Instant::now();
+    }
 }
 
 /// A release asked of the timer (its [`Reason`] + 1; 0: none).
@@ -506,8 +572,7 @@ pub(crate) fn request(reason: Reason) {
         return;
     }
     let _ = REQUESTED.compare_exchange(0, reason as u8 + 1, Relaxed, Relaxed);
-    *DEADLINE.lock().unwrap_or_else(|e| e.into_inner()) = 1;
-    WAKE.notify_all();
+    wake();
 }
 
 /// What [`request`] asked for, taken.
@@ -556,27 +621,6 @@ fn split_presented() {
     *seen = if seen.0 == now && now.is_some() { (now, seen.1.saturating_add(1)) } else { (now, 0) };
 }
 
-/// `darner-hold`: sleeps until the deadline, then lets go what is held if it
-/// is still held by then.
-fn timer() {
-    let mut deadline = DEADLINE.lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        if *deadline == 0 {
-            deadline = WAKE.wait(deadline).unwrap_or_else(|e| e.into_inner());
-            continue;
-        }
-        let now = Instant::now().saturating_duration_since(base()).as_nanos() as u64;
-        if now < *deadline {
-            let left = Duration::from_nanos(*deadline - now);
-            deadline = WAKE.wait_timeout(deadline, left).unwrap_or_else(|e| e.into_inner()).0;
-            continue;
-        }
-        *deadline = 0;
-        drop(deadline);
-        super::release_due();
-        deadline = DEADLINE.lock().unwrap_or_else(|e| e.into_inner());
-    }
-}
 
 #[cfg(test)]
 mod tests {
