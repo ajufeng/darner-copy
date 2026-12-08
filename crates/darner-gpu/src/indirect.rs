@@ -4392,6 +4392,9 @@ void main() {
 mod bench;
 #[cfg(test)]
 mod mesh_bench;
+/// Do two queues run at once on the card (ignored by default).
+#[cfg(test)]
+mod queue_bench;
 #[cfg(test)]
 mod lookup_bench;
 
