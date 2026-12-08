@@ -508,6 +508,8 @@ fn wait_host(value: u64) {
     let Some(fence) = HOST_FENCE.get() else {
         return;
     };
+    // (`DARNER_FRAME_BESIDE=2`: never on a held piece.)
+    crate::host::q2::release_for_value(value);
     // SAFETY: our fence and a fresh event, given back after the wait.
     unsafe {
         if fence.GetCompletedValue() < value {

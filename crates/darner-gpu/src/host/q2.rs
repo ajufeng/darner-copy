@@ -353,6 +353,10 @@ pub(crate) use super::two_queues::Engine;
 /// and geometry work, simulated ([`beside`]).
 pub(crate) mod beside;
 
+/// `DARNER_FRAME_BESIDE=2`: frame N's tail held, frame N+1's early and
+/// geometry submissions sent ahead of it ([`hold`]).
+pub(crate) mod hold;
+
 /// What `DARNER_ASYNC_QUEUE` asks of the second host queue.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Mode {
@@ -1608,6 +1612,65 @@ struct State {
     plan: Planner,
     ring: StampRing,
     check: Check,
+    /// A call's lists with the stamps between its parts (kept, not made
+    /// for each call).
+    call: Vec<Option<ID3D12CommandList>>,
+    /// `DARNER_FRAME_BESIDE=2`: the tail held ([`hold`]), what of the plan's
+    /// values has been put on the queues, and the host fence.
+    hold: hold::Hold<Held>,
+    given: Given,
+    fence: Option<ID3D12Fence>,
+}
+
+/// A held item of the tail ([`hold`]): lists for a queue (already
+/// recorded and closed; the stamps around its parts among them), an op of
+/// the plan without lists, or a signal of a fence of the layer's own on the
+/// direct queue (the present's, [`signal_direct`]).
+enum Held {
+    Run(Engine, Vec<Option<ID3D12CommandList>>),
+    Op(Op),
+    Signal(ID3D12Fence, u64),
+}
+
+/// With `DARNER_FRAME_BESIDE=2`, the highest values put on the queues so far
+/// (the plan's are ahead of them while something is held): the compute
+/// fence's value the direct queue waits for, the compute fence's signalled,
+/// the marks, the host fence's.
+#[derive(Default, Clone, Copy, Debug)]
+struct Given {
+    d_waited: u64,
+    compute: u64,
+    mark: u64,
+    host: u64,
+}
+
+impl Given {
+    fn saw(&mut self, op: &Op) {
+        match *op {
+            Op::DirectWaits(v, _) => self.d_waited = self.d_waited.max(v),
+            Op::SignalCompute(v) => self.compute = self.compute.max(v),
+            Op::Mark(v) => self.mark = self.mark.max(v),
+            Op::SignalHost(v) => self.host = self.host.max(v),
+            _ => {}
+        }
+    }
+}
+
+/// The queue an op of the plan is put on (the side queue's as the direct
+/// queue's: a plan with them is never held apart).
+fn side_of(op: &Op) -> hold::Side {
+    match op {
+        Op::Run(_, Engine::Compute)
+        | Op::SignalCompute(_)
+        | Op::ComputeWaitsHost(..)
+        | Op::ComputeWaitsMark(..)
+        | Op::ComputeWaitsSide(..) => hold::Side::Compute,
+        _ => hold::Side::Direct,
+    }
+}
+
+fn is_side(op: &Op) -> bool {
+    matches!(op, Op::RunSide(_) | Op::SignalSide(_) | Op::SideWaitsHost(..) | Op::SideWaitsCompute(..) | Op::SideWaitsMark(..) | Op::ComputeWaitsSide(..))
 }
 
 static QUEUES: OnceLock<Option<Queues>> = OnceLock::new();
@@ -1616,6 +1679,34 @@ static QUEUES: OnceLock<Option<Queues>> = OnceLock::new();
 /// any with `=1`), and by every other send of the layer to the direct queue
 /// while it is put there ([`order_for`]).
 static ORDER: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// This thread holds [`ORDER`] ([`OrderGuard`]): a release of the hold
+    /// from here ([`release`]) is left to the hold's timer.
+    static ORDERED_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`ORDER`], held, marked on its thread ([`ORDERED_HERE`]).
+pub(crate) struct OrderGuard {
+    _order: MutexGuard<'static, ()>,
+}
+
+impl OrderGuard {
+    fn of(order: MutexGuard<'static, ()>) -> OrderGuard {
+        ORDERED_HERE.set(true);
+        OrderGuard { _order: order }
+    }
+
+    fn lock() -> OrderGuard {
+        OrderGuard::of(ORDER.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+impl Drop for OrderGuard {
+    fn drop(&mut self) {
+        ORDERED_HERE.set(false);
+    }
+}
 
 fn queues() -> Option<&'static Queues> {
     if !on() {
@@ -1748,9 +1839,23 @@ pub(crate) fn order_for(queue: &ID3D12CommandQueue, kind: SendKind) -> Option<Or
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             STATS[ORDERED].fetch_add(1, Relaxed);
-            ORDER.lock().unwrap_or_else(|e| e.into_inner())
+            let waiting = std::time::Instant::now();
+            let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            if beside_run() {
+                cost(C_OTHERS, waiting);
+                COST[C_OTHERS_N].fetch_add(1, Relaxed);
+            }
+            order
         }
     };
+    let order = OrderGuard::of(order);
+    // `DARNER_FRAME_BESIDE=2`: what is held goes first (it may signal the
+    // host fence, or wait for it; reason e).
+    if hold::HELD.load(Relaxed) {
+        let mut state = q.state.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: under `ORDER`, as every send.
+        unsafe { flush_held(q, &mut state, hold::Reason::Depends) };
+    }
     let mut sync = false;
     if overlap() {
         let finished = super::FINISHED.load(std::sync::atomic::Ordering::Acquire);
@@ -1777,7 +1882,7 @@ pub(crate) fn order_for(queue: &ID3D12CommandQueue, kind: SendKind) -> Option<Or
 /// (I3'), on drop, before [`ORDER`] is let go.
 pub(crate) struct Order {
     sync: bool,
-    _order: MutexGuard<'static, ()>,
+    _order: OrderGuard,
 }
 
 impl Drop for Order {
@@ -1871,6 +1976,8 @@ pub(crate) struct Ask {
     /// `DARNER_FRAME_BESIDE=check`: what the shadow planner needs of its
     /// runs ([`beside::facts`]).
     beside: Option<Box<beside::Facts>>,
+    /// `DARNER_FRAME_BESIDE=2`: its frame and last title list ([`hold::facts`]).
+    hold: Option<hold::Facts>,
 }
 
 impl Ask {
@@ -1901,7 +2008,13 @@ impl Ask {
             }
             Arc::new(t)
         });
-        Ask { number, title, layer, kinds: kinds_of(kept), textures, uploads, runs: Vec::new(), touches, leads, beside: None }
+        Ask { number, title, layer, kinds: kinds_of(kept), textures, uploads, runs: Vec::new(), touches, leads, beside: None, hold: None }
+    }
+
+    /// `DARNER_FRAME_BESIDE=2`: its facts for the hold ([`hold::facts`]).
+    pub(crate) fn with_hold(mut self, facts: Option<hold::Facts>) -> Ask {
+        self.hold = facts;
+        self
     }
 
     /// S4: what each run is to the stretches ([`RunMarks::of`]).
@@ -2041,7 +2154,8 @@ pub(crate) fn stretch_mode() -> StretchMode {
 pub(crate) fn beside_run() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var("DARNER_FRAME_BESIDE").is_ok_and(|v| v.trim() == "1") {
+        // (`=2` is `=1` with the tail held, [`hold`].)
+        if !std::env::var("DARNER_FRAME_BESIDE").is_ok_and(|v| matches!(v.trim(), "1" | "2")) {
             return false;
         }
         let mut missing = Vec::new();
@@ -2121,6 +2235,56 @@ pub(crate) fn beside_presented() {
          unjoined, {carried:.1} direct calls waited for such an end; CPU waits for the compute queue {cpu_total:.2} (by thread: \
          {})",
         if by.is_empty() { "none".to_owned() } else { by.join(", ") }
+    );
+    cost_line(frames);
+    hold::line(frames);
+}
+
+/// What putting submissions on the queues costs the CPU with `=1`, since
+/// the last line ([`cost_line`]), nanoseconds and counts: [`send_overlap`]
+/// in all; of it waiting for [`ORDER`]; the planning (from the lists'
+/// engines to the plan); `ExecuteCommandLists` calls, their count and the
+/// longest; `Signal` calls and their count; `Wait` calls and their count;
+/// sends of the layer's own waiting for [`ORDER`] ([`order_for`]) and their
+/// count; calls saved by putting runs of one queue in one call, and compute
+/// signals left out with them.
+static COST: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+const C_ALL: usize = 0;
+const C_ORDER: usize = 1;
+const C_PLAN: usize = 2;
+const C_EXEC: usize = 3;
+const C_EXECS: usize = 4;
+const C_EXEC_MOST: usize = 5;
+const C_SIGNAL: usize = 6;
+const C_SIGNALS: usize = 7;
+const C_WAIT: usize = 8;
+const C_WAITS: usize = 9;
+const C_OTHERS: usize = 10;
+const C_OTHERS_N: usize = 11;
+const C_MERGED: usize = 12;
+const C_DROPPED: usize = 13;
+const C_SUBMISSIONS: usize = 14;
+
+fn cost(at: usize, since: std::time::Instant) {
+    COST[at].fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+}
+
+/// The line of [`COST`] over `frames` frames, ms a frame.
+fn cost_line(frames: u64) {
+    let f = frames.max(1) as f64;
+    let take = |i: usize| COST[i].swap(0, Relaxed);
+    let ms = |i: usize| take(i) as f64 / 1e6 / f;
+    let per = |i: usize| take(i) as f64 / f;
+    let (all, order, plan, exec) = (ms(C_ALL), ms(C_ORDER), ms(C_PLAN), ms(C_EXEC));
+    let (execs, most) = (per(C_EXECS), take(C_EXEC_MOST) as f64 / 1e3);
+    let (signal, signals, wait, waits) = (ms(C_SIGNAL), per(C_SIGNALS), ms(C_WAIT), per(C_WAITS));
+    let (others, others_n, merged, dropped, subs) = (ms(C_OTHERS), per(C_OTHERS_N), per(C_MERGED), per(C_DROPPED), per(C_SUBMISSIONS));
+    tracing::info!(
+        "DARNER_FRAME_BESIDE, putting submissions on the queues a frame over {frames}: {all:.2} ms in {subs:.1} submissions \
+         (waiting for the order lock {order:.2}, planning {plan:.2}, ExecuteCommandLists {exec:.2} in {execs:.1} calls, the \
+         longest {most:.0} us, Signal {signal:.2} in {signals:.1}, Wait {wait:.2} in {waits:.1}); the layer's own sends waited \
+         {others:.2} ms for the order lock in {others_n:.1}; {merged:.1} calls saved by putting runs of one queue in one call, \
+         {dropped:.1} compute signals left out with them"
     );
 }
 
@@ -2506,7 +2670,7 @@ pub(crate) unsafe fn send(
     // Nothing else of the layer's goes to the direct queue until the
     // whole submission is on the queues (one with direct lists alone too:
     // nothing of it may land between the parts of another).
-    let _order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let _order = OrderGuard::lock();
     let engines = engines(lists);
     if !engines.contains(&Engine::Compute) {
         return plain(main);
@@ -2581,9 +2745,16 @@ unsafe fn send_overlap(
     cuts: &[usize],
     ask: Option<&Ask>,
 ) -> windows::core::Result<()> {
+    let began = std::time::Instant::now();
     // One submission at a time, and no send of the layer's in between
     // ([`order_for`]): the plan is the order on the queues.
-    let _order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let _order = OrderGuard::lock();
+    let timed = beside_run();
+    if timed {
+        cost(C_ORDER, began);
+        COST[C_SUBMISSIONS].fetch_add(1, Relaxed);
+    }
+    let planning = std::time::Instant::now();
     let engines = engines(lists);
     // S4: with stretches among the lists, cut further where they need it and
     // see what each call is to them.
@@ -2620,7 +2791,95 @@ unsafe fn send_overlap(
         None => Shape { number: 0, title: None, layer: true, kinds: K_OURS, sync: true, textures: &[], uploads: &[], side: &[], stretch: &[] },
     };
     let mut state = q.state.lock().unwrap_or_else(|e| e.into_inner());
-    let planned = state.plan.plan(&calls, value, &shape, finished, &passed);
+    // `DARNER_FRAME_BESIDE=2`: what to do with it beside the tail held.
+    let mut decision = hold::Decision::Plain;
+    if hold::on() {
+        if state.fence.is_none() {
+            state.fence = Some(fence.clone());
+        }
+        let now = std::time::Instant::now();
+        if state.hold.expired(now, hold::hold_ms()) {
+            // SAFETY: under `ORDER`.
+            unsafe { flush_held(q, &mut state, hold::Reason::Timeout) };
+        }
+        let incoming = hold::Incoming {
+            facts: ask.and_then(|a| a.hold),
+            direct_only: calls.iter().all(|c| c.1 == Engine::Direct) && side.iter().all(|s| !s),
+        };
+        let split = hold::split();
+        decision = state.hold.decide(incoming, split, hold::serial());
+        while let hold::Decision::Release(reason) = decision {
+            // SAFETY: under `ORDER`.
+            unsafe { flush_held(q, &mut state, reason) };
+            decision = state.hold.decide(incoming, split, hold::serial());
+        }
+        if decision == hold::Decision::Ahead {
+            // What of the tail can go first: the direct pieces whose wait for
+            // the compute queue has completed, and what follows them.
+            // SAFETY: a plain query.
+            let completed = unsafe { q.done.GetCompletedValue() };
+            let (out, pieces) = state.hold.slot_in(completed);
+            hold::count(hold::H_SLOTTED, pieces);
+            hold::count(hold::H_HELD, pieces);
+            for held in out {
+                // SAFETY: under `ORDER`, in the held order.
+                unsafe { put_held(q, fence, &mut state.given, held)? };
+            }
+        }
+    }
+    let planned = if decision == hold::Decision::Ahead {
+        // Planned against what is on the direct queue: its held waits are
+        // not there yet, and it does not come after the tail's compute end.
+        let st = &mut *state;
+        let plan = &mut st.plan;
+        let (d_waited, carried) = (plan.d_waited, plan.carried.take());
+        plan.d_waited = st.given.d_waited;
+        let planned = plan.plan(&calls, value, &shape, finished, &passed);
+        plan.d_waited = plan.d_waited.max(d_waited);
+        plan.carried = carried.or(plan.carried.take());
+        // A wait for a compute value not sent yet would stand before held
+        // pieces it may need: everything goes first (e).
+        let given = state.given;
+        let unsent = planned.ops.iter().any(|op| is_side(op) || matches!(*op, Op::DirectWaits(v, _) if v > given.compute));
+        if unsent {
+            // SAFETY: under `ORDER`.
+            unsafe { flush_held(q, &mut state, hold::Reason::Depends) };
+            decision = hold::Decision::Plain;
+            // (The tail's end it did not wait for: as without the hold.)
+            if let Some(end) = carried.filter(|e| e.value > state.given.d_waited) {
+                // SAFETY: our fence, a value given to the compute queue.
+                unsafe { main.Wait(&q.done, end.value)? };
+                state.given.d_waited = end.value;
+            }
+        } else {
+            hold::count(hold::H_AHEAD, 1);
+            let from = state.hold.since_compute();
+            if planned.ops.iter().any(|op| matches!(*op, Op::DirectWaits(v, _) if v > from)) {
+                hold::count(hold::H_AHEAD_WAITED, 1);
+            }
+        }
+        planned
+    } else {
+        state.plan.plan(&calls, value, &shape, finished, &passed)
+    };
+    if decision == hold::Decision::Tail && planned.ops.iter().any(is_side) {
+        // (A side queue's part is not held apart: not as a tail.)
+        // SAFETY: under `ORDER`.
+        unsafe { flush_held(q, &mut state, hold::Reason::Depends) };
+        decision = hold::Decision::Plain;
+    }
+    if decision == hold::Decision::Tail && !state.hold.active() {
+        let now = std::time::Instant::now();
+        let frame = ask.and_then(|a| a.hold).map_or(0, |f| f.frame);
+        let compute = state.given.compute;
+        state.hold.begin(frame, now, compute);
+        hold::HELD.store(true, Relaxed);
+        hold::count(hold::H_TAILS, 1);
+        hold::armed(now);
+    }
+    if timed {
+        cost(C_PLAN, planning);
+    }
     if stretched && stretch_mode() == StretchMode::Check {
         let (pairs, bad) = stretch_pairs(&planned.ops, &marks);
         STRETCH_STATS[S_PAIRS].fetch_add(pairs, Relaxed);
@@ -2684,97 +2943,360 @@ unsafe fn send_overlap(
             clock: direct_clock(q),
         });
     }
-    let State { ring, .. } = &mut *state;
+    let State { ring, hold: held, given, call, .. } = &mut *state;
+    let ops = &planned.ops;
     let mut run_at = 0usize;
-    for op in planned.ops {
+    let mut i = 0usize;
+    while i < ops.len() {
+        let op = &ops[i];
         if beside_run() && op.waits() {
             BESIDE_STATS[B_CARD_WAITS].fetch_add(1, Relaxed);
         }
-        // SAFETY: the caller's closed lists, each on a queue of its type;
-        // our fences and queues; each wait for a value signalled before it.
-        unsafe {
-            match op {
-                Op::Run(range, engine) => {
-                    let queue = match engine {
-                        Engine::Direct => main,
-                        Engine::Compute => &q.compute,
-                    };
-                    if beside_run() {
-                        let was = LAST_RUN.swap(1 + engine as u64, Relaxed);
-                        if engine == Engine::Compute {
-                            BESIDE_STATS[B_PIECES].fetch_add(1, Relaxed);
-                            if was == 1 + Engine::Compute as u64 {
-                                BESIDE_STATS[B_CHAINED].fetch_add(1, Relaxed);
-                            }
-                        }
+        let &Op::Run(ref range, engine) = op else {
+            // `=2`: a tail's direct ops, and its compute ops behind a held one
+            // or waiting for one, are held; one sent ahead signals the host
+            // fence behind the tail (the values in the order sent).
+            let hold_it = match decision {
+                hold::Decision::Tail => {
+                    side_of(op) == hold::Side::Direct
+                        || held.holds_compute()
+                        || matches!(*op, Op::ComputeWaitsMark(m, _) if m > given.mark)
+                        || matches!(*op, Op::ComputeWaitsHost(v, _) if v > given.host)
+                }
+                hold::Decision::Ahead => matches!(op, Op::SignalHost(_)),
+                _ => false,
+            };
+            if hold_it {
+                let waits = if let Op::DirectWaits(v, _) = *op { v } else { 0 };
+                held.push(hold::Item { side: side_of(op), waits, piece: false, what: Held::Op(op.clone()) });
+            } else {
+                // SAFETY: the caller's closed lists; our fences and queues;
+                // each wait for a value signalled before it.
+                unsafe { put_op(q, main, fence, lists, op, given)? };
+            }
+            i += 1;
+            continue;
+        };
+        // The runs of this queue that follow with nothing between (a compute
+        // signal no op of this submission waits for left out: a later one
+        // covers it) go in one call, but not across a call of the title's
+        // (with `DARNER_FRAME_BESIDE`).
+        let (mut last, mut end) = (i, range.end);
+        while beside_run() {
+            let mut k = last + 1;
+            if engine == Engine::Compute
+                && let Some(&Op::SignalCompute(s)) = ops.get(k)
+                && !ops[k + 1..].iter().any(|o| matches!(*o, Op::DirectWaits(v, _) | Op::SideWaitsCompute(v, _) if v == s))
+            {
+                k += 1;
+            }
+            match ops.get(k) {
+                Some(&Op::Run(ref r, e)) if e == engine && r.start == end && !cuts.contains(&r.start) => {
+                    if k > last + 1 {
+                        COST[C_DROPPED].fetch_add(1, Relaxed);
                     }
-                    if compute {
-                        STATS[if engine == Engine::Compute { COMPUTE_SENT } else { DIRECT_SENT }]
-                            .fetch_add(range.len() as u64, Relaxed);
+                    COST[C_MERGED].fetch_add(1, Relaxed);
+                    (last, end) = (k, r.end);
+                }
+                _ => break,
+            }
+        }
+        call.clear();
+        let mut stamped = false;
+        for o in &ops[i..=last] {
+            let Op::Run(r, _) = o else { continue };
+            if beside_run() {
+                let was = LAST_RUN.swap(1 + engine as u64, Relaxed);
+                if engine == Engine::Compute {
+                    BESIDE_STATS[B_PIECES].fetch_add(1, Relaxed);
+                    if was == 1 + Engine::Compute as u64 {
+                        BESIDE_STATS[B_CHAINED].fetch_add(1, Relaxed);
                     }
-                    SENT[1 + engine as usize].fetch_add(1, Relaxed);
-                    super::before_send(queue);
-                    let at = planned.parts.get(run_at).map_or(0, |p| p.at);
-                    run_at += 1;
-                    match q.stamps.as_ref().and_then(|s| ring.take(s, engine, value, at)) {
-                        Some((begin, end)) => {
-                            let mut with = Vec::with_capacity(range.len() + 2);
-                            with.push(Some(begin));
-                            with.extend_from_slice(&lists[range]);
-                            with.push(Some(end));
-                            queue.ExecuteCommandLists(&with);
-                        }
-                        None => queue.ExecuteCommandLists(&lists[range]),
+                }
+            }
+            if compute {
+                STATS[if engine == Engine::Compute { COMPUTE_SENT } else { DIRECT_SENT }].fetch_add(r.len() as u64, Relaxed);
+            }
+            SENT[1 + engine as usize].fetch_add(1, Relaxed);
+            let at = planned.parts.get(run_at).map_or(0, |p| p.at);
+            run_at += 1;
+            match q.stamps.as_ref().and_then(|s| ring.take(s, engine, value, at)) {
+                Some((b, e)) => {
+                    if !stamped {
+                        stamped = true;
+                        call.extend_from_slice(&lists[range.start..r.start]);
                     }
+                    call.push(Some(b));
+                    call.extend_from_slice(&lists[r.clone()]);
+                    call.push(Some(e));
                 }
-                Op::SignalCompute(s) => q.compute.Signal(&q.done, s)?,
-                Op::Mark(m) => main.Signal(&q.mark, m)?,
-                Op::SignalHost(v) => main.Signal(fence, v)?,
-                Op::DirectWaits(s, why) => {
-                    WAITS[Engine::Direct as usize][why as usize].fetch_add(1, Relaxed);
-                    main.Wait(&q.done, s)?;
-                }
-                Op::ComputeWaitsHost(v, why) => {
-                    WAITS[Engine::Compute as usize][why as usize].fetch_add(1, Relaxed);
-                    q.compute.Wait(fence, v)?;
-                }
-                Op::ComputeWaitsMark(m, why) => {
-                    WAITS[Engine::Compute as usize][why as usize].fetch_add(1, Relaxed);
-                    q.compute.Wait(&q.mark, m)?;
-                }
-                Op::RunSide(range) => {
-                    let (side, _) = side_queue(q);
-                    if compute {
-                        STATS[DIRECT_SENT].fetch_add(range.len() as u64, Relaxed);
-                    }
-                    SENT[1 + SIDE].fetch_add(1, Relaxed);
-                    super::before_send(side);
-                    side.ExecuteCommandLists(&lists[range]);
-                }
-                Op::SignalSide(k) => {
-                    let (side, fence) = side_queue(q);
-                    side.Signal(fence, k)?;
-                }
-                Op::SideWaitsHost(v, why) => {
-                    WAITS[SIDE][why as usize].fetch_add(1, Relaxed);
-                    side_queue(q).0.Wait(fence, v)?;
-                }
-                Op::SideWaitsCompute(s, why) => {
-                    WAITS[SIDE][why as usize].fetch_add(1, Relaxed);
-                    side_queue(q).0.Wait(&q.done, s)?;
-                }
-                Op::SideWaitsMark(m, why) => {
-                    WAITS[SIDE][why as usize].fetch_add(1, Relaxed);
-                    side_queue(q).0.Wait(&q.mark, m)?;
-                }
-                Op::ComputeWaitsSide(k, why) => {
-                    WAITS[Engine::Compute as usize][why as usize].fetch_add(1, Relaxed);
-                    q.compute.Wait(side_queue(q).1, k)?;
-                }
+                None if stamped => call.extend_from_slice(&lists[r.clone()]),
+                None => {}
+            }
+        }
+        let these: &[Option<ID3D12CommandList>] = if stamped { &call[..] } else { &lists[range.start..end] };
+        let hold_it = decision == hold::Decision::Tail && (engine == Engine::Direct || held.holds_compute());
+        if hold_it {
+            let side = if engine == Engine::Direct { hold::Side::Direct } else { hold::Side::Compute };
+            held.push(hold::Item { side, waits: 0, piece: true, what: Held::Run(engine, these.to_vec()) });
+        } else {
+            let queue = match engine {
+                Engine::Direct => main,
+                Engine::Compute => &q.compute,
+            };
+            // SAFETY: the caller's closed lists, each on a queue of its type.
+            unsafe { put_run(queue, these) };
+        }
+        i = last + 1;
+    }
+    // A tail's direct pieces with no wait left to meet go on at once (the
+    // direct queue does not stand on them), and its compute pieces behind
+    // them: only what waits for the compute queue stays held.
+    if decision == hold::Decision::Tail {
+        // SAFETY: a plain query.
+        let completed = unsafe { q.done.GetCompletedValue() };
+        let (out, _) = held.slot_in(completed);
+        for item in out {
+            // SAFETY: under `ORDER`, in the held order.
+            unsafe { put_held(q, fence, given, item)? };
+        }
+    }
+    if timed {
+        cost(C_ALL, began);
+    }
+    Ok(())
+}
+
+/// Puts `lists` on `queue` in one call (timed with `=1`).
+///
+/// # Safety
+/// Closed lists of the queue's type.
+unsafe fn put_run(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
+    // Every send through a queue runs the pre-send work first (#190).
+    super::before_send(queue);
+    let began = std::time::Instant::now();
+    // SAFETY: as the caller says.
+    unsafe { queue.ExecuteCommandLists(lists) };
+    if beside_run() {
+        let ns = began.elapsed().as_nanos() as u64;
+        COST[C_EXEC].fetch_add(ns, Relaxed);
+        COST[C_EXECS].fetch_add(1, Relaxed);
+        COST[C_EXEC_MOST].fetch_max(ns, Relaxed);
+    }
+}
+
+/// Puts an op of the plan on its queue (`lists`: the submission's, for a
+/// side queue's run); `given` follows what was put there.
+///
+/// # Safety
+/// As [`send`]: `fence` the host fence; each wait for a value signalled
+/// before it.
+unsafe fn put_op(
+    q: &Queues,
+    main: &ID3D12CommandQueue,
+    fence: &ID3D12Fence,
+    lists: &[Option<ID3D12CommandList>],
+    op: &Op,
+    given: &mut Given,
+) -> windows::core::Result<()> {
+    let began = std::time::Instant::now();
+    // SAFETY: as the caller says.
+    unsafe {
+        match *op {
+            Op::Run(ref range, engine) => {
+                put_run(if engine == Engine::Direct { main } else { &q.compute }, &lists[range.clone()]);
+                return Ok(());
+            }
+            Op::SignalCompute(s) => q.compute.Signal(&q.done, s)?,
+            Op::Mark(m) => main.Signal(&q.mark, m)?,
+            Op::SignalHost(v) => main.Signal(fence, v)?,
+            Op::DirectWaits(s, why) => {
+                WAITS[Engine::Direct as usize][why as usize].fetch_add(1, Relaxed);
+                main.Wait(&q.done, s)?;
+            }
+            Op::ComputeWaitsHost(v, why) => {
+                WAITS[Engine::Compute as usize][why as usize].fetch_add(1, Relaxed);
+                q.compute.Wait(fence, v)?;
+            }
+            Op::ComputeWaitsMark(m, why) => {
+                WAITS[Engine::Compute as usize][why as usize].fetch_add(1, Relaxed);
+                q.compute.Wait(&q.mark, m)?;
+            }
+            Op::RunSide(ref range) => {
+                let (side, _) = side_queue(q);
+                // (Only in a submission with compute lists.)
+                STATS[DIRECT_SENT].fetch_add(range.len() as u64, Relaxed);
+                SENT[1 + SIDE].fetch_add(1, Relaxed);
+                put_run(side, &lists[range.clone()]);
+                return Ok(());
+            }
+            Op::SignalSide(k) => {
+                let (side, fence) = side_queue(q);
+                side.Signal(fence, k)?;
+            }
+            Op::SideWaitsHost(v, why) => {
+                WAITS[SIDE][why as usize].fetch_add(1, Relaxed);
+                side_queue(q).0.Wait(fence, v)?;
+            }
+            Op::SideWaitsCompute(s, why) => {
+                WAITS[SIDE][why as usize].fetch_add(1, Relaxed);
+                side_queue(q).0.Wait(&q.done, s)?;
+            }
+            Op::SideWaitsMark(m, why) => {
+                WAITS[SIDE][why as usize].fetch_add(1, Relaxed);
+                side_queue(q).0.Wait(&q.mark, m)?;
+            }
+            Op::ComputeWaitsSide(k, why) => {
+                WAITS[Engine::Compute as usize][why as usize].fetch_add(1, Relaxed);
+                q.compute.Wait(side_queue(q).1, k)?;
             }
         }
     }
+    given.saw(op);
+    if beside_run() {
+        let (ns, n) = if op.waits() { (C_WAIT, C_WAITS) } else { (C_SIGNAL, C_SIGNALS) };
+        cost(ns, began);
+        COST[n].fetch_add(1, Relaxed);
+    }
     Ok(())
+}
+
+/// Puts a held item on its queue, in its place among what was held.
+///
+/// # Safety
+/// Under [`ORDER`], in the held order; `fence` the host fence.
+unsafe fn put_held(q: &Queues, fence: &ID3D12Fence, given: &mut Given, held: Held) -> windows::core::Result<()> {
+    // SAFETY: as the caller says; the lists were closed when held, and are
+    // not reset before their flight lands, which is after this.
+    unsafe {
+        match held {
+            Held::Run(engine, lists) => {
+                put_run(if engine == Engine::Direct { &q.main_queue } else { &q.compute }, &lists);
+                Ok(())
+            }
+            Held::Op(op) => put_op(q, &q.main_queue, fence, &[], &op, given),
+            Held::Signal(other, value) => q.main_queue.Signal(&other, value),
+        }
+    }
+}
+
+/// `DARNER_FRAME_BESIDE=2`: everything held goes on the queues, in order,
+/// for `reason`; the tail ends.
+///
+/// # Safety
+/// Under [`ORDER`].
+unsafe fn flush_held(q: &Queues, state: &mut State, reason: hold::Reason) {
+    if !state.hold.active() {
+        return;
+    }
+    let (items, pieces, held) = state.hold.drain(std::time::Instant::now());
+    hold::HELD.store(false, Relaxed);
+    hold::disarmed();
+    hold::released(reason);
+    hold::count(hold::H_HELD, pieces);
+    hold::count(hold::H_ENDED, 1);
+    hold::count(hold::H_HELD_US, held.map_or(0, |d| d.as_micros() as u64));
+    let Some(fence) = state.fence.clone() else {
+        super::fail(format_args!("DARNER_FRAME_BESIDE=2: a tail was held before the host fence was known"));
+    };
+    for item in items {
+        // SAFETY: as the caller says.
+        if let Err(e) = unsafe { put_held(q, &fence, &mut state.given, item) } {
+            super::fail(format_args!("DARNER_FRAME_BESIDE=2: a held piece could not be put on its queue ({e})"));
+        }
+    }
+}
+
+/// `DARNER_FRAME_BESIDE=2`: what is held goes on the queues now, for
+/// `reason` (nothing held: nothing to do). Left to the hold's timer on a
+/// thread that holds [`ORDER`] already.
+pub(crate) fn release(reason: hold::Reason) {
+    if !hold::HELD.load(Relaxed) || ORDERED_HERE.get() {
+        return;
+    }
+    let Some(q) = queues() else {
+        return;
+    };
+    let _order = OrderGuard::lock();
+    let mut state = q.state.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: under `ORDER`.
+    unsafe { flush_held(q, &mut state, reason) };
+}
+
+/// Whether the thread is the one that lands flights: it waits for every
+/// flight in turn and holds nobody up (a held flight lands later; the
+/// timeout lets it go), so its waits release nothing.
+fn lands_flights() -> bool {
+    std::thread::current().name() == Some("darner-relay")
+}
+
+/// `DARNER_FRAME_BESIDE=2`: a thread is about to wait on the CPU for the
+/// host fence to reach `value`: what is held goes first if that value is
+/// not on the queue yet (reason b).
+pub(crate) fn release_for_value(value: u64) {
+    if !hold::HELD.load(Relaxed) || ORDERED_HERE.get() || lands_flights() {
+        return;
+    }
+    let Some(q) = queues() else {
+        return;
+    };
+    let _order = OrderGuard::lock();
+    let mut state = q.state.lock().unwrap_or_else(|e| e.into_inner());
+    if value > state.given.host {
+        // SAFETY: under `ORDER`.
+        unsafe { flush_held(q, &mut state, hold::Reason::Waiter) };
+    }
+}
+
+/// `DARNER_FRAME_BESIDE=2`: a thread is about to wait on the CPU for
+/// something the held tail may hold back (flights landed, a title fence):
+/// what is held goes first (reason b).
+pub(crate) fn release_waiter() {
+    if !lands_flights() {
+        release(hold::Reason::Waiter);
+    }
+}
+
+/// The hold's timer ([`hold`]): what was asked of it from a title thread,
+/// or the tail held too long (reason c).
+pub(super) fn release_due() {
+    let Some(q) = queues() else {
+        return;
+    };
+    let _order = OrderGuard::lock();
+    let mut state = q.state.lock().unwrap_or_else(|e| e.into_inner());
+    let reason = match hold::take_request() {
+        Some(reason) => reason,
+        None if state.hold.expired(std::time::Instant::now(), hold::hold_ms()) => hold::Reason::Timeout,
+        None => {
+            // (Still held and not due: the timer is set again, never left off.)
+            if let Some(since) = state.hold.since() {
+                hold::armed(since);
+            }
+            return;
+        }
+    };
+    // SAFETY: under `ORDER`.
+    unsafe { flush_held(q, &mut state, reason) };
+}
+
+/// A signal of a fence of the layer's own on the direct queue (`fence` at
+/// `value`, the present's on a queue of its own): with a tail held it is
+/// held behind it, in its place.
+pub(crate) fn signal_direct(main: &ID3D12CommandQueue, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+    if hold::HELD.load(Relaxed)
+        && let Some(q) = queues()
+        && q.main == main.as_raw() as usize
+    {
+        let _order = (!ORDERED_HERE.get()).then(OrderGuard::lock);
+        let mut state = q.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.hold.active() {
+            state.hold.push(hold::Item { side: hold::Side::Direct, waits: 0, piece: false, what: Held::Signal(fence.clone(), value) });
+            return Ok(());
+        }
+    }
+    // SAFETY: the caller's live queue and fence.
+    unsafe { main.Signal(fence, value) }
 }
 
 /// The highest prefix [`completed_value`] has said with `=1` (the stamps'
@@ -2825,6 +3347,7 @@ pub(crate) fn wait_compute(value: u64, event: HANDLE) {
     let Some(q) = queues() else {
         return;
     };
+    release_for_value(value);
     beside::cpu_waited(value);
     let seq = q.state.lock().unwrap_or_else(|e| e.into_inner()).plan.seq_at(value);
     if seq == 0 {

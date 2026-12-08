@@ -8930,6 +8930,8 @@ fn fence_short(context: &str, completed: u64, target: u64) -> String {
 unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, context: &str) {
     // (`DARNER_FRAME_BESIDE=check`: when the CPU began to wait.)
     q2::beside::cpu_wait_begins();
+    // (`DARNER_FRAME_BESIDE=2`: never on a held piece.)
+    q2::release_for_value(target);
     // SAFETY: the caller's fence and event, alive for the whole wait.
     if let Err(e) = unsafe { fence.SetEventOnCompletion(target, event) } {
         fail(format_args!(
@@ -9064,6 +9066,8 @@ fn late_threads() {
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
 fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+    // (`DARNER_FRAME_BESIDE=2`: never on a held piece.)
+    q2::release_waiter();
     let mut line = line();
     if done(&line) {
         return;
@@ -9302,6 +9306,8 @@ mod beside {
 /// memory it waits for (`blamed`). The sender's wait has its own count
 /// ([`SEND_STATS`]).
 fn sender_wait(done: impl Fn(&Line) -> bool) {
+    // (`DARNER_FRAME_BESIDE=2`: never on a held piece.)
+    q2::release_waiter();
     let mut line = line();
     if done(&line) {
         return;
@@ -12717,6 +12723,8 @@ impl Host {
         if !late() {
             return;
         }
+        // (`DARNER_FRAME_BESIDE=2`: never on a held piece.)
+        q2::release_waiter();
         if watch_pipe::epoch_on() {
             watch_pipe::bump_settle_gen();
         }
@@ -13919,6 +13927,8 @@ impl Host {
             let ask =
                 q2::Ask::new(this_submission, compute_queue::Ask::new(two_queues::title(), kept(), runs), touches, q2_leads, q2_uploads);
             let ask = if frame_beside { ask.with_beside(q2::beside::facts(runs, beside_view)) } else { ask };
+            // `DARNER_FRAME_BESIDE=2`: its frame and title lists, for the hold.
+            let ask = ask.with_hold(q2::hold::facts(runs));
             // `DARNER_STRETCH_QUEUE`: what each run is to the stretches (S4);
             // `DARNER_FRAME_BESIDE=check`: always.
             if (q2::stretches() && runs.iter().any(|run| run.stretch.is_stretch())) || frame_beside {
@@ -21176,6 +21186,8 @@ mod present_aside {
         if pace_asked() != 0 && let Some(c) = &job.copy {
             // The card has drawn the frame when this returns (no handle: the call waits), so
             // that the pace counts from when it is there and the present does not wait for it.
+            // (`DARNER_FRAME_BESIDE=2`: not on a held signal.)
+            super::q2::release_waiter();
             // SAFETY: a fence of ours.
             let _ = unsafe { c.drawn.SetEventOnCompletion(c.at, HANDLE::default()) };
         }
@@ -21336,8 +21348,9 @@ mod present_aside {
         /// copied to `chain`'s back buffer and presented, by the thread.
         pub(super) fn hand(&mut self, main: &ID3D12CommandQueue, chain: &IDXGISwapChain3, from: &ID3D12Resource, tearing: bool, frame: u64) {
             self.at += 1;
-            // SAFETY: a fence of ours, after the frame's lists on the main queue.
-            let _ = unsafe { main.Signal(&self.drawn, self.at) };
+            // A fence of ours, after the frame's lists on the main queue (held
+            // behind a held tail, `q2::hold`).
+            let _ = super::q2::signal_direct(main, &self.drawn, self.at);
             hand_job(Job {
                 chain: chain.clone(),
                 tearing,
@@ -21524,6 +21537,10 @@ impl Presenter {
         own: Option<(&ID3D12CommandQueue, &ID3D12Resource)>,
     ) {
         let mut showing = crate::timeline::span("the host's Present call");
+        // `DARNER_FRAME_BESIDE=2`: the frame ends; a present on the direct
+        // queue lets the held tail go first (one on a queue of its own waits
+        // for a signal the hold keeps in its place).
+        q2::hold::presenting(self.own.is_some() && own.is_some());
         let called = crate::streamline::present_called(&presenting);
         // With frame generation: the call is the sender's, in this present's
         // place among what is published ([`present_sent`]); what follows it

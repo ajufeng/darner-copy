@@ -1122,6 +1122,9 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's queue Signal");
+    // (`DARNER_FRAME_BESIDE=2`: a call the title sees; what is held goes.)
+    #[cfg(windows)]
+    crate::host::q2::hold::title_queue_call(false);
     #[cfg(windows)]
     if behind::on() && !this.is_null() {
         behind::signal(this, fence, value);
@@ -1164,6 +1167,11 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     #[cfg(windows)]
     if !this.is_null() {
         let now = crate::fence::completed(fence);
+        // (`DARNER_FRAME_BESIDE=2`: the title's queue waits for a value not
+        // reached; what is held goes.)
+        if now < value {
+            crate::host::q2::hold::title_queue_call(true);
+        }
         // Whether the title uses this at all (the first calls).
         {
             static CALLS: AtomicU64 = AtomicU64::new(0);
