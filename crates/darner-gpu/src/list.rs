@@ -2796,6 +2796,8 @@ extern "system" fn clear_rtv(
         let Some(record) = crate::descriptor::rtv_record(handle) else {
             return clear_lost(1, handle, std::ptr::null());
         };
+        // (`DARNER_FRAME_TWINS=phase`: a target's lookup.)
+        let _target = crate::twins::wanted(crate::twins::RENDER_TARGET);
         let (Some(texture), Some(host)) = (
             crate::resource::host_resource_in(record.resource, list),
             crate::host::host(),
@@ -2866,6 +2868,8 @@ extern "system" fn clear_dsv(
         let Some(record) = crate::descriptor::dsv_record(handle) else {
             return clear_lost(4, handle, std::ptr::null());
         };
+        // (`DARNER_FRAME_TWINS=phase`: a target's lookup.)
+        let _target = crate::twins::wanted(crate::twins::DEPTH_WRITE);
         let (Some(texture), Some(host)) = (
             crate::resource::host_resource_in(record.resource, list),
             crate::host::host(),

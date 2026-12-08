@@ -3710,7 +3710,12 @@ impl State {
                 );
                 continue;
             };
-            let Some(texture) = crate::resource::host_resource_in(record.resource, list) else {
+            // (`DARNER_FRAME_TWINS=phase`: a target's lookup.)
+            let found = {
+                let _target = crate::twins::wanted(crate::twins::RENDER_TARGET);
+                crate::resource::host_resource_in(record.resource, list)
+            };
+            let Some(texture) = found else {
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
@@ -3735,7 +3740,10 @@ impl State {
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
-            let texture = crate::resource::host_resource_in(record.resource, list)?;
+            let texture = {
+                let _target = crate::twins::wanted(crate::twins::DEPTH_WRITE);
+                crate::resource::host_resource_in(record.resource, list)?
+            };
             let desc = record.depth_desc();
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, desc.as_ref());

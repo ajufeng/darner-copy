@@ -1424,8 +1424,7 @@ impl Pair {
         GENERATION.fetch_add(1, Relaxed);
     }
 
-    /// [`Pair::b_in`] with no frame told (tests).
-    #[cfg(test)]
+    /// [`Pair::b_in`] with no frame told (`=phase`: made with the pair).
     fn b_for(&self, make: impl FnOnce() -> Option<Arc<HostTexture>>) -> Option<Arc<HostTexture>> {
         self.b_in(u64::MAX, make)
     }
@@ -1626,11 +1625,13 @@ fn stable_split(splits: &VecDeque<u16>) -> Option<u16> {
 /// `=phase`: whether the lookup made now is for a target: a render target,
 /// or a depth target to write or to read as one ([`wanted`]).
 fn as_target() -> bool {
-    const RENDER_TARGET: u32 = 0x4;
-    const DEPTH_WRITE: u32 = 0x10;
-    const DEPTH_READ: u32 = 0x20;
     WANTED.get() & (RENDER_TARGET | DEPTH_WRITE | DEPTH_READ) != 0
 }
+
+/// The host states a target lookup is told by ([`wanted`]).
+pub(crate) const RENDER_TARGET: u32 = 0x4;
+pub(crate) const DEPTH_WRITE: u32 = 0x10;
+const DEPTH_READ: u32 = 0x20;
 
 /// The stable split ([`phase_split`]): the title list, `u32::MAX` none.
 static PHASE_SPLIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
@@ -1661,7 +1662,9 @@ pub(crate) fn phase_clean(list: &crate::host::HostList) -> bool {
 /// split and of them those given B, textures taken out of use, lists before
 /// the split found clean ([`phase_clean`]).
 static PH: [AtomicU64; PH_N] = [const { AtomicU64::new(0) }; PH_N];
-const PH_N: usize = 14;
+const PH_N: usize = 15;
+/// Target lookups of twinned textures by lists after the split.
+const PH_POST_TARGETS: usize = 14;
 const PH_SWITCH: usize = 0;
 const PH_SWITCH_BYTES: usize = 1;
 const PH_A_TO_B: usize = 2;
@@ -1871,6 +1874,7 @@ fn phase_landed(chosen: &HashMap<usize, Chosen>, frame: u64, place: Place) -> bo
         let Some(pair) = &c.pair else { continue };
         match place {
             Place::After => {
+                PH[PH_POST_TARGETS].fetch_add(u64::from(c.target), Relaxed);
                 if c.q == 1 {
                     pair.stop(frame);
                 }
@@ -2548,6 +2552,11 @@ impl Sim {
         crate::descriptor::twinned_made(&raws);
         for pair in made_now {
             pair.activate();
+            // (`=phase`: B made now, not at the first target lookup inside a
+            // list's translation.)
+            if phase() {
+                let _ = pair.b_for(|| crate::resource::twin_b(pair.key as crate::object::This, &pair.a));
+            }
         }
     }
 
@@ -2882,12 +2891,15 @@ impl Summary {
                 (
                     "phase",
                     format!(
-                        "split {}; recordings x textures given B {:.1}/frame; target uses before the split given B {:.1} % of {:.1}/frame; \
+                        "split {}; recordings x textures given B {:.1}/frame; target uses (first lookups) before the split {:.1}, after it {:.1}/frame; \
+                         target uses before the split given B {:.1} % of {:.1}/frame; \
                          B->A read carries before the split {:.1}/frame {:.1} MB; A->B carries {:.1}/frame {:.1} MB; \
                          switch-over copies {:.1}/frame {:.1} MB; textures taken out of use {}; \
                          lists clean {:.1} of {:.1} before the split ({:.1} after it)/frame; frames without a stable split {}; ",
                         p.split.map_or_else(|| "not stable".to_owned(), |s| format!("at title list {s}")),
                         per(ph[PH_GIVEN_B]),
+                        per(ph[PH_PRE_TARGETS]),
+                        per(ph[PH_POST_TARGETS]),
                         ph[PH_PRE_TARGETS_B] as f64 * 100.0 / ph[PH_PRE_TARGETS].max(1) as f64,
                         per(ph[PH_PRE_TARGETS]),
                         per(ph[PH_READ_CARRY]),
@@ -4130,6 +4142,35 @@ void main() {
         release(this);
     }
 
+    /// `=phase`: the host resource a title list resolves for a target (as
+    /// `crate::draw::State::set_targets` and the clears do, told
+    /// [`wanted`]) is B of a twinned texture; a lookup told nothing is A.
+    #[test]
+    fn a_target_bind_resolves_b() {
+        let Some(host) = crate::host::host() else { return };
+        let Some(this) = target() else { return };
+        let Some((pair, b)) = title_pair(this) else {
+            release(this);
+            return;
+        };
+        TEST_PHASE.set(true);
+        TEST_COPIES.set(true);
+        let (bound, read) = (title_list(host, 0), title_list(host, 0));
+        let as_target = {
+            let _t = wanted(RENDER_TARGET);
+            crate::resource::host_resource_in(this, &bound).map(raw)
+        };
+        assert_eq!(as_target, Some(raw(&b.texture)), "a target bind: B");
+        assert_eq!(crate::resource::host_resource_in(this, &read).map(raw), Some(raw(&pair.a.texture)), "a lookup told nothing: A");
+        TEST_PHASE.set(false);
+        TEST_COPIES.set(false);
+        bound.close();
+        read.close();
+        crate::resource::unpair(this as usize, &pair);
+        drop((bound, read, pair, b));
+        release(this);
+    }
+
     /// `=phase`: a list after the split that used B of a texture takes it out
     /// of use; one before it counts its target lookups and whether it
     /// touched A.
@@ -4197,7 +4238,8 @@ void main() {
         assert!(!text.contains("parity"), "{text}");
         assert!(
             text.contains(
-                "split at title list 133; recordings x textures given B 70.0/frame; target uses before the split given B 90.0 % of 40.0/frame; \
+                "split at title list 133; recordings x textures given B 70.0/frame; target uses (first lookups) before the split 40.0, after it 0.0/frame; \
+                 target uses before the split given B 90.0 % of 40.0/frame; \
                  B->A read carries before the split 2.5/frame 25.0 MB; A->B carries 0.0/frame 0.0 MB; \
                  switch-over copies 9.0/frame 90.0 MB; textures taken out of use 2; \
                  lists clean 100.0 of 134.0 before the split (89.0 after it)/frame; frames without a stable split 0; "
