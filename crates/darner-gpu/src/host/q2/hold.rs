@@ -219,6 +219,7 @@ pub(crate) fn presenting(own_queue: bool) {
         return;
     }
     FRAME.fetch_add(1, Relaxed);
+    split_presented();
     if !own_queue {
         super::release(Reason::Visible);
     }
@@ -229,9 +230,11 @@ pub(crate) fn presenting(own_queue: bool) {
 /// Why everything held was sent.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Reason {
-    /// (a) A call the title or the screen sees on the direct queue (the
-    /// present on it, a title queue's signal).
+    /// (a) A present on the direct queue (not on a queue of its own).
     Visible = 0,
+    /// (a) A title queue's signal set on the CPU at once (one set behind a
+    /// flight lands in flight order, after what is held: kept, not released).
+    SignalNow,
     /// (b) A thread waits on the CPU for what may be held.
     Waiter,
     /// (c) Held [`hold_ms`].
@@ -247,8 +250,9 @@ pub(crate) enum Reason {
     /// `DARNER_FRAME_BESIDE_SERIAL=1`: N+1's first submission.
     Serial,
 }
-pub(crate) const REASONS: usize = 7;
-const REASON_NAMES: [&str; REASONS] = ["(a) visible", "(b) waiter", "(c) timeout", "(d) drain", "(e) depends", "split", "serial"];
+pub(crate) const REASONS: usize = 8;
+const REASON_NAMES: [&str; REASONS] =
+    ["(a) present on the direct queue", "(a) title signal set at once", "(b) waiter", "(c) timeout", "(d) drain", "(e) depends", "split", "serial"];
 
 /// The queue a held item goes to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -412,7 +416,9 @@ impl<T> Hold<T> {
 /// ahead, held direct pieces slotted in early, of those sent ahead the ones
 /// that waited on the card for the tail's compute, tails ended and their
 /// microseconds held, then releases by [`Reason`].
-static STATS: [AtomicU64; 7 + REASONS] = [const { AtomicU64::new(0) }; 7 + REASONS];
+static STATS: [AtomicU64; 8 + REASONS] = [const { AtomicU64::new(0) }; 8 + REASONS];
+/// Title signals kept in order behind a held tail ([`title_signal_kept`]).
+pub(crate) const H_SIGNALS_KEPT: usize = 7 + REASONS;
 pub(crate) const H_TAILS: usize = 0;
 pub(crate) const H_HELD: usize = 1;
 pub(crate) const H_AHEAD: usize = 2;
@@ -438,12 +444,14 @@ pub(crate) fn line(frames: u64) {
     let take = |i: usize| STATS[i].swap(0, Relaxed);
     let [tails, held, ahead, slotted, waited, ended, held_us] = [0, 1, 2, 3, 4, 5, 6].map(take);
     let reasons: Vec<String> = (0..REASONS).map(|r| format!("{} {:.2}", REASON_NAMES[r], take(7 + r) as f64 / f)).collect();
+    let kept = take(H_SIGNALS_KEPT) as f64 / f;
     tracing::info!(
-        "DARNER_FRAME_BESIDE=2, a frame over {frames}: tails held {:.2} (split {}), held direct pieces {:.1}, N+1 submissions \
-         sent ahead {:.1} (of them waited on the card for the tail's compute {:.1}), held pieces slotted in early {:.1}; releases \
-         {}; mean hold {:.2} ms",
+        "DARNER_FRAME_BESIDE=2, a frame over {frames}: tails held {:.2} (split {}, held on {}), held direct pieces {:.1}, N+1 \
+         submissions sent ahead {:.1} (of them waited on the card for the tail's compute {:.1}), held pieces slotted in early \
+         {:.1}; title signals kept in order behind a held tail {kept:.1}; releases {}; mean hold {:.2} ms",
         tails as f64 / f,
         split().map_or("not learned".to_owned(), |s| s.to_string()),
+        held_split().map_or("none yet".to_owned(), |s| s.to_string()),
         held as f64 / f,
         ahead as f64 / f,
         waited as f64 / f,
@@ -505,19 +513,47 @@ pub(crate) fn request(reason: Reason) {
 /// What [`request`] asked for, taken.
 pub(crate) fn take_request() -> Option<Reason> {
     const ALL: [Reason; REASONS] =
-        [Reason::Visible, Reason::Waiter, Reason::Timeout, Reason::Drain, Reason::Depends, Reason::Split, Reason::Serial];
+        [Reason::Visible, Reason::SignalNow, Reason::Waiter, Reason::Timeout, Reason::Drain, Reason::Depends, Reason::Split, Reason::Serial];
     match REQUESTED.swap(0, Relaxed) {
         0 => None,
         n => ALL.get(usize::from(n) - 1).copied(),
     }
 }
 
-/// A title queue's signal (reason a) or its wait for a fence value not
-/// reached (reason b), on a title thread: what is held goes, by the timer.
+/// A title queue's wait for a fence value not reached (reason b), on a
+/// title thread: what is held goes, by the timer.
 pub(crate) fn title_queue_call(wait: bool) {
     if on() {
-        request(if wait { Reason::Waiter } else { Reason::Visible });
+        request(if wait { Reason::Waiter } else { Reason::SignalNow });
     }
+}
+
+/// A title queue's signal while a tail is held, set behind a flight or held
+/// by its queue: it lands in flight order, after the held pieces (never
+/// earlier than on one queue), so nothing is released; counted.
+pub(crate) fn title_signal_kept() {
+    if on() && HELD.load(Relaxed) {
+        count(H_SIGNALS_KEPT, 1);
+    }
+}
+
+/// Presents in a row that saw the same split ([`held_split`]).
+static SPLIT_SEEN: Mutex<(Option<u16>, u32)> = Mutex::new((None, 0));
+/// Presents the split must stay the same before a tail is held on it.
+const SPLIT_HELD_AFTER: u32 = 32;
+
+/// The split a tail is held on: [`split`], once it has been the same at
+/// the last [`SPLIT_HELD_AFTER`] presents (run `full-1` began on a split of
+/// 3 in the loading screens).
+pub(crate) fn held_split() -> Option<u16> {
+    let seen = SPLIT_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.0.filter(|_| seen.1 >= SPLIT_HELD_AFTER)
+}
+
+fn split_presented() {
+    let now = split();
+    let mut seen = SPLIT_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    *seen = if seen.0 == now && now.is_some() { (now, seen.1.saturating_add(1)) } else { (now, 0) };
 }
 
 /// `darner-hold`: sleeps until the deadline, then lets go what is held if it

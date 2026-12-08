@@ -1122,25 +1122,30 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's queue Signal");
-    // (`DARNER_FRAME_BESIDE=2`: a call the title sees; what is held goes.)
-    #[cfg(windows)]
-    crate::host::q2::hold::title_queue_call(false);
     #[cfg(windows)]
     if behind::on() && !this.is_null() {
         behind::signal(this, fence, value);
+        crate::host::q2::hold::title_signal_kept();
         return S_OK;
     }
     // A queue that waits signals after what it holds.
     #[cfg(windows)]
     if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
+        crate::host::q2::hold::title_signal_kept();
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
-    // fence is set when they are settled.
+    // fence is set when they are settled. (`DARNER_FRAME_BESIDE=2`: they
+    // land in flight order, so the value is set after what is held.)
     #[cfg(windows)]
     if crate::host::late_signal(fence, value) {
+        crate::host::q2::hold::title_signal_kept();
         return S_OK;
     }
+    // (`DARNER_FRAME_BESIDE=2`: set at once, it would pass what is held: that
+    // goes first, reason a.)
+    #[cfg(windows)]
+    crate::host::q2::hold::title_queue_call(false);
     let _ = this;
     crate::fence::signal(fence, value)
 }

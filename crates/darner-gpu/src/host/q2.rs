@@ -2844,7 +2844,7 @@ unsafe fn send_overlap(
             facts: ask.and_then(|a| a.hold),
             direct_only: calls.iter().all(|c| c.1 == Engine::Direct) && side.iter().all(|s| !s),
         };
-        let split = hold::split();
+        let split = hold::held_split();
         decision = state.hold.decide(incoming, split, hold::serial());
         while let hold::Decision::Release(reason) = decision {
             // SAFETY: under `ORDER`.
