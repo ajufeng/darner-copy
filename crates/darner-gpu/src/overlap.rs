@@ -58,7 +58,14 @@
 //! longest run of compute-only lists by card time, or
 //! `DARNER_OVERLAP_CENSUS_C=<from>-<to>`) and how much of its card time no
 //! early list of N+1 depends on, the largest buffer conflicts, and the CPU's
-//! lead. Off, every hook returns at its first test.
+//! lead. Then, to say how much of frame N could run beside N+1's first
+//! lists and what stops it: the textures that give the latest dependencies
+//! (by memory, size and format), frame N's timeline, the split summary (for
+//! N+1's lists before K, the latest list of N they depend on by cumulative
+//! cause set, and the card time of N after it), buffer conflicts by
+//! position, and N's lists with memory by address or views picked. A pair
+//! whose frame N has under 80 % of the median list count is partial and
+//! left out. Off, every hook returns at its first test.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -218,6 +225,61 @@ pub(crate) struct Tex {
     /// Every use is the layer's own.
     layer_only: bool,
     uses: u32,
+    /// The program bound at its first use and at its first write
+    /// (`u16::MAX`: none; a target is set before the draw's pipeline, so
+    /// its program may be the draw's before).
+    prog: u16,
+    write_prog: u16,
+    id: Ident,
+}
+
+/// What names a texture in the report: its memory (the title's; for the
+/// layer's own, the host copy's key), size and format (DXGI's numbering).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub(crate) struct Ident {
+    at: u64,
+    width: u32,
+    height: u32,
+    format: u32,
+    layer: bool,
+}
+
+impl Ident {
+    /// Title texture `resource`'s.
+    fn of(resource: crate::object::This) -> Ident {
+        match crate::resource::texture_memory(resource) {
+            Some((at, desc)) => {
+                let (_, width, height, _, _, format) = desc.shape();
+                Ident { at: at as u64, width: width as u32, height, format, layer: false }
+            }
+            None => Ident { at: resource as u64, ..Ident::default() },
+        }
+    }
+
+    /// A texture of the layer's, `key` its host copy.
+    fn layer(key: usize, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> Ident {
+        // SAFETY: a live resource the caller's list holds.
+        let d = unsafe { texture.GetDesc() };
+        Ident { at: key as u64, width: d.Width as u32, height: d.Height, format: d.Format.0 as u32, layer: true }
+    }
+
+    fn text(&self) -> String {
+        format!(
+            "{} {:#x} {}x{} format {}",
+            if self.layer { "layer copy" } else { "at" },
+            self.at,
+            self.width,
+            self.height,
+            self.format
+        )
+    }
+}
+
+/// Kinds of use as text ('-': none).
+fn kinds_text(kinds: u8) -> String {
+    let names = ["target", "depth", "unordered", "read", "copy source", "copy destination"];
+    let v: Vec<&str> = names.iter().enumerate().filter(|(i, _)| kinds >> i & 1 != 0).map(|(_, n)| *n).collect();
+    if v.is_empty() { "-".into() } else { v.join("+") }
 }
 
 /// Host states (D3D12's).
@@ -303,10 +365,18 @@ impl Rec {
         }
     }
 
+    /// [`Rec::texture_as`], unnamed.
+    #[cfg(test)]
+    fn texture(&mut self, key: usize, state: u32, whole: bool, layer: bool) {
+        self.texture_as(key, state, whole, layer, Ident::default);
+    }
+
     /// A use of texture `key` in host state `state`; `whole`: the use
-    /// writes every texel; `layer`: the layer's own.
-    pub(crate) fn texture(&mut self, key: usize, state: u32, whole: bool, layer: bool) {
+    /// writes every texel; `layer`: the layer's own; `id` names it, asked
+    /// at its first use in the list only.
+    fn texture_as(&mut self, key: usize, state: u32, whole: bool, layer: bool, id: impl FnOnce() -> Ident) {
         let (read, write, kinds) = state_use(state);
+        let prog = self.prog;
         match self.textures.get_mut(&key) {
             None => {
                 let first = match (write, whole) {
@@ -314,10 +384,15 @@ impl Rec {
                     (true, false) => First::Write,
                     _ => First::Read,
                 };
-                self.textures.insert(key, Tex { first, read, write, kinds, layer_only: layer, uses: 1 });
+                let write_prog = if write { prog } else { u16::MAX };
+                self.textures
+                    .insert(key, Tex { first, read, write, kinds, layer_only: layer, uses: 1, prog, write_prog, id: id() });
             }
             // (A whole write after other uses is not the first use.)
             Some(t) => {
+                if write && !t.write {
+                    t.write_prog = prog;
+                }
                 t.read |= read;
                 t.write |= write;
                 t.kinds |= kinds;
@@ -405,6 +480,16 @@ impl Rec {
     fn name(&self, prog: u16) -> &str {
         self.progs.get(usize::from(prog)).map_or("(no pipeline)", |p| p)
     }
+
+    /// Its first two programs, and how many more.
+    fn leads(&self) -> String {
+        // (A pipeline's name is its programs in brackets.)
+        let mut s: Vec<String> = self.progs.iter().take(2).map(|p| p.chars().take(56).collect()).collect();
+        if self.progs.len() > 2 {
+            s.push(format!("+{} more", self.progs.len() - 2));
+        }
+        if s.is_empty() { "-".into() } else { s.join(" ") }
+    }
 }
 
 /// Runs `f` on `list`'s notes of its recording now, made if there are none.
@@ -429,7 +514,7 @@ pub(crate) fn wants(list: &crate::host::HostList) -> bool {
 
 /// A title texture's host copy `key` used in host state `state` by
 /// `list` ([`crate::host::HostList::transition`]).
-pub(crate) fn texture(list: &crate::host::HostList, key: usize, state: u32) {
+pub(crate) fn texture(list: &crate::host::HostList, resource: crate::object::This, key: usize, state: u32) {
     use crate::alias_rt::Via;
     if !wants(list) {
         return;
@@ -441,13 +526,19 @@ pub(crate) fn texture(list: &crate::host::HostList, key: usize, state: u32) {
         return;
     }
     let whole = crate::alias_rt::current_init();
-    with(list, |r| r.texture(key, state, whole, via == Via::Layer));
+    with(list, |r| r.texture_as(key, state, whole, via == Via::Layer, || Ident::of(resource)));
 }
 
-/// A texture of the layer's (`key`: a depth twin, a plane) used in `state`.
-pub(crate) fn layer_texture(list: &crate::host::HostList, key: usize, state: u32) {
+/// A texture of the layer's (`key`: a depth twin, a plane; `texture` its
+/// host resource) used in `state`.
+pub(crate) fn layer_texture(
+    list: &crate::host::HostList,
+    key: usize,
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    state: u32,
+) {
     if wants(list) {
-        with(list, |r| r.texture(key, state, false, true));
+        with(list, |r| r.texture_as(key, state, false, true, || Ident::layer(key, texture)));
     }
 }
 
@@ -723,6 +814,22 @@ const COMBOS: [(&str, &[Cause]); 3] = [
     ("seen", &[Cause::Renamed, Cause::Buffer, Cause::Wait, Cause::LayerTexture]),
 ];
 
+/// The split summary's cause sets, each with the ones before it: (a) the
+/// loose textures and title waits, (b) the renamed textures, (c) buffers,
+/// (d) what is not known, (e) the layer's textures and work (all of it is
+/// the 'renamed' combination of [`COMBOS`]).
+const SETS: usize = 5;
+const SET_CAUSES: [(&str, &[Cause]); SETS] = [
+    ("a loose+waits", &[Cause::Loose, Cause::Wait]),
+    ("b +renamed", &[Cause::Renamed]),
+    ("c +buffers", &[Cause::Buffer]),
+    ("d +unknown", &[Cause::Unknown]),
+    ("e +layer", &[Cause::LayerTexture, Cause::LayerWork]),
+];
+
+/// N+1's first lists the split summary looks at.
+const SPLIT_K: [usize; 5] = [8, 12, 20, 30, 40];
+
 /// A set of frame N's lists by index.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 struct Bits(Vec<u64>);
@@ -853,13 +960,61 @@ struct Conflict {
     next_prog: String,
     n_pos: u32,
     next_pos: u32,
+    /// The lists' first programs ([`Rec::leads`]).
+    n_lead: String,
+    next_lead: String,
+}
+
+/// The texture that gives an early list of N+1 its latest dependency on
+/// frame N, by one texture cause.
+#[derive(Clone, Debug)]
+struct TexDep {
+    next_pos: u32,
+    /// [`Cause::Texture`], [`Cause::Renamed`] or [`Cause::Loose`].
+    cause: usize,
+    id: Ident,
+    n_pos: u32,
+    n_kinds: u8,
+    /// The program of N's use (its write, if it wrote) and N's list's lead.
+    n_use: String,
+    n_lead: String,
+    next_kinds: u8,
+    next_use: String,
+    next_lead: String,
+}
+
+/// A list of frame N, for the timeline and the lists not known.
+#[derive(Clone, Default, Debug)]
+struct Line {
+    pos: u32,
+    queue: u8,
+    us: Option<u64>,
+    draws: u32,
+    dispatches: u32,
+    leads: String,
+    unknown: u8,
+    recorded: bool,
+    work: u8,
 }
 
 /// What one pair showed.
 #[derive(Default, Debug)]
 struct PairResult {
+    /// Frame N.
+    frame: u64,
     /// Lists of frame N.
     n_lists: usize,
+    /// Frame N's lists by position.
+    lines: Vec<Line>,
+    /// Per early list of N+1 and texture cause, the texture of its latest
+    /// dependency.
+    tex: Vec<TexDep>,
+    /// The CPU's lead at each submission ([`lead`]); N+1's first lists
+    /// looked at, and of them those with the layer's work and scratch.
+    leads: Vec<(u64, u64, u64)>,
+    early: u64,
+    work: [u64; 8],
+    scratch: [u64; 4],
     /// Per list of N+1 looked at: its position, its card time, its first
     /// pipeline, draws and dispatches, queue, layer work and scratch; the
     /// latest list of N by cause and by combination, and the latest "seen"
@@ -887,6 +1042,8 @@ struct Row {
     latest: [Option<u32>; CAUSES],
     combos: [Option<u32>; 3],
     in_order: Option<u32>,
+    /// The latest by the split summary's cause sets ([`SET_CAUSES`]).
+    sets: [Option<u32>; SETS],
 }
 
 #[derive(Default, Debug, Clone)]
@@ -925,6 +1082,23 @@ fn analyze(n: &[Listed], next: &[Listed], k: usize, set: Option<(u32, u32)>) -> 
     let prep_next: Vec<Prep> = next.iter().map(Prep::of).collect();
     let mut out = PairResult { n_lists: m, ..Default::default() };
     stats(n, &mut out.stats);
+    out.lines = n
+        .iter()
+        .map(|l| {
+            let mut line = Line { pos: l.pos, queue: l.queue, us: l.us, work: l.work, recorded: l.rec.is_some(), ..Default::default() };
+            match &l.rec {
+                Some(r) => {
+                    line.draws = r.counts[Work::Draw as usize];
+                    line.dispatches = r.counts[Work::Dispatch as usize];
+                    line.leads = r.leads();
+                    line.unknown = r.unknown;
+                }
+                None => line.leads = "-".into(),
+            }
+            line
+        })
+        .collect();
+    let leads = |l: &Listed| l.rec.as_ref().map_or_else(|| "-".to_string(), |r| r.leads());
     // Frame N's uses by texture, and the latest writer of each address.
     let mut by_tex: HashMap<usize, Vec<(usize, Tex)>> = HashMap::new();
     let mut labels_n: HashMap<u64, usize> = HashMap::new();
@@ -955,6 +1129,14 @@ fn analyze(n: &[Listed], next: &[Listed], k: usize, set: Option<(u32, u32)>) -> 
     for (j, l) in next.iter().enumerate().take(k) {
         let p = &prep_next[j];
         let mut deps: [Bits; CAUSES] = std::array::from_fn(|_| Bits::with(m));
+        // The latest (list of N, texture) by texture cause.
+        let mut by_cause: [Option<(usize, usize)>; 3] = [None; 3];
+        let mut later = |c: Cause, i: usize, key: usize| {
+            let b = &mut by_cause[c as usize];
+            if b.is_none_or(|b| i > b.0) {
+                *b = Some((i, key));
+            }
+        };
         if let Some(r) = &l.rec {
             for (&key, t) in &r.textures {
                 let Some(uses) = by_tex.get(&key) else { continue };
@@ -967,6 +1149,7 @@ fn analyze(n: &[Listed], next: &[Listed], k: usize, set: Option<(u32, u32)>) -> 
                         } else {
                             for c in [Cause::Texture, Cause::Renamed, Cause::Loose] {
                                 deps[c as usize].set(i);
+                                later(c, i, key);
                             }
                         }
                     }
@@ -980,14 +1163,34 @@ fn analyze(n: &[Listed], next: &[Listed], k: usize, set: Option<(u32, u32)>) -> 
                             continue;
                         }
                         deps[Cause::Texture as usize].set(i);
+                        later(Cause::Texture, i, key);
                         if first != First::Whole {
                             deps[Cause::Renamed as usize].set(i);
+                            later(Cause::Renamed, i, key);
                         }
                         if first == First::Read {
                             deps[Cause::Loose as usize].set(i);
+                            later(Cause::Loose, i, key);
                         }
                     }
                 }
+            }
+            for (c, found) in by_cause.iter().enumerate() {
+                let Some((i, key)) = *found else { continue };
+                let (Some(t), Some(nr)) = (r.textures.get(&key), n[i].rec.as_ref()) else { continue };
+                let Some(u) = nr.textures.get(&key) else { continue };
+                out.tex.push(TexDep {
+                    next_pos: l.pos,
+                    cause: c,
+                    id: if u.id == Ident::default() { t.id } else { u.id },
+                    n_pos: n[i].pos,
+                    n_kinds: u.kinds,
+                    n_use: nr.name(if u.write { u.write_prog } else { u.prog }).to_string(),
+                    n_lead: nr.leads(),
+                    next_kinds: t.kinds,
+                    next_use: r.name(t.prog).to_string(),
+                    next_lead: r.leads(),
+                });
             }
             for &a in &r.waits {
                 if labels_next.contains(&a) {
@@ -1048,6 +1251,13 @@ fn analyze(n: &[Listed], next: &[Listed], k: usize, set: Option<(u32, u32)>) -> 
             row.combos[ci] = b.last().map(|i| n[i].pos);
             union[ci].or(&b);
         }
+        let mut b = Bits::with(m);
+        for (si, (_, causes)) in SET_CAUSES.iter().enumerate() {
+            for &c in *causes {
+                b.or(&deps[c as usize]);
+            }
+            row.sets[si] = b.last().map(|i| n[i].pos);
+        }
         in_order = in_order.max(row.combos[2]);
         row.in_order = in_order;
         out.rows.push(row);
@@ -1084,6 +1294,8 @@ fn analyze(n: &[Listed], next: &[Listed], k: usize, set: Option<(u32, u32)>) -> 
             next_prog: prep_next[j].program(at, bit_next).to_string(),
             n_pos: n[i].pos,
             next_pos: next[j].pos,
+            n_lead: leads(&n[i]),
+            next_lead: leads(&next[j]),
         });
     }
     out.conflicts.sort_by(|a, b| b.bytes.cmp(&a.bytes));
@@ -1091,7 +1303,9 @@ fn analyze(n: &[Listed], next: &[Listed], k: usize, set: Option<(u32, u32)>) -> 
 }
 
 /// The longest run (by card time) of consecutive lists of `n` that only
-/// dispatch, copy and clear unordered views: (from, to, microseconds).
+/// dispatch, copy and clear unordered views: (from, to, microseconds). A
+/// list not recorded with no card time above [`QUIET_US`] does not end a
+/// run (its time counts if the run goes on past it).
 fn main_stretch(n: &[Listed]) -> Option<(u32, u32, u64)> {
     let compute_only = |l: &Listed| {
         l.rec.as_ref().is_some_and(|r| {
@@ -1102,23 +1316,32 @@ fn main_stretch(n: &[Listed]) -> Option<(u32, u32, u64)> {
     };
     let mut best: Option<(u32, u32, u64)> = None;
     let mut run: Option<(u32, u32, u64)> = None;
+    // (Card time of quiet unrecorded lists since the run's last list.)
+    let mut between = 0;
     for l in n {
         if compute_only(l) {
             let us = l.us.unwrap_or(0);
             run = Some(match run {
-                Some((a, _, sum)) => (a, l.pos, sum + us),
+                Some((a, _, sum)) => (a, l.pos, sum + between + us),
                 None => (l.pos, l.pos, us),
             });
+            between = 0;
             let r = run.unwrap_or_default();
             if best.is_none_or(|b| (r.2, r.1 - r.0) > (b.2, b.1 - b.0)) {
                 best = Some(r);
             }
+        } else if l.rec.is_none() && l.us.unwrap_or(0) <= QUIET_US {
+            between += l.us.unwrap_or(0);
         } else {
             run = None;
+            between = 0;
         }
     }
     best
 }
+
+/// Card time a list may have and still count as quiet (0.05 ms).
+const QUIET_US: u64 = 50;
 
 fn stats(n: &[Listed], s: &mut Stats) {
     let mut last = 0u8;
@@ -1204,10 +1427,26 @@ struct Agg {
     since: Option<std::time::Instant>,
     first_frame: u64,
     results: Vec<PairResult>,
-    leads: Vec<(u64, u64, u64)>,
-    work: [u64; 8],
-    scratch: [u64; 4],
-    early: u64,
+}
+
+/// Which of `results` count: a pair whose frame N has fewer than 80 % of
+/// the median list count is partial and left out.
+fn whole_pairs(results: &[PairResult]) -> Vec<bool> {
+    let mut v: Vec<i64> = results.iter().map(|r| r.n_lists as i64).collect();
+    let (mid, _) = mid_max(&mut v);
+    results.iter().map(|r| r.n_lists as i64 * 5 >= mid * 4).collect()
+}
+
+/// Of pair `r`, for N+1's lists before position `k` and the split
+/// summary's cause set `set` (with the ones before it): the latest list of
+/// frame N any of them depends on, the card microseconds of N's lists after
+/// it (all of N's if none), and the card microseconds of those N+1 lists.
+fn split(r: &PairResult, k: usize, set: usize) -> (Option<u32>, u64, u64) {
+    let rows = &r.rows[..k.min(r.rows.len())];
+    let p = rows.iter().filter_map(|row| row.sets[set]).max();
+    let tail = r.lines.iter().filter(|l| p.is_none_or(|p| l.pos > p)).map(|l| l.us.unwrap_or(0)).sum();
+    let next = rows.iter().map(|row| row.us.unwrap_or(0)).sum();
+    (p, tail, next)
 }
 
 static AGG: Mutex<Option<Agg>> = Mutex::new(None);
@@ -1215,7 +1454,18 @@ static AGG: Mutex<Option<Agg>> = Mutex::new(None);
 /// Pairs between reports.
 const PAIRS_A_REPORT: usize = 3;
 
-fn add(n: u64, result: PairResult, lead: Vec<(u64, u64, u64)>, next: &[Listed]) {
+fn add(n: u64, mut result: PairResult, lead: Vec<(u64, u64, u64)>, next: &[Listed]) {
+    result.frame = n;
+    result.leads = lead;
+    for l in next.iter().take(first_k()) {
+        result.early += 1;
+        for b in 0..8 {
+            result.work[b] += u64::from(l.work >> b & 1);
+        }
+        for b in 0..4 {
+            result.scratch[b] += u64::from(l.scratch >> b & 1);
+        }
+    }
     let mut agg = AGG.lock().unwrap_or_else(|e| e.into_inner());
     let a = agg.get_or_insert_with(Agg::default);
     if a.results.is_empty() {
@@ -1223,17 +1473,7 @@ fn add(n: u64, result: PairResult, lead: Vec<(u64, u64, u64)>, next: &[Listed]) 
         a.since = Some(std::time::Instant::now());
     }
     a.pairs += 1;
-    for l in next.iter().take(first_k()) {
-        a.early += 1;
-        for b in 0..8 {
-            a.work[b] += u64::from(l.work >> b & 1);
-        }
-        for b in 0..4 {
-            a.scratch[b] += u64::from(l.scratch >> b & 1);
-        }
-    }
     a.results.push(result);
-    a.leads.extend(lead);
     if a.results.len() >= PAIRS_A_REPORT || a.since.is_some_and(|s| s.elapsed().as_secs() >= 20) {
         let taken = std::mem::take(a);
         drop(agg);
@@ -1261,9 +1501,13 @@ fn pos_text((mid, max): (i64, i64)) -> String {
 }
 
 fn report(a: &Agg) {
-    let pairs = a.results.len().max(1) as f64;
+    // (Partial pairs are left out of everything below.)
+    let whole = whole_pairs(&a.results);
+    let used: Vec<&PairResult> = a.results.iter().zip(&whole).filter(|(_, w)| **w).map(|(r, _)| r).collect();
+    let left_out = a.results.len() - used.len();
+    let pairs = used.len().max(1) as f64;
     let mut s = Stats::default();
-    for r in &a.results {
+    for r in &used {
         let t = &r.stats;
         s.card_us += t.card_us;
         s.timed += t.timed;
@@ -1291,7 +1535,7 @@ fn report(a: &Agg) {
             *x += y;
         }
     }
-    let lists: usize = a.results.iter().map(|r| r.n_lists).sum();
+    let lists: usize = used.iter().map(|r| r.n_lists).sum();
     let per = |v: u64| v as f64 / pairs;
     tracing::info!(
         "overlap census: frame N per pair over {} pairs (frames {}..; {} pairs since the start): {:.1} lists, {:.2} card ms \
@@ -1299,8 +1543,8 @@ fn report(a: &Agg) {
          {:.1} islands {:.1} inside lists, {:.1} / {:.1} across list ends; textures {:.0}: {:.0} frame-local (a whole write first), \
          {:.0} written first, {:.0} carried (read first); title memory ranges by view {:.0} (over the cap {:.0}); lists with \
          views picked by index {:.1}, with title memory by address {:.1}; bottom-of-pipe values written {:.1}; lists not \
-         recorded {:.1}",
-        a.results.len(),
+         recorded {:.1}; pairs left out as partial (frame N under 80 % of the median list count) {}",
+        used.len(),
         a.first_frame,
         a.pairs,
         lists as f64 / pairs,
@@ -1325,6 +1569,7 @@ fn report(a: &Agg) {
         per(s.by_address),
         per(s.labels),
         per(s.unrecorded),
+        left_out,
     );
     tracing::info!(
         "overlap census: frame N's textures per pair by use (one texture may count in several): {:.0} render targets, {:.0} \
@@ -1344,9 +1589,9 @@ fn report(a: &Agg) {
         per(s.waits[2]),
     );
     // (a) by position of N+1.
-    let rows = a.results.iter().map(|r| r.rows.len()).max().unwrap_or(0);
+    let rows = used.iter().map(|r| r.rows.len()).max().unwrap_or(0);
     let n_lists = {
-        let mut v: Vec<i64> = a.results.iter().map(|r| r.n_lists as i64).collect();
+        let mut v: Vec<i64> = used.iter().map(|r| r.n_lists as i64).collect();
         mid_max(&mut v)
     };
     tracing::info!(
@@ -1354,10 +1599,10 @@ fn report(a: &Agg) {
          by cause, median/largest over {} pairs ('-': none); 'in order': the latest 'seen' of it and every list before it",
         n_lists.0,
         n_lists.1,
-        a.results.len()
+        used.len()
     );
     for p in 0..rows {
-        let at: Vec<&Row> = a.results.iter().filter_map(|r| r.rows.get(p)).collect();
+        let at: Vec<&Row> = used.iter().filter_map(|r| r.rows.get(p)).collect();
         let col = |f: &dyn Fn(&Row) -> Option<u32>| {
             let mut v: Vec<i64> = at.iter().map(|r| f(r).map_or(-1, i64::from)).collect();
             pos_text(mid_max(&mut v))
@@ -1386,7 +1631,7 @@ fn report(a: &Agg) {
         );
     }
     // (c) frame N's main stretch.
-    for r in &a.results {
+    for r in &used {
         if let Some((from, to, us, set)) = r.stretch {
             tracing::info!(
                 "overlap census: frame N's main compute stretch, lists {from}-{to} ({:.3} ms, {}), free of N+1's first {} lists \
@@ -1405,7 +1650,7 @@ fn report(a: &Agg) {
     }
     // (b) the largest buffer conflicts, by programs.
     let mut by: HashMap<(&str, &str, &str), (u64, u64, (u32, u32), (u32, u32))> = HashMap::new();
-    for r in &a.results {
+    for r in &used {
         for c in &r.conflicts {
             let e = by.entry((c.kind, c.n_prog.as_str(), c.next_prog.as_str())).or_insert((0, 0, (u32::MAX, 0), (u32::MAX, 0)));
             e.0 += c.bytes;
@@ -1431,9 +1676,10 @@ fn report(a: &Agg) {
         );
     }
     // (d) the CPU's lead.
-    let mut ahead: Vec<i64> = a.leads.iter().map(|l| l.0 as i64).collect();
-    let mut queued: Vec<i64> = a.leads.iter().map(|l| l.1 as i64).collect();
-    let unknown: u64 = a.leads.iter().map(|l| l.2).sum();
+    let leads: Vec<(u64, u64, u64)> = used.iter().flat_map(|r| r.leads.iter().copied()).collect();
+    let mut ahead: Vec<i64> = leads.iter().map(|l| l.0 as i64).collect();
+    let mut queued: Vec<i64> = leads.iter().map(|l| l.1 as i64).collect();
+    let unknown: u64 = leads.iter().map(|l| l.2).sum();
     let (ah, qu) = (mid_max(&mut ahead), mid_max(&mut queued));
     tracing::info!(
         "overlap census: CPU lead at the title's submissions of frames N and N+1: {}/{} submissions not landed ahead of it \
@@ -1443,24 +1689,250 @@ fn report(a: &Agg) {
         ah.1,
         qu.0 as f64 / 1e3,
         qu.1 as f64 / 1e3,
-        unknown as f64 / a.leads.len().max(1) as f64,
+        unknown as f64 / leads.len().max(1) as f64,
     );
-    let early = a.early.max(1) as f64;
+    let (mut work, mut scratch, mut early) = ([0u64; 8], [0u64; 4], 0u64);
+    for r in &used {
+        early += r.early;
+        for (x, y) in work.iter_mut().zip(r.work) {
+            *x += y;
+        }
+        for (x, y) in scratch.iter_mut().zip(r.scratch) {
+            *x += y;
+        }
+    }
+    let early = early.max(1) as f64;
     tracing::info!(
         "overlap census: N+1's first {} lists, share in a submission with the layer's work (rule I3): steps on the card {:.2}, \
          copies in the card's memory {:.2}, fills beside {:.2}, blocks on the card {:.2}, uploads {:.2}; using the layer's \
          scratch: indirect budget {:.2}, clamped arguments {:.2}, clamp batches {:.2}, depth twins {:.2}",
         first_k(),
-        a.work[0] as f64 / early,
-        a.work[1] as f64 / early,
-        a.work[2] as f64 / early,
-        a.work[3] as f64 / early,
-        a.work[4] as f64 / early,
-        a.scratch[0] as f64 / early,
-        a.scratch[1] as f64 / early,
-        a.scratch[2] as f64 / early,
-        a.scratch[3] as f64 / early,
+        work[0] as f64 / early,
+        work[1] as f64 / early,
+        work[2] as f64 / early,
+        work[3] as f64 / early,
+        work[4] as f64 / early,
+        scratch[0] as f64 / early,
+        scratch[1] as f64 / early,
+        scratch[2] as f64 / early,
+        scratch[3] as f64 / early,
     );
+    report_more(&used);
+}
+
+/// The title's queue of a list, as text.
+fn queue_text(queue: u8) -> &'static str {
+    match queue {
+        2 => "title compute queue",
+        3 => "title copy queue",
+        _ => "title direct queue",
+    }
+}
+
+/// The median of `v` (0 if empty).
+fn median(v: &mut [u64]) -> u64 {
+    if v.is_empty() {
+        return 0;
+    }
+    v.sort_unstable();
+    v[v.len() / 2]
+}
+
+/// Lines printed of a kind at most (more are counted).
+const LINES_MOST: usize = 40;
+
+/// The report's lines past the first ones: textures named, frame N's
+/// timeline, the split summary, buffer conflicts by position, the lists
+/// not known; over the pairs `used`.
+fn report_more(used: &[&PairResult]) {
+    let pairs = used.len();
+    // Textures: by (texture, N+1's lead, cause).
+    let mut by: HashMap<(Ident, &str, usize), Vec<(u64, &TexDep)>> = HashMap::new();
+    for r in used {
+        for t in &r.tex {
+            by.entry((t.id, t.next_lead.as_str(), t.cause)).or_default().push((r.frame, t));
+        }
+    }
+    let mut lines: Vec<(usize, u32, Vec<(u64, &TexDep)>)> = by
+        .into_values()
+        .map(|v| {
+            let mut pos: Vec<u64> = v.iter().map(|t| u64::from(t.1.n_pos)).collect();
+            let mid = median(&mut pos) as u32;
+            (v[0].1.cause, mid, v)
+        })
+        .collect();
+    // (Loose first, then renamed, then texture; latest first.)
+    lines.sort_by(|x, y| {
+        let order = |c: usize| match c {
+            c if c == Cause::Loose as usize => 0,
+            c if c == Cause::Renamed as usize => 1,
+            _ => 2,
+        };
+        order(x.0).cmp(&order(y.0)).then(y.1.cmp(&x.1))
+    });
+    let count = lines.len();
+    for (i, (cause, mid, v)) in lines.iter().take(LINES_MOST).enumerate() {
+        let mut frames: Vec<u64> = v.iter().map(|t| t.0).collect();
+        frames.sort_unstable();
+        frames.dedup();
+        let last = v[v.len() - 1].1;
+        let (nmin, nmax) = v.iter().fold((u32::MAX, 0), |a, t| (a.0.min(t.1.n_pos), a.1.max(t.1.n_pos)));
+        let (xmin, xmax) = v.iter().fold((u32::MAX, 0), |a, t| (a.0.min(t.1.next_pos), a.1.max(t.1.next_pos)));
+        tracing::info!(
+            "overlap census: texture {} {} of {count}: {}; in {} of {pairs} pairs ({} list pairs); frame N list {mid} \
+             (median; {nmin}-{nmax}) use {} by {} lead {} / N+1 lists {xmin}-{xmax} use {} by {} lead {}",
+            CAUSE_NAMES[*cause],
+            i + 1,
+            last.id.text(),
+            frames.len(),
+            v.len(),
+            kinds_text(last.n_kinds),
+            last.n_use,
+            last.n_lead,
+            kinds_text(last.next_kinds),
+            last.next_use,
+            last.next_lead,
+        );
+    }
+    if count > LINES_MOST {
+        tracing::info!("overlap census: texture lines not shown {}", count - LINES_MOST);
+    }
+    // Frame N's timeline, of the pair with the most lists recorded.
+    if let Some(r) = used.iter().max_by_key(|r| r.lines.iter().filter(|l| l.recorded).count()) {
+        let (mut cum, mut shown) = (0u64, 0usize);
+        for l in &r.lines {
+            let us = l.us.unwrap_or(0);
+            cum += us;
+            if us < QUIET_US && l.draws + l.dispatches == 0 {
+                continue;
+            }
+            shown += 1;
+            let mut flags: Vec<String> = Vec::new();
+            if l.unknown & ADDR_READ != 0 {
+                flags.push("address read".into());
+            }
+            if l.unknown & ADDR_WRITE != 0 {
+                flags.push("address write".into());
+            }
+            if l.unknown & (PICK_READ | PICK_WRITE) != 0 {
+                flags.push("picked views".into());
+            }
+            if !l.recorded {
+                flags.push("not recorded".into());
+            }
+            if l.work != 0 {
+                flags.push(format!("work {:#x}", l.work));
+            }
+            tracing::info!(
+                "overlap census: timeline N list {} ({}): {}, from the start {:.3} ms, {}d/{}c, lead {}, flags {}",
+                l.pos,
+                queue_text(l.queue),
+                l.us.map_or_else(|| "untimed".to_string(), |us| format!("{:.3} ms", us as f64 / 1e3)),
+                cum as f64 / 1e3,
+                l.draws,
+                l.dispatches,
+                l.leads,
+                if flags.is_empty() { "-".to_string() } else { flags.join(",") },
+            );
+        }
+        tracing::info!(
+            "overlap census: timeline total {:.3} card ms in {} lists (frame {}; {} recorded; {} lines shown, the rest under \
+             {:.2} ms with no draw or dispatch)",
+            cum as f64 / 1e3,
+            r.lines.len(),
+            r.frame,
+            r.lines.iter().filter(|l| l.recorded).count(),
+            shown,
+            QUIET_US as f64 / 1e3,
+        );
+    }
+    // The split summary.
+    let mut total: Vec<u64> = used.iter().map(|r| r.lines.iter().map(|l| l.us.unwrap_or(0)).sum()).collect();
+    tracing::info!(
+        "overlap census: split: for N+1's lists before K, per cause set (each with those before it), P = the latest list of \
+         frame N any of them depends on (median/largest over {pairs} pairs; '-': none) and the free tail = card ms of N's \
+         lists after P (median); frame N {:.3} card ms (median); sets: {}",
+        median(&mut total) as f64 / 1e3,
+        SET_CAUSES.iter().map(|s| s.0).collect::<Vec<_>>().join(", "),
+    );
+    let k_most = used.iter().map(|r| r.rows.len()).max().unwrap_or(0);
+    for k in SPLIT_K.into_iter().filter(|&k| k <= k_most) {
+        let mut next: Vec<u64> = used.iter().map(|r| split(r, k, 0).2).collect();
+        let parts: Vec<String> = (0..SETS)
+            .map(|s| {
+                let got: Vec<(Option<u32>, u64, u64)> = used.iter().map(|r| split(r, k, s)).collect();
+                let mut p: Vec<i64> = got.iter().map(|g| g.0.map_or(-1, i64::from)).collect();
+                let mut tail: Vec<u64> = got.iter().map(|g| g.1).collect();
+                format!("{} P {} tail {:.3} ms", SET_CAUSES[s].0, pos_text(mid_max(&mut p)), median(&mut tail) as f64 / 1e3)
+            })
+            .collect();
+        tracing::info!(
+            "overlap census: split K {k} (N+1 lists before it {:.3} card ms, median): {}",
+            median(&mut next) as f64 / 1e3,
+            parts.join("; ")
+        );
+    }
+    // Buffer conflicts by frame N's position, latest first.
+    let mut by: HashMap<(&str, u32, u32, &str, &str), (u64, u64, &Conflict)> = HashMap::new();
+    for r in used {
+        for c in &r.conflicts {
+            let e = by.entry((c.kind, c.n_pos, c.next_pos, c.n_prog.as_str(), c.next_prog.as_str())).or_insert((0, 0, c));
+            e.0 += c.bytes;
+            e.1 += 1;
+        }
+    }
+    let mut top: Vec<_> = by.into_values().collect();
+    top.sort_by(|x, y| y.2.n_pos.cmp(&x.2.n_pos).then(y.0.cmp(&x.0)));
+    let count = top.len();
+    for (i, (bytes, found, c)) in top.into_iter().take(10).enumerate() {
+        tracing::info!(
+            "overlap census: by position {} of {count}: frame N list {} {} (lead {}) / N+1 list {} {} (lead {}): {}, {:.2} MB a \
+             pair, in {found} of {pairs} pairs",
+            i + 1,
+            c.n_pos,
+            c.n_prog,
+            c.n_lead,
+            c.next_pos,
+            c.next_prog,
+            c.next_lead,
+            c.kind,
+            bytes as f64 / pairs.max(1) as f64 / (1 << 20) as f64,
+        );
+    }
+    // Frame N's lists with title memory by address or views picked by index.
+    let mut by: HashMap<(u32, &str, u8), (u64, u64, u64, u64)> = HashMap::new();
+    for r in used {
+        for l in r.lines.iter().filter(|l| l.unknown != 0) {
+            let e = by.entry((l.pos, l.leads.as_str(), l.unknown)).or_default();
+            e.0 += 1;
+            e.1 += l.us.unwrap_or(0);
+            e.2 += u64::from(l.draws);
+            e.3 += u64::from(l.dispatches);
+        }
+    }
+    let mut named: Vec<_> = by.into_iter().collect();
+    named.sort_by(|x, y| x.0.0.cmp(&y.0.0).then(x.0.1.cmp(y.0.1)));
+    let count = named.len();
+    for ((pos, leads, unknown), (found, us, draws, dispatches)) in named.into_iter().take(LINES_MOST) {
+        let rw = |r: u8, w: u8| match (unknown & r != 0, unknown & w != 0) {
+            (true, true) => "read+write",
+            (true, false) => "read",
+            (false, true) => "write",
+            _ => "-",
+        };
+        tracing::info!(
+            "overlap census: by-address N list {pos} {leads} (memory by address {}; views picked {}): {:.3} ms, {:.0}d/{:.0}c, in \
+             {found} of {pairs} pairs",
+            rw(ADDR_READ, ADDR_WRITE),
+            rw(PICK_READ, PICK_WRITE),
+            us as f64 / found as f64 / 1e3,
+            draws as f64 / found as f64,
+            dispatches as f64 / found as f64,
+        );
+    }
+    if count > LINES_MOST {
+        tracing::info!("overlap census: by-address lines not shown {}", count - LINES_MOST);
+    }
 }
 
 #[cfg(test)]
@@ -1661,5 +2133,118 @@ mod tests {
 
     fn crate_kept_steps() -> u8 {
         1
+    }
+
+    fn unrecorded(pos: u32, us: u64) -> Listed {
+        let mut l = Listed::new(None, u32::MAX, Vec::new(), Vec::new(), 0);
+        l.pos = pos;
+        l.us = Some(us);
+        l
+    }
+
+    #[test]
+    fn split_by_cause_sets() {
+        // Frame N: 0 draws; 1 writes label L; 2 writes H; 3 draws into D;
+        // 4 writes buffer Y; 5 writes title memory by address; 6 compute.
+        let mut n0 = rec();
+        n0.work(Work::Draw, Some("g0"));
+        let mut n1 = rec();
+        n1.work(Work::Dispatch, Some("c1"));
+        n1.label(0x77);
+        let mut n2 = rec();
+        n2.work(Work::Dispatch, Some("lighting"));
+        n2.texture(H, UNORDERED, false, false);
+        let mut n3 = rec();
+        n3.work(Work::Draw, Some("post"));
+        n3.texture(D, RENDER_TARGET, false, false);
+        let mut n4 = rec();
+        n4.work(Work::Dispatch, Some("c4"));
+        n4.buffer(0x5000, 0x1000, true);
+        let mut n5 = rec();
+        n5.work(Work::Dispatch, Some("rt"));
+        n5.unknown(ADDR_WRITE);
+        let mut n6 = rec();
+        n6.work(Work::Dispatch, Some("c6"));
+        let n: Vec<Listed> = [n0, n1, n2, n3, n4, n5, n6]
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| listed(i as u32, 100 * (i as u64 + 1), r))
+            .collect();
+        // Frame N+1: 0 reads H (history: loose) and waits for L; 1 draws into
+        // D (written first, not whole: renamed); 2 reads Y; 3 has the
+        // layer's work.
+        let mut x0 = rec();
+        x0.work(Work::Dispatch, Some("a0"));
+        x0.texture(H, SHADER_READS, false, false);
+        x0.wait(0x77);
+        let mut x1 = rec();
+        x1.work(Work::Draw, Some("a1"));
+        x1.texture(D, RENDER_TARGET, false, false);
+        let mut x2 = rec();
+        x2.work(Work::Dispatch, Some("a2"));
+        x2.buffer(0x5800, 0x100, false);
+        let x3 = rec();
+        let mut next: Vec<Listed> = [x0, x1, x2, x3].into_iter().enumerate().map(|(i, r)| listed(i as u32, 10 + i as u64, r)).collect();
+        next[3].work = crate_kept_steps();
+        let r = analyze(&n, &next, 40, None);
+        let tail_after = |p: u64| (p + 1..7).map(|i| 100 * (i + 1)).sum::<u64>();
+        // All four lists: (a) 2, (b) 3, (c) 4, (d) 5 (the by-address
+        // writer against any use), (e) 6 (the layer's work: all of N).
+        let want = [2, 3, 4, 5, 6];
+        for (s, &p) in want.iter().enumerate() {
+            assert_eq!(split(&r, 4, s), (Some(p), tail_after(u64::from(p)), 10 + 11 + 12 + 13), "set {s}");
+        }
+        // Only list 0: the loose and renamed sets stop at H's writer; the
+        // unknown one at the by-address writer; no layer work yet.
+        let want = [2, 2, 2, 5, 5];
+        for (s, &p) in want.iter().enumerate() {
+            assert_eq!(split(&r, 1, s), (Some(p), tail_after(u64::from(p)), 10), "set {s}");
+        }
+        // The textures named: H for list 0 by every texture cause, written
+        // by N's lighting; D for list 1, renamed and texture only.
+        let named: Vec<(u32, usize, u32, &str)> = {
+            let mut v: Vec<_> = r.tex.iter().map(|t| (t.next_pos, t.cause, t.n_pos, t.n_use.as_str())).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(
+            named,
+            vec![(0, 0, 2, "lighting"), (0, 1, 2, "lighting"), (0, 2, 2, "lighting"), (1, 0, 3, "post"), (1, 1, 3, "post")]
+        );
+        assert_eq!(r.tex[0].n_kinds & K_UAV, K_UAV);
+        // The lines: frame N's lists, the by-address one flagged.
+        assert_eq!(r.lines.len(), 7);
+        assert_eq!(r.lines[5].unknown, ADDR_WRITE);
+        assert_eq!(r.lines[2].leads, "lighting");
+        // No dependency at all: all of N is a free tail.
+        let empty = analyze(&n, &[], 40, None);
+        assert_eq!(split(&empty, 8, 4), (None, 2800, 0));
+    }
+
+    #[test]
+    fn partial_pairs_left_out() {
+        let with = |n_lists| PairResult { n_lists, ..Default::default() };
+        assert_eq!(whole_pairs(&[with(211), with(213), with(143)]), vec![true, true, false]);
+        // 80 % of the median is still whole.
+        assert_eq!(whole_pairs(&[with(200), with(200), with(160), with(159)]), vec![true, true, true, false]);
+        assert!(whole_pairs(&[]).is_empty());
+    }
+
+    #[test]
+    fn main_stretch_across_unrecorded_lists() {
+        let compute = |pos, us| {
+            let mut r = rec();
+            r.work(Work::Dispatch, Some("c"));
+            listed(pos, us, r)
+        };
+        let mut draw = rec();
+        draw.work(Work::Draw, Some("g"));
+        // A quiet unrecorded list inside the run does not end it; a busy one
+        // (0.1 ms) does.
+        let n = vec![listed(0, 50, draw), compute(1, 400), unrecorded(2, 10), compute(3, 600), unrecorded(4, 100), compute(5, 50)];
+        assert_eq!(main_stretch(&n), Some((1, 3, 1010)));
+        // Quiet lists after the run's end do not lengthen it.
+        let n = vec![compute(0, 400), unrecorded(1, 10), unrecorded(2, 20)];
+        assert_eq!(main_stretch(&n), Some((0, 0, 400)));
     }
 }

@@ -15454,7 +15454,7 @@ impl HostList {
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let aliased = copy.aliased_rt.is_some().then(|| copy.clone());
         let wanted = self.engine_state(legal_for(copy.flags(), wanted));
-        crate::overlap::texture(self, std::sync::Arc::as_ptr(&copy) as usize, wanted);
+        crate::overlap::texture(self, resource, std::sync::Arc::as_ptr(&copy) as usize, wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let out = match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -15623,7 +15623,7 @@ impl HostList {
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = self.engine_state(legal_for(copy.flags(), wanted));
         self.changed_something();
-        crate::overlap::layer_texture(self, std::sync::Arc::as_ptr(copy) as usize, wanted);
+        crate::overlap::layer_texture(self, std::sync::Arc::as_ptr(copy) as usize, &copy.texture, wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
