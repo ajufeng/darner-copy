@@ -248,10 +248,44 @@ pub(crate) fn cpu_waited(value: u64) {
     if !on() {
         return;
     }
+    // The thread that lands flights waits for every flight in turn
+    // (`super::super`'s `relay_worker`: 1,997 to 2,000 of each 2,000 waits,
+    // run `bes-6`). It holds nobody up: a held flight lands later, that is
+    // all. Its waits release nothing, so they are not counted.
+    if std::thread::current().name() == Some("darner-relay") {
+        WAIT_BEGAN.set(0);
+        return;
+    }
     let began = match WAIT_BEGAN.replace(0) {
         0 => super::pc_now(),
         at => at,
     };
+    // Who waits (run `bes-5`: 5 waits a frame for a value of the held part
+    // end every slice 0.45 ms after the swap point): the callers of the
+    // last 2,000 waits, by count.
+    {
+        static WHO: Mutex<Option<(std::collections::HashMap<String, u64>, u64)>> = Mutex::new(None);
+        let trace = std::backtrace::Backtrace::force_capture().to_string();
+        let ours: Vec<&str> = trace
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.contains("darner_") && !l.contains("beside::") && !l.contains("wait_compute"))
+            .map(|l| l.split_once(": ").map_or(l, |(_, f)| f))
+            .take(5)
+            .collect();
+        let mut who = WHO.lock().unwrap_or_else(|e| e.into_inner());
+        let (by, n) = who.get_or_insert_with(Default::default);
+        *by.entry(ours.join(" <- ")).or_default() += 1;
+        *n += 1;
+        if *n >= 2000 {
+            let mut top: Vec<(String, u64)> = by.drain().collect();
+            top.sort_by(|a, b| b.1.cmp(&a.1));
+            for (callers, count) in top.iter().take(8) {
+                tracing::info!("frame beside (check): CPU waits by caller, of the last 2000: {count} x {callers}");
+            }
+            *n = 0;
+        }
+    }
     let mut waits = CPU_WAITS.lock().unwrap_or_else(|e| e.into_inner());
     if waits.len() < WAITS_KEPT {
         waits.push((value, began));
@@ -2292,7 +2326,28 @@ fn availability(p: &Pair, today: &Sched) -> Vec<f64> {
     let Some(a) = (0..n1).find(|&i| p.nodes[i].span.is_some()) else { return Vec::new() };
     let tick = p.nodes[a].span.map_or(0.0, |s| s.0);
     let (per, at) = (1e3 / p.hz, today.start[a]);
-    p.nodes.iter().map(|x| p.subs[x.sub].submit.map_or(0.0, |t| ((t - tick) * per + at).max(0.0))).collect()
+    // `DARNER_FRAME_BESIDE_LEAD=free`: frame N+1's submissions count as sent
+    // before frame N reaches the card (the CPU far enough ahead: what a
+    // card-bound run gives). With the second queue as built today the run
+    // itself is CPU-bound (run `bes-3`: N+1 sent 11 ms after N had run), so
+    // the times as sent say nothing of the plan.
+    let free = lead_free();
+    p.nodes
+        .iter()
+        .map(|x| if free && x.n1 { 0.0 } else { p.subs[x.sub].submit.map_or(0.0, |t| ((t - tick) * per + at).max(0.0)) })
+        .collect()
+}
+
+/// `DARNER_FRAME_BESIDE_LEAD=free` ([`availability`]).
+fn lead_free() -> bool {
+    static FREE: OnceLock<bool> = OnceLock::new();
+    *FREE.get_or_init(|| {
+        let free = std::env::var("DARNER_FRAME_BESIDE_LEAD").is_ok_and(|v| v.trim() == "free");
+        if free {
+            tracing::info!("frame beside (check): DARNER_FRAME_BESIDE_LEAD=free: frame N+1's submissions count as sent before frame N runs");
+        }
+        free
+    })
 }
 
 /// The real run's tick at which the card reached N's submission `k`: its
