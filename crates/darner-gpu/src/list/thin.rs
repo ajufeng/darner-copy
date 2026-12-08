@@ -511,6 +511,7 @@ impl Recording {
             && let Some(host) = super::host_list_held(back)
         {
             crate::passes::tag(&host.passes, self.pass_keys);
+            crate::twins::pass_of(&host.frame_twins, self.pass_keys[0]);
         }
         #[cfg(not(test))]
         let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));

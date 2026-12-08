@@ -481,6 +481,25 @@ pub(crate) struct Slot {
     /// `=phase`: as the walk found its last submission ([`phase_clean`]):
     /// 0 not walked, 1 clean, 2 not.
     clean: AtomicU8,
+    /// `=phase` with the pass table ready (`crate::passes`): where the
+    /// recording's call site belongs: 0 unknown, 1 before the split (B of
+    /// every doubled texture), 2 after it (A of every one).
+    pass: AtomicU8,
+}
+
+/// `=phase`: the recording of `slot` was begun at the call site of `key`
+/// ([`Slot::pass`]); told before the recording is translated.
+pub(crate) fn pass_of(slot: &Slot, key: u64) {
+    let pass = if !phase() || !crate::passes::ready() {
+        0
+    } else {
+        match crate::passes::phase_of(key) {
+            crate::passes::Phase::Before => 1,
+            crate::passes::Phase::After => 2,
+            _ => 0,
+        }
+    };
+    slot.pass.store(pass, Relaxed);
 }
 
 /// The copy a recording uses of a title texture.
@@ -608,7 +627,13 @@ pub(crate) fn copy_in(
     let pair = pair().filter(|p| Arc::ptr_eq(&p.a, &a));
     // `=phase`: by the role of this first lookup of the texture in the
     // recording: as a target B, anything else A.
-    let target = phase() && pair.is_some() && as_target();
+    let target = phase()
+        && pair.is_some()
+        && match slot.pass.load(Relaxed) {
+            1 => true,
+            2 => false,
+            _ => as_target(),
+        };
     let mut c = Chosen { copy: a, pair, q: 0, target };
     if let Some(p) = &c.pair
         && if phase() { target } else { parity(slot) == 1 }
@@ -643,6 +668,7 @@ pub(crate) fn hand_to(from: &Slot, to: &Slot) {
     to.parity.store(from.parity.load(Relaxed), Relaxed);
     to.guessed_at.store(from.guessed_at.load(Relaxed), Relaxed);
     to.b_set.store(from.b_set.load(Relaxed), Relaxed);
+    to.pass.store(from.pass.load(Relaxed), Relaxed);
     let chosen = from.chosen.lock().unwrap_or_else(|e| e.into_inner());
     let mut next = to.chosen.lock().unwrap_or_else(|e| e.into_inner());
     for (&key, c) in chosen.iter() {
