@@ -2248,7 +2248,32 @@ pub(crate) fn beside_presented() {
 /// sends of the layer's own waiting for [`ORDER`] ([`order_for`]) and their
 /// count; calls saved by putting runs of one queue in one call, and compute
 /// signals left out with them.
-static COST: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+/// Then on the line's thread: making the asks of submissions ([`Ask`],
+/// with the runs' marks), and waiting for the queue's order to take what
+/// goes up to copies in the card's memory (`super::QUEUE_ORDER`); and host
+/// lists of submissions sent ahead, and of them those counted against the
+/// lists in the air (`super::in_air`).
+static COST: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+pub(crate) const C_ASK: usize = 15;
+pub(crate) const C_QORDER: usize = 16;
+const C_LISTS: usize = 17;
+const C_COUNTED: usize = 18;
+
+/// `since` is added to [`COST`] at `at` (with `DARNER_FRAME_BESIDE`).
+pub(crate) fn timed(at: usize, since: std::time::Instant) {
+    if beside_run() {
+        cost(at, since);
+    }
+}
+
+/// A submission sent ahead with `lists` host lists, `counted` of them
+/// against the lists in the air.
+pub(crate) fn lists_in_air(lists: usize, counted: usize) {
+    if beside_run() {
+        COST[C_LISTS].fetch_add(lists as u64, Relaxed);
+        COST[C_COUNTED].fetch_add(counted as u64, Relaxed);
+    }
+}
 const C_ALL: usize = 0;
 const C_ORDER: usize = 1;
 const C_PLAN: usize = 2;
@@ -2279,6 +2304,13 @@ fn cost_line(frames: u64) {
     let (execs, most) = (per(C_EXECS), take(C_EXEC_MOST) as f64 / 1e3);
     let (signal, signals, wait, waits) = (ms(C_SIGNAL), per(C_SIGNALS), ms(C_WAIT), per(C_WAITS));
     let (others, others_n, merged, dropped, subs) = (ms(C_OTHERS), per(C_OTHERS_N), per(C_MERGED), per(C_DROPPED), per(C_SUBMISSIONS));
+    let (ask, qorder, in_lists, counted) = (ms(C_ASK), ms(C_QORDER), per(C_LISTS), per(C_COUNTED));
+    tracing::info!(
+        "DARNER_FRAME_BESIDE, the line's thread a frame over {frames}: {ask:.2} ms making the submissions' asks for the queues, \
+         {qorder:.2} ms waiting for the queue's order to take what goes up to copies in the card's memory; host lists sent \
+         {in_lists:.1}, {counted:.1} of them counted against the lists in the air (DARNER_LATE_WAIT_LISTS; settles for them on \
+         the line \"submissions sent ahead per frame\")"
+    );
     tracing::info!(
         "DARNER_FRAME_BESIDE, putting submissions on the queues a frame over {frames}: {all:.2} ms in {subs:.1} submissions \
          (waiting for the order lock {order:.2}, planning {plan:.2}, ExecuteCommandLists {exec:.2} in {execs:.1} calls, the \
@@ -2338,9 +2370,15 @@ impl PartMarks {
 
     /// The list is a part after a cut of a recording begun before it.
     pub(crate) fn continues(&self) {
-        if beside::counting() {
+        if beside::counting() || stretches() {
             self.continued.store(true, Relaxed);
         }
+    }
+
+    /// It goes on a recording begun in a part before it (with stretches:
+    /// the lists in the air count a title list once, `super::late_most`).
+    pub(crate) fn continued(&self) -> bool {
+        self.continued.load(Relaxed)
     }
 
     /// A title draw (`compute`: dispatch) is recorded into the list.

@@ -7068,6 +7068,19 @@ mod relay_tests {
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before (run 45).
+/// The lists a flight of `order` counts against [`late_most`]: each, except
+/// with stretches (`DARNER_STRETCH_QUEUE`) the parts cut from a title list
+/// after its first (`q2::PartMarks::continued`): those cut a frame's ~225
+/// title lists into ~1,000 host lists, and the limit, then reached 3.7 times
+/// a frame, held the submitting thread 19.6 ms a frame until the card caught
+/// up (run `bd-1`), so the card and the CPU took turns.
+fn in_air<'a>(order: &[usize], host: impl Fn(usize) -> &'a HostList) -> usize {
+    if !q2::stretches() {
+        return order.len();
+    }
+    order.iter().filter(|&&i| !host(i).stretch.continued()).count()
+}
+
 fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
@@ -12140,7 +12153,7 @@ impl Host {
             let mut narrowed = Vec::new();
             for item in items.iter() {
                 if let Late::Run(flight) = item {
-                    *lists += flight.order.len().max(1);
+                    *lists += in_air(&flight.order, |i| flight.lists[i].host()).max(1);
                     ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
                     ranges.extend(flight.texture_back_ranges.iter().copied());
                     if lazy::narrow() {
@@ -12438,7 +12451,9 @@ impl Host {
             let mut line = line();
             line.joined(&sent.back, &sent.texture_back_ranges);
             let Line { line: items, lists: flying, target, .. } = &mut *line;
-            *flying += order.len();
+            let counted = in_air(&order, |i| lists[i].host());
+            q2::lists_in_air(order.len(), counted);
+            *flying += counted;
             *target = *submitted;
             crate::chain::flight(*target);
             items.push(Late::Run(Flight {
@@ -13819,7 +13834,10 @@ impl Host {
         // submission's steps and refreshes write the CPU sides ([`send`]);
         // the list that sends it is recorded by the thread that sends.
         let (mut card, mut take) = if publish {
-            (None, self.card_take(&declared, &picked, Some(&mut *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))))
+            let ordering = std::time::Instant::now();
+            let mut order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            q2::timed(q2::C_QORDER, ordering);
+            (None, self.card_take(&declared, &picked, Some(&mut *order)))
         } else {
             (self.card_before(&declared, &picked, flown), None)
         };
@@ -13921,6 +13939,7 @@ impl Host {
                 .collect();
             crate::overlap::submitted(this_submission, FINISHED.load(Ordering::Acquire), two_queues::title_kind(), kept(), listed);
         }
+        let asking = std::time::Instant::now();
         let q2_ask = (late && q2::overlap()).then(|| {
             let frame_beside = q2::beside::on();
             let touches = (q2::checking() || frame_beside).then(|| q2::Touches::of(runs, &declared));
@@ -13944,6 +13963,7 @@ impl Host {
                 ask
             }
         });
+        q2::timed(q2::C_ASK, asking);
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {

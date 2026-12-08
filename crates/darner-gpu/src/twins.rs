@@ -130,7 +130,7 @@ pub(crate) fn mode() -> Mode {
         let value = std::env::var("DARNER_FRAME_TWINS").ok();
         let mut mode = parse(value.as_deref());
         if matches!(mode, Mode::On | Mode::Phase)
-            && !std::env::var("DARNER_FRAME_BESIDE").is_ok_and(|v| v.trim() == "1")
+            && !std::env::var("DARNER_FRAME_BESIDE").is_ok_and(|v| matches!(v.trim(), "1" | "2"))
             && let Some(name) = second_queue()
         {
             tracing::error!(
