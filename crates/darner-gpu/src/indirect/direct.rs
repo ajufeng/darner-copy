@@ -106,6 +106,20 @@ fn trusted(shaders: &str) -> bool {
     true
 }
 
+/// `DARNER_INDIRECT_DIRECT_CLAMP=<hash>,...` (a test switch): more programs
+/// whose indirect dispatches stay clamped, beside [`OVER`] (found by
+/// breadcrumbs: a direct record of `4fb416369fc50b6e` hung the card).
+fn clamped_too(hash: &str) -> bool {
+    static MORE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    MORE.get_or_init(|| {
+        std::env::var("DARNER_INDIRECT_DIRECT_CLAMP")
+            .map(|v| v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect())
+            .unwrap_or_default()
+    })
+    .iter()
+    .any(|h| h == hash)
+}
+
 /// Whether [`guard`] has been called.
 pub(crate) fn guarded() -> bool {
     GUARDED.load(std::sync::atomic::Ordering::Relaxed)
@@ -152,7 +166,7 @@ pub(crate) fn runs_direct(mode: u8, kind: u32, hash: Option<&str>, offset: u64, 
         return false;
     }
     match kind {
-        DISPATCH => hash.is_some_and(|h| OVER.binary_search(&h).is_err()),
+        DISPATCH => hash.is_some_and(|h| OVER.binary_search(&h).is_err() && !clamped_too(h)),
         MESH => mode != 3,
         _ => true,
     }
