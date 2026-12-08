@@ -2013,9 +2013,13 @@ pub(crate) struct PartMarks {
     /// A stretch: a full barrier came after its work; the next dispatch
     /// begins a new part.
     split: std::sync::atomic::AtomicBool,
-    /// The list's title calls at its reset (`super::HostList::title_calls`),
-    /// for the calls of one recording ([`beside`]).
-    calls_at: std::sync::atomic::AtomicU64,
+    /// With `DARNER_FRAME_BESIDE` ([`beside`]): the title's draws and
+    /// dispatches recorded into it, and whether it goes on a recording begun
+    /// in a part before it (a cut, `crate::list`), not a title list of its
+    /// own.
+    draws: std::sync::atomic::AtomicU32,
+    works: std::sync::atomic::AtomicU32,
+    continued: std::sync::atomic::AtomicBool,
 }
 
 impl PartMarks {
@@ -2024,19 +2028,26 @@ impl PartMarks {
         self.full.store(false, Relaxed);
         self.dispatches.store(0, Relaxed);
         self.split.store(false, Relaxed);
+        self.draws.store(0, Relaxed);
+        self.works.store(0, Relaxed);
+        self.continued.store(false, Relaxed);
     }
 
-    /// [`PartMarks::clear`] at a reset of a list that has made `calls`
-    /// title calls so far.
-    pub(crate) fn clear_at(&self, calls: u64) {
-        self.clear();
-        self.calls_at.store(calls, Relaxed);
+    /// The list is a part after a cut of a recording begun before it.
+    pub(crate) fn continues(&self) {
+        if beside::on() {
+            self.continued.store(true, Relaxed);
+        }
     }
 
-    /// The title calls of the recording, of a list at `calls` now, and the
-    /// dispatches recorded into it as a stretch.
-    pub(crate) fn recorded(&self, calls: u64) -> (u64, u32) {
-        (calls.saturating_sub(self.calls_at.load(Relaxed)), self.dispatches.load(Relaxed))
+    /// A title draw (`compute`: dispatch) is recorded into the list.
+    pub(crate) fn worked(&self, compute: bool) {
+        if compute { &self.works } else { &self.draws }.fetch_add(1, Relaxed);
+    }
+
+    /// Draws, dispatches, and whether it goes on a recording begun before.
+    pub(crate) fn work(&self) -> (u32, u32, bool) {
+        (self.draws.load(Relaxed), self.works.load(Relaxed), self.continued.load(Relaxed))
     }
 
     /// The list records a stretch from here on.
@@ -2776,9 +2787,9 @@ struct StampRing {
     skipped: u64,
     /// `DARNER_FRAME_BESIDE=check`: by slot the part's place on its queue
     /// ([`Part::at`]), and the parts read back since [`beside`] took them:
-    /// queue, place, ticks.
+    /// queue, place, first and last tick.
     taken_at: [Vec<u64>; 2],
-    timed: Vec<(Engine, u64, u64)>,
+    timed: Vec<(Engine, u64, u64, u64)>,
 }
 
 impl StampRing {
@@ -2820,7 +2831,7 @@ impl StampRing {
         if from != 0 && to >= from {
             self.spans.push((engine, from, to));
             if let Some(&at) = self.taken_at[engine as usize].get(slot) {
-                self.timed.push((engine, at, to - from));
+                self.timed.push((engine, at, from, to));
             }
         }
         self.taken[engine as usize][slot] = 0;

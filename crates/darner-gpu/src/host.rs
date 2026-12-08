@@ -15211,7 +15211,7 @@ impl HostList {
         self.ring_notes();
         self.deferred().clear();
         self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
-        self.stretch.clear_at(self.title_calls());
+        self.stretch.clear();
         if crate::query::enabled() {
             *self.queries.lock().unwrap_or_else(|e| e.into_inner()) = crate::query::Recording::default();
         }

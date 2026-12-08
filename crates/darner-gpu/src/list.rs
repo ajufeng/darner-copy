@@ -700,6 +700,8 @@ fn cut(this: This, wait: ValueWait) {
     if current.stretch.is_stretch() {
         fresh.stretch.begin();
     }
+    // (One title list in parts, `crate::host::q2::beside`.)
+    fresh.stretch.continues();
     // (The copies of frame twins the recording chose, `crate::twins`.)
     crate::twins::hand_to(&current.frame_twins, &fresh.frame_twins);
     current.close();
@@ -772,6 +774,7 @@ pub(crate) fn type_cut(this: This, why: crate::host::q2::Cut) {
     q2::cut(why);
     // (Held work goes with the part it was recorded in, [`held_out`].)
     held_out(this, current);
+    fresh.stretch.continues();
     // (Also a part with no work in it: what it recorded, a barrier before
     // any work, stays where it was in the order.)
     current.hand_twins_to(&fresh);
@@ -825,6 +828,7 @@ pub(crate) fn stretch_cut(this: This) {
     // list, which may hold no draw (the device was lost so, 2026-12-08).
     held_out(this, current);
     fresh.stretch.begin();
+    fresh.stretch.continues();
     current.hand_twins_to(&fresh);
     crate::twins::hand_to(&current.frame_twins, &fresh.frame_twins);
     current.close();

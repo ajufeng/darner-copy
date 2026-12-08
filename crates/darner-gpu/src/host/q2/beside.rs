@@ -16,21 +16,27 @@
 //! queue's order a frame. This module says how much would run at once, what
 //! still waits and why, before any of it is built.
 //!
-//! - Phases, learned over the last [`LEARN`] frames, by title list position
-//!   in the frame (`crate::twins`' positions): E before the frame's first
-//!   draw-heavy title list (a direct title list with at least
-//!   `DARNER_FRAME_BESIDE_DRAWS`, 64, title calls that are not stretch
-//!   dispatches; median), G up to the last list that writes a texture the
-//!   frame-twins learner classes E1 and that later lists of its frame read
-//!   (median first writes of each such texture, those at or after E's end
-//!   and before the frame's first stretch from there), L after.
+//! - Phases, learned over the last [`LEARN`] frames (medians), by title list
+//!   (a recording, all its host parts after cuts together) in the frame's
+//!   order, from the title's draws counted per list ([`work`]): E ends at
+//!   the first title list with at least `DARNER_FRAME_BESIDE_DRAWS` (64)
+//!   draws by which the frame's draws so far pass 3 % (the geometry run's
+//!   start); G ends just after the title list by which they pass
+//!   `DARNER_FRAME_BESIDE_SHARE` (88) %; L is the rest. Every part takes its
+//!   title list's phase. `DARNER_FRAME_BESIDE_SPLIT=<a>,<b>` fixes the two
+//!   ends instead. (The first build took host parts for title lists and the
+//!   end of geometry from the twins' E1 writes and the first stretch: run
+//!   `bes-1`, E 0-10 G 10-23 L 23-673, nothing beside.)
 //! - Recording ([`submitted`], under `super::ORDER` and the queues' state,
 //!   on the thread that sends): each call becomes a node with its queue,
 //!   host textures, twinned textures, phase, and the waits the real ops gave
 //!   it (a wait on a queue stands for the queue's next call: FIFO). Each
 //!   part's card time comes from the second queue's stamps of the same part
 //!   (`super::StampRing`); a part without one takes the learned time of its
-//!   program and place, and is counted.
+//!   program and title list; a title part on the direct queue with neither,
+//!   between stamped ones of its frame, takes an even share of that queue's
+//!   time in the frame that no stamp accounts for (an upper bound: idle time
+//!   is in it too). Both are counted.
 //! - The shadow ([`shadow`]), between N and N+1, once N+1 is
 //!   [`LAG`] frames old: R1 the end joins of N's lighting submissions go,
 //!   and N's next direct call waits for its latest compute call before it;
@@ -130,6 +136,8 @@ pub(crate) fn on() -> bool {
         tracing::info!(
             target: "darner_gpu::beside",
             draws = draws_least(),
+            share = share(),
+            split = ?split(),
             "DARNER_FRAME_BESIDE=check: frame N's lighting compute beside frame N+1's early and geometry lists, simulated per \
              frame pair on copies of the plan (nothing on the card changes); lines every 5 s, candidates every 30 s"
         );
@@ -137,11 +145,61 @@ pub(crate) fn on() -> bool {
     })
 }
 
-/// The title calls (not stretch dispatches) that make a direct title list
-/// draw-heavy (`DARNER_FRAME_BESIDE_DRAWS`, 64).
-fn draws_least() -> u64 {
-    static N: OnceLock<u64> = OnceLock::new();
+/// The draws a title list needs to begin geometry
+/// (`DARNER_FRAME_BESIDE_DRAWS`, 64).
+fn draws_least() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DARNER_FRAME_BESIDE_DRAWS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64).max(1))
+}
+
+/// The percent of a frame's draws by which geometry has ended
+/// (`DARNER_FRAME_BESIDE_SHARE`, 88).
+fn share() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DARNER_FRAME_BESIDE_SHARE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(88).clamp(1, 100))
+}
+
+/// `DARNER_FRAME_BESIDE_SPLIT=<a>,<b>`: E and G end at these title lists.
+fn parse_split(value: Option<&str>) -> Option<(u16, u16)> {
+    let (a, b) = value?.trim().split_once(',')?;
+    let (a, b): (u16, u16) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
+    (a <= b).then_some((a, b))
+}
+
+fn split() -> Option<(u16, u16)> {
+    static SPLIT: OnceLock<Option<(u16, u16)>> = OnceLock::new();
+    *SPLIT.get_or_init(|| parse_split(std::env::var("DARNER_FRAME_BESIDE_SPLIT").ok().as_deref()))
+}
+
+/// Where a frame's phases end, from its draws by title list: E at the
+/// first list with at least `least` draws by which the frame's draws pass 3
+/// %, G just after the list by which they pass `share` %.
+fn phase_ends(draws: &[u32], least: u32, share: u32) -> Option<(u16, u16)> {
+    let total: u64 = draws.iter().map(|&d| u64::from(d)).sum();
+    if total == 0 {
+        return None;
+    }
+    let (mut sum, mut e, mut g) = (0u64, None, None);
+    for (i, &d) in draws.iter().enumerate() {
+        sum += u64::from(d);
+        if e.is_none() && d >= least && sum * 100 >= total * 3 {
+            e = Some(i);
+        }
+        if g.is_none() && sum * 100 >= total * u64::from(share) {
+            g = Some(i + 1);
+        }
+    }
+    let e = e?.min(usize::from(NONE) - 1) as u16;
+    let g = (g?.min(usize::from(NONE) - 1) as u16).max(e);
+    Some((e, g))
+}
+
+/// A title draw (`compute`: dispatch) recorded into `list`
+/// (`crate::draw::State::bind`, before every draw and dispatch).
+pub(crate) fn work(list: &super::super::HostList, compute: bool) {
+    if on() {
+        list.stretch.worked(compute);
+    }
 }
 
 /// Sends of the layer's own to the direct queue since the last submission:
@@ -186,14 +244,12 @@ const EST_MOST: usize = 16384;
 const LEADS_MOST: usize = 4096;
 /// Violations logged one by one.
 const VIOLATIONS_LOGGED: u32 = 16;
-/// Submissions between two asks for the learner's E1 first writes.
-const WIDE_EVERY: u64 = 32;
 const EPS: f64 = 1e-6;
 
 /// The phase of a call in its frame.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum Phase {
-    /// Before the first draw-heavy list (cull, prep).
+    /// Before the geometry run's first title list (cull, prep).
     #[default]
     E,
     /// Geometry.
@@ -277,12 +333,12 @@ const POLICY_NAMES: [&str; POLICIES] = ["no reorder", "one swap", "swap per isla
 #[derive(Clone, Debug, Default)]
 struct RunFacts {
     title: bool,
-    /// Its position among the title lists of its frame ([`NONE`]: not a
-    /// title list).
+    /// Its title list's position among the title lists of its frame
+    /// ([`NONE`]: not a title list): the parts of one recording share it.
     ord: u16,
-    /// A direct title list with [`draws_least`] title calls or more that
-    /// are not stretch dispatches.
-    heavy: bool,
+    /// The title's draws and dispatches recorded into it.
+    draws: u32,
+    dispatches: u32,
     lead: Option<Box<str>>,
     /// Host copies of its E1/E2 textures, and of them the E2 ones (a carry
     /// at their first use in a frame); sorted.
@@ -296,8 +352,6 @@ pub(crate) struct Facts {
     /// The title's frame (0: not known).
     frame: u64,
     runs: Vec<RunFacts>,
-    /// The learner's E1 first writes, now and then.
-    e1_writes: Option<Vec<u16>>,
 }
 
 /// The learner's view of `runs`' title lists, right after
@@ -306,13 +360,34 @@ pub(crate) fn view(runs: &[&super::super::HostList]) -> Option<crate::twins::Bes
     if !on() {
         return None;
     }
-    static ASKED: AtomicU64 = AtomicU64::new(0);
-    let wide = ASKED.fetch_add(1, Relaxed).is_multiple_of(WIDE_EVERY);
-    crate::twins::beside_view(
-        runs.iter().filter(|r| r.mark_kind == crate::marks::ListKind::Title).map(|r| &r.frame_twins),
-        wide,
-    )
+    crate::twins::beside_view(runs.iter().filter(|r| r.mark_kind == crate::marks::ListKind::Title).map(|r| &r.frame_twins))
 }
+
+/// Title lists of a frame counted in submission order: the frame and the
+/// next position.
+#[derive(Default)]
+struct Ordinals {
+    frame: u64,
+    next: u32,
+}
+
+impl Ordinals {
+    /// The position of a title part of `frame`; `continued`: it goes on the
+    /// recording of the title part before it.
+    fn take(&mut self, frame: u64, continued: bool) -> u16 {
+        if frame != self.frame {
+            *self = Ordinals { frame, next: 0 };
+        }
+        if !(continued && self.next > 0) {
+            self.next += 1;
+        }
+        (self.next - 1).min(u32::from(NONE) - 1) as u16
+    }
+}
+
+/// Counted where submissions are prepared, one at a time (the submission
+/// lock); the mutex once a submission.
+static ORDINALS: Mutex<Ordinals> = Mutex::new(Ordinals { frame: 0, next: 0 });
 
 /// The facts of `runs` with the learner's `view` of them. Twinned textures
 /// are found as host copies here, before the queues' locks: a title texture
@@ -321,11 +396,8 @@ pub(crate) fn facts(runs: &[&super::super::HostList], view: Option<crate::twins:
     if !on() {
         return None;
     }
-    let titles = runs.iter().filter(|r| r.mark_kind == crate::marks::ListKind::Title).count() as u32;
-    let (frame, first, e1_writes) = match &view {
-        Some(v) => (v.frame, v.next.saturating_sub(titles), v.e1_writes.clone()),
-        None => (0, 0, None),
-    };
+    let frame = view.as_ref().map_or(0, |v| v.frame);
+    let mut ordinals = ORDINALS.lock().unwrap_or_else(|e| e.into_inner());
     let mut k = 0usize;
     let runs = runs
         .iter()
@@ -335,8 +407,11 @@ pub(crate) fn facts(runs: &[&super::super::HostList], view: Option<crate::twins:
             if !title {
                 return f;
             }
-            if view.is_some() {
-                f.ord = (first + k as u32).min(u32::from(NONE) - 1) as u16;
+            let (draws, dispatches, continued) = run.stretch.work();
+            f.draws = draws;
+            f.dispatches = dispatches;
+            if frame != 0 {
+                f.ord = ordinals.take(frame, continued);
             }
             if let Some((lead, textures)) = view.as_ref().and_then(|v| v.slots.get(k)) {
                 f.lead = lead.clone();
@@ -355,12 +430,10 @@ pub(crate) fn facts(runs: &[&super::super::HostList], view: Option<crate::twins:
                 f.carried.dedup();
             }
             k += 1;
-            let (calls, dispatches) = run.stretch.recorded(run.title_calls());
-            f.heavy = run.engine == Engine::Direct && calls.saturating_sub(u64::from(dispatches)) >= draws_least();
             f
         })
         .collect();
-    Some(Facts { frame, runs, e1_writes })
+    Some(Facts { frame, runs })
 }
 
 /// A submission as `super::send_overlap` planned it.
@@ -376,8 +449,9 @@ pub(crate) struct Sent<'a> {
     pub(super) raws: &'a [usize],
     pub(super) ops: &'a [Op],
     pub(super) parts: &'a [Part],
-    /// Parts read back since the last submission: queue, place, ticks.
-    pub(super) timed: Vec<(Engine, u64, u64)>,
+    /// Parts read back since the last submission: queue, place, first and
+    /// last tick.
+    pub(super) timed: Vec<(Engine, u64, u64, u64)>,
     /// Each queue's ticks a second.
     pub(super) hz: [f64; 2],
 }
@@ -409,12 +483,13 @@ struct Node {
     q: u8,
     sub: u64,
     kind: Kind,
-    /// Its card time (ms), once its stamps came back.
+    /// Its card time (ms) and its stamps (ticks), once they came back.
     dur: Option<f64>,
+    span: Option<(u64, u64)>,
     ord: u16,
     lead: u32,
     title: bool,
-    heavy: bool,
+    draws: u32,
     textures: Vec<usize>,
     twinned: Vec<usize>,
     carried: Vec<usize>,
@@ -442,8 +517,6 @@ struct FrameRec {
     frame: u64,
     first_node: u64,
     first_sub: u64,
-    first_heavy: Option<u16>,
-    lists: u16,
 }
 
 /// What the lines say, since the last one.
@@ -458,6 +531,12 @@ struct Acc {
     violations: [u64; POLICIES],
     unknown_ms: f64,
     unknown_n: f64,
+    /// Of them, filled from the direct queue's unaccounted time.
+    filled_n: f64,
+    filled_ms: f64,
+    /// Frame N's draws and card ms by phase.
+    draws: [f64; 3],
+    ms: [f64; 3],
     no_learned: u64,
     skipped: u64,
 }
@@ -465,6 +544,10 @@ struct Acc {
 /// The 30 s lines: swap candidates and islands by list position.
 #[derive(Default)]
 struct Long {
+    pairs: u64,
+    /// Calls with no time and no estimate, by queue and [`Kind`]: count,
+    /// and of them filled.
+    unknown: [[(f64, f64); KINDS]; 2],
     /// Position: lead, gain strict, gain free, pairs.
     candidates: HashMap<u16, (u32, f64, f64, u64)>,
     /// Position: lead, compute before it expected (ms), N+1 submissions
@@ -491,10 +574,12 @@ struct Shadowing {
     leads: HashMap<Box<str>, u32>,
     lead_names: Vec<Box<str>>,
     last_ord: u16,
-    heavy: VecDeque<u16>,
-    stretch_at: VecDeque<u16>,
+    /// Per frame lately: where E and G ended, title lists.
+    e_at: VecDeque<u16>,
+    g_at: VecDeque<u16>,
     lists: VecDeque<u16>,
-    e1_writes: Option<Vec<u16>>,
+    /// The direct queue's ticks a second.
+    hz: f64,
     evaluated: u64,
     /// By pair lately: the swap points tried and their gain (free).
     history: VecDeque<Vec<(u16, f64)>>,
@@ -521,7 +606,7 @@ struct CallInfo {
     ord: u16,
     lead: u32,
     title: bool,
-    heavy: bool,
+    draws: u32,
     textures: Vec<usize>,
     twinned: Vec<usize>,
     carried: Vec<usize>,
@@ -544,10 +629,10 @@ impl Shadowing {
             leads: HashMap::new(),
             lead_names: vec!["(none)".into()],
             last_ord: 0,
-            heavy: VecDeque::new(),
-            stretch_at: VecDeque::new(),
+            e_at: VecDeque::new(),
+            g_at: VecDeque::new(),
             lists: VecDeque::new(),
-            e1_writes: None,
+            hz: 0.0,
             evaluated: 0,
             history: VecDeque::new(),
             acc: Acc::default(),
@@ -588,10 +673,8 @@ impl Shadowing {
 
     fn submitted(&mut self, s: Sent) {
         self.timed(&s.timed, s.hz);
+        self.hz = s.hz[Engine::Direct as usize];
         let facts = s.ask.and_then(|a| a.beside.as_deref());
-        if let Some(w) = facts.and_then(|f| f.e1_writes.clone()) {
-            self.e1_writes = Some(w);
-        }
         let current = self.frames.back().map(|f| f.frame);
         match (facts.map_or(0, |f| f.frame), current) {
             (f, Some(c)) if f > c => self.new_frame(f),
@@ -604,17 +687,18 @@ impl Shadowing {
     }
 
     /// Parts read back: their card times.
-    fn timed(&mut self, timed: &[(Engine, u64, u64)], hz: [f64; 2]) {
-        for &(engine, at, ticks) in timed {
+    fn timed(&mut self, timed: &[(Engine, u64, u64, u64)], hz: [f64; 2]) {
+        for &(engine, at, from, to) in timed {
             let q = engine as u8;
             let Some(id) = self.by_part.remove(&(q, at)) else { continue };
             let per = hz[engine as usize];
             if per <= 0.0 || id < self.node_base {
                 continue;
             }
-            let ms = ticks as f64 * 1e3 / per;
+            let ms = to.saturating_sub(from) as f64 * 1e3 / per;
             let Some(node) = self.nodes.get_mut((id - self.node_base) as usize) else { continue };
             node.dur = Some(ms);
+            node.span = Some((from, to));
             let key = (q, node.lead, node.ord);
             if !self.est.contains_key(&key) && self.est.len() >= EST_MOST {
                 self.est.clear();
@@ -627,35 +711,34 @@ impl Shadowing {
 
     /// The phases learned: E's end, G's end, lists a frame.
     fn phases(&self) -> Option<(u16, u16, u16)> {
-        if self.heavy.len() < LEARN_FIRST {
+        let n = median(self.lists.iter().copied().collect());
+        if let Some((e, g)) = split() {
+            return Some((e, g, n.unwrap_or(0).max(g)));
+        }
+        if self.e_at.len() < LEARN_FIRST {
             return None;
         }
-        let e = median(self.heavy.iter().copied().collect())?;
-        let s = median(self.stretch_at.iter().copied().collect());
-        let n = median(self.lists.iter().copied().collect()).unwrap_or(0);
-        let w = self.e1_writes.as_ref()?;
-        let g = w
-            .iter()
-            .copied()
-            .filter(|&x| x >= e && s.is_none_or(|s| x < s))
-            .max()
-            .map(|x| x.saturating_add(1))
-            .or(s)
-            .unwrap_or(e)
-            .max(e);
-        Some((e, g, n.max(g)))
+        let e = median(self.e_at.iter().copied().collect())?;
+        let g = median(self.g_at.iter().copied().collect())?.max(e);
+        Some((e, g, n.unwrap_or(0).max(g)))
     }
 
-    /// The frame before closes, `frame` begins; pairs due are simulated.
+    /// The frame before closes (its draws by title list are learned), `frame`
+    /// begins; pairs due are simulated.
     fn new_frame(&mut self, frame: u64) {
         if let Some(last) = self.frames.back() {
             let first = (last.first_node.max(self.node_base) - self.node_base) as usize;
-            let e = self.phases().map(|p| p.0).or_else(|| median(self.heavy.iter().copied().collect()));
-            let stretch = e.and_then(|e| {
-                self.nodes.iter().skip(first).filter(|n| n.kind == Kind::Stretch && n.ord != NONE && n.ord >= e).map(|n| n.ord).min()
-            });
-            let (heavy, lists) = (last.first_heavy, last.lists);
-            for (ring, v) in [(&mut self.heavy, heavy), (&mut self.stretch_at, stretch), (&mut self.lists, Some(lists))] {
+            let mut draws: Vec<u32> = Vec::new();
+            for n in self.nodes.iter().skip(first).filter(|n| n.ord != NONE) {
+                let at = usize::from(n.ord);
+                if draws.len() <= at {
+                    draws.resize(at + 1, 0);
+                }
+                draws[at] += n.draws;
+            }
+            let ends = phase_ends(&draws, draws_least(), share());
+            let lists = (!draws.is_empty()).then_some(draws.len().min(usize::from(NONE)) as u16);
+            for (ring, v) in [(&mut self.e_at, ends.map(|e| e.0)), (&mut self.g_at, ends.map(|e| e.1)), (&mut self.lists, lists)] {
                 if let Some(v) = v {
                     if ring.len() == LEARN {
                         ring.pop_front();
@@ -664,13 +747,7 @@ impl Shadowing {
                 }
             }
         }
-        self.frames.push_back(FrameRec {
-            frame,
-            first_node: self.next_node(),
-            first_sub: self.next_sub(),
-            first_heavy: None,
-            lists: 0,
-        });
+        self.frames.push_back(FrameRec { frame, first_node: self.next_node(), first_sub: self.next_sub() });
         self.last_ord = 0;
         self.simulate(frame);
         self.prune();
@@ -734,7 +811,8 @@ impl Shadowing {
                 Phase::L
             }
         };
-        let nodes = (fa.first_node..end_node)
+        let spans: Vec<Option<(u64, u64)>> = (fa.first_node..end_node).map(|id| self.nodes[(id - self.node_base) as usize].span).collect();
+        let mut nodes: Vec<PNode> = (fa.first_node..end_node)
             .map(|id| {
                 let n = &self.nodes[(id - self.node_base) as usize];
                 let est = self.est.get(&(n.q, n.lead, n.ord)).copied().unwrap_or(0.0);
@@ -747,6 +825,8 @@ impl Shadowing {
                     dur: n.dur.unwrap_or(est),
                     est,
                     timed: n.dur.is_some(),
+                    filled: false,
+                    draws: n.draws,
                     title: n.title,
                     ord: n.ord,
                     lead: n.lead,
@@ -762,6 +842,10 @@ impl Shadowing {
                 }
             })
             .collect();
+        let at = (fb.first_node - fa.first_node) as usize;
+        let (n, n1) = nodes.split_at_mut(at);
+        fill_unaccounted(n, &spans[..at], self.hz);
+        fill_unaccounted(n1, &spans[at..], self.hz);
         let subs = (fa.first_sub..end_sub)
             .map(|id| {
                 let s = &self.subs[(id - self.sub_base) as usize];
@@ -808,7 +892,19 @@ impl Shadowing {
         }
         a.unknown_ms += e.unknown_ms;
         a.unknown_n += e.unknown_n;
+        a.filled_n += e.filled_n;
+        a.filled_ms += e.filled_ms;
+        for k in 0..3 {
+            a.draws[k] += e.draws[k];
+            a.ms[k] += e.ms[k];
+        }
         a.no_learned += u64::from(e.no_learned);
+        self.long.pairs += 1;
+        for x in p.nodes.iter().filter(|x| !x.n1 && !x.timed && (x.est <= 0.0 || x.filled)) {
+            let u = &mut self.long.unknown[usize::from(x.q.min(1))][x.kind as usize];
+            u.0 += 1.0;
+            u.1 += f64::from(u8::from(x.filled));
+        }
         for &(ord, lead, gs, gf) in &e.candidates {
             let c = self.long.candidates.entry(ord).or_insert((lead, 0.0, 0.0, 0));
             c.1 += gs;
@@ -931,7 +1027,7 @@ impl Shadowing {
             ord: NONE,
             lead: 0,
             title: !titled.is_empty() && !ours,
-            heavy: false,
+            draws: titled.iter().filter_map(|&r| fact(r)).map(|f| f.draws).sum(),
             textures: mark.map_or_else(Vec::new, |m| m.textures.clone()),
             twinned: Vec::new(),
             carried: Vec::new(),
@@ -942,7 +1038,6 @@ impl Shadowing {
                 if f.ord != NONE {
                     info.ord = info.ord.min(f.ord);
                 }
-                info.heavy |= f.heavy && *engine == Engine::Direct && !titled.is_empty();
                 info.twinned.extend_from_slice(&f.twinned);
                 info.carried.extend_from_slice(&f.carried);
                 if lead.is_none() {
@@ -1016,7 +1111,8 @@ impl Shadowing {
                         ord: info.ord,
                         lead: info.lead,
                         title: info.title,
-                        heavy: info.heavy,
+                        span: None,
+                        draws: info.draws,
                         textures: std::mem::take(&mut info.textures),
                         twinned: std::mem::take(&mut info.twinned),
                         carried: std::mem::take(&mut info.carried),
@@ -1078,22 +1174,6 @@ impl Shadowing {
             ord,
             lead,
         });
-        let (mut heavy, mut lists) = (None::<u16>, 0u16);
-        for id in first..end {
-            let n = &self.nodes[(id - self.node_base) as usize];
-            if n.heavy && n.ord != NONE {
-                heavy = Some(heavy.map_or(n.ord, |h| h.min(n.ord)));
-            }
-            if n.title && n.ord != NONE {
-                lists = lists.max(n.ord.saturating_add(1));
-            }
-        }
-        if let Some(f) = self.frames.back_mut() {
-            if let Some(h) = heavy {
-                f.first_heavy = Some(f.first_heavy.map_or(h, |x| x.min(h)));
-            }
-            f.lists = f.lists.max(lists);
-        }
     }
 
     /// The lines, when due.
@@ -1105,11 +1185,9 @@ impl Shadowing {
             if acc.pairs == 0 {
                 tracing::info!(
                     target: "darner_gpu::beside",
-                    "frame beside (check): no frame pair simulated yet ({} frames learned, {} pairs not whole; learner's E1 \
-                     writes {})",
-                    self.heavy.len(),
+                    "frame beside (check): no frame pair simulated yet ({} frames' phases learned, {} pairs not whole)",
+                    self.e_at.len(),
                     acc.skipped,
-                    if self.e1_writes.is_some() { "known" } else { "not known yet" }
                 );
             } else {
                 for pi in 0..POLICIES {
@@ -1120,6 +1198,7 @@ impl Shadowing {
         if self.long_at.elapsed() >= Duration::from_secs(30) {
             self.long_at = Instant::now();
             let long = std::mem::take(&mut self.long);
+            let unknown = unknown_line(&long);
             let mut c: Vec<(u16, (u32, f64, f64, u64))> = long.candidates.into_iter().collect();
             c.sort_by(|a, b| (b.1.2 / b.1.3 as f64).total_cmp(&(a.1.2 / a.1.3 as f64)));
             let text: Vec<String> = c
@@ -1138,6 +1217,7 @@ impl Shadowing {
                 self.caps[1],
                 self.caps[2]
             );
+            tracing::info!(target: "darner_gpu::beside", "{unknown}");
             let mut i: Vec<(u16, (u32, f64, f64, u64))> = long.islands.into_iter().collect();
             i.sort_by_key(|x| x.0);
             for (ord, (lead, expected, ahead, n)) in i.iter().take(24) {
@@ -1175,11 +1255,16 @@ fn policy_line(pi: usize, a: &Acc, phases: Option<(u16, u16, u16)>) -> String {
         waits.push(format!("no learned swap point {:.2}", a.no_learned as f64 / n));
     }
     let (e, g, lists) = phases.unwrap_or((0, 0, 0));
+    let pct = |v: &[f64; 3], k: usize| {
+        let all: f64 = v.iter().sum();
+        if all > 0.0 { 100.0 * v[k] / all } else { 0.0 }
+    };
     format!(
         "frame beside (check) {}: frame N card {today:.2} ms today, {ps:.2} ms predicted strict / {pf:.2} ms if buffers are free; \
          lighting compute beside N+1: {bs:.2} ms strict / {bf:.2} ms free (x0.6: {:.2}/{:.2} ms; x1.0: {:.2}/{:.2} ms); waits left \
-         by cause: {}; violations {}; phases E 0-{e} G {e}-{g} L {g}-{lists}; parts without a time {:.2} ms ({:.1} with no \
-         estimate); {} pairs",
+         by cause: {}; violations {}; phases E 0-{e} G {e}-{g} L {g}-{lists} title lists{}; draws E {:.0} % G {:.0} % L {:.0} %; \
+         card ms E {:.2} G {:.2} L {:.2}; parts without a time {:.2} ms ({:.1} with no estimate, {:.1} of them given {:.2} ms of \
+         the direct queue's unaccounted time); {} pairs",
         POLICY_NAMES[pi],
         today - 0.6 * bs,
         today - 0.6 * bf,
@@ -1187,10 +1272,84 @@ fn policy_line(pi: usize, a: &Acc, phases: Option<(u16, u16, u16)>) -> String {
         today - bf,
         if waits.is_empty() { "none".to_owned() } else { waits.join(", ") },
         a.violations[pi],
+        if split().is_some() { " (DARNER_FRAME_BESIDE_SPLIT)" } else { "" },
+        pct(&a.draws, 0),
+        pct(&a.draws, 1),
+        pct(&a.draws, 2),
+        a.ms[0] / n,
+        a.ms[1] / n,
+        a.ms[2] / n,
         a.unknown_ms / n,
         a.unknown_n / n,
+        a.filled_n / n,
+        a.filled_ms / n,
         a.pairs
     )
+}
+
+const KINDS: usize = 6;
+const KIND_LABELS: [&str; KINDS] = ["title", "stretch", "title compute", "legal prelude", "prelude", "layer"];
+
+/// The 30 s line of frame N's calls with no time and no estimate, by queue
+/// and kind (a frame).
+fn unknown_line(long: &Long) -> String {
+    let n = long.pairs.max(1) as f64;
+    let mut parts = Vec::new();
+    for (q, queue) in ["direct", "compute"].iter().enumerate() {
+        for k in 0..KINDS {
+            let (count, filled) = long.unknown[q][k];
+            if count > 0.0 {
+                parts.push(format!("{queue} {} {:.1} ({:.1} filled)", KIND_LABELS[k], count / n, filled / n));
+            }
+        }
+    }
+    format!(
+        "frame beside (check): parts a frame with no stamp and no learned time, by queue and kind (filled: title parts on the \
+         direct queue between stamped ones, given an even share of the queue's time no stamp accounts for; the card meter's \
+         per-list times are not read): {}",
+        if parts.is_empty() { "none".to_owned() } else { parts.join(", ") }
+    )
+}
+
+/// Title parts on the direct queue of one frame (`nodes`, with their stamps
+/// `spans` in ticks at `hz`) with no time and no estimate, between stamped
+/// ones: each takes an even share of the direct queue's span between its
+/// first and last stamp that no stamp or estimate accounts for. An upper
+/// bound: the queue's idle time is in it.
+fn fill_unaccounted(nodes: &mut [PNode], spans: &[Option<(u64, u64)>], hz: f64) {
+    if hz <= 0.0 {
+        return;
+    }
+    let stamped: Vec<usize> = (0..nodes.len()).filter(|&i| nodes[i].q == D && spans.get(i).copied().flatten().is_some()).collect();
+    let (Some(&first), Some(&last)) = (stamped.first(), stamped.last()) else { return };
+    let from = stamped.iter().filter_map(|&i| spans[i].map(|s| s.0)).min().unwrap_or(0);
+    let to = stamped.iter().filter_map(|&i| spans[i].map(|s| s.1)).max().unwrap_or(0);
+    let span = to.saturating_sub(from) as f64 * 1e3 / hz;
+    let busy: f64 = stamped.iter().map(|&i| nodes[i].dur).sum();
+    let mut known = 0.0;
+    let mut empty = Vec::new();
+    for i in first + 1..last {
+        let x = &nodes[i];
+        if x.q != D || x.timed {
+            continue;
+        }
+        if x.est > 0.0 {
+            known += x.est;
+        } else if x.title {
+            empty.push(i);
+        }
+    }
+    let left = span - busy - known;
+    if empty.is_empty() || left <= 0.0 {
+        return;
+    }
+    let each = left / empty.len() as f64;
+    for i in empty {
+        let x = &mut nodes[i];
+        x.dur = each;
+        x.est = each;
+        x.filled = true;
+    }
 }
 
 // ------------------------------------------------------------- the pair
@@ -1208,6 +1367,10 @@ struct PNode {
     dur: f64,
     est: f64,
     timed: bool,
+    /// Given a share of the direct queue's unaccounted time.
+    filled: bool,
+    /// The title's draws recorded into it.
+    draws: u32,
     title: bool,
     ord: u16,
     lead: u32,
@@ -1805,9 +1968,15 @@ struct Eval {
     islands: Vec<Island>,
     /// Violations to log: policy, column, the two calls, what.
     found: Vec<(u8, u8, usize, usize, &'static str)>,
-    /// Calls without a time: their learned ms, and those with none.
+    /// Frame N's calls without a time: their learned (or filled) ms, those
+    /// with no estimate, and of them those filled ([`fill_unaccounted`]).
     unknown_ms: f64,
     unknown_n: f64,
+    filled_n: f64,
+    filled_ms: f64,
+    /// Frame N's draws and card ms by phase.
+    draws: [f64; 3],
+    ms: [f64; 3],
 }
 
 /// The host fence's values in the order they are planned: rising.
@@ -1849,13 +2018,19 @@ fn evaluate(p: &Pair, learned: Option<u16>) -> Eval {
         mk_today: today.makespan,
         ..Eval::default()
     };
-    for x in &p.nodes {
+    for x in p.nodes.iter().filter(|x| !x.n1) {
         if !x.timed {
             e.unknown_ms += x.est;
-            if x.est <= 0.0 {
+            if x.est <= 0.0 || x.filled {
                 e.unknown_n += 1.0;
             }
+            if x.filled {
+                e.filled_n += 1.0;
+                e.filled_ms += x.est;
+            }
         }
+        e.draws[x.phase as usize] += f64::from(x.draws);
+        e.ms[x.phase as usize] += x.dur;
     }
     let fence = u64::from(!fence_in_order(p));
     let mut found: Vec<(usize, usize, &'static str)> = Vec::new();
@@ -2203,13 +2378,170 @@ mod tests {
         a.waits[1][usize::from(C_UNKNOWN)] = (4.0, 3.0);
         a.bounds[1][B_LIGHTING] = 2;
         a.unknown_ms = 0.5;
-        let line = policy_line(1, &a, Some((24, 126, 175)));
+        a.unknown_n = 6.0;
+        a.filled_n = 4.0;
+        a.filled_ms = 0.8;
+        a.draws = [1.0, 89.0, 10.0];
+        a.ms = [2.0, 18.0, 30.0];
+        let line = policy_line(1, &a, Some((54, 120, 213)));
         assert_eq!(
             line,
             "frame beside (check) one swap: frame N card 30.00 ms today, 29.00 ms predicted strict / 25.00 ms if buffers are free; \
              lighting compute beside N+1: 1.00 ms strict / 5.00 ms free (x0.6: 29.40/27.00 ms; x1.0: 29.00/25.00 ms); waits left \
-             by cause: unknown buffers 2.0 (1.50 ms), tail release by bound: N+1's lighting 1.0; violations 0; phases E 0-24 G \
-             24-126 L 126-175; parts without a time 0.25 ms (0.0 with no estimate); 2 pairs"
+             by cause: unknown buffers 2.0 (1.50 ms), tail release by bound: N+1's lighting 1.0; violations 0; phases E 0-54 G \
+             54-120 L 120-213 title lists; draws E 1 % G 89 % L 10 %; card ms E 1.00 G 9.00 L 15.00; parts without a time 0.25 \
+             ms (3.0 with no estimate, 2.0 of them given 0.40 ms of the direct queue's unaccounted time); 2 pairs"
         );
+        let mut long = Long { pairs: 2, ..Long::default() };
+        long.unknown[usize::from(D)][Kind::Title as usize] = (6.0, 4.0);
+        long.unknown[usize::from(C)][Kind::Stretch as usize] = (2.0, 0.0);
+        assert_eq!(
+            unknown_line(&long),
+            "frame beside (check): parts a frame with no stamp and no learned time, by queue and kind (filled: title parts on the \
+             direct queue between stamped ones, given an even share of the queue's time no stamp accounts for; the card meter's \
+             per-list times are not read): direct title 3.0 (2.0 filled), compute stretch 1.0 (0.0 filled)"
+        );
+    }
+
+    /// Draws by title list as in the game (`bes-1`): early lists 0-40 with
+    /// a few draws, geometry 54-122 with about 90 % of them (54: 1,904, 58:
+    /// 1,294, 63: 1,359, 99: 1,818), draw lists 142-164 in the lighting.
+    fn game_draws() -> Vec<u32> {
+        let mut d = vec![0u32; 213];
+        for x in d.iter_mut().take(41) {
+            *x = 2;
+        }
+        for (i, x) in d.iter_mut().enumerate().take(123).skip(54) {
+            *x = 54;
+            match i {
+                54 => *x = 1904,
+                58 => *x = 1294,
+                63 => *x = 1359,
+                99 => *x = 1818,
+                _ => {}
+            }
+        }
+        for x in d.iter_mut().take(165).skip(142) {
+            *x = 50;
+        }
+        d
+    }
+
+    #[test]
+    fn phases_follow_the_draws_by_title_list() {
+        let (e, g) = phase_ends(&game_draws(), 64, 88).unwrap();
+        assert_eq!(e, 54);
+        assert!((105..=123).contains(&g), "{g}");
+        // No draws: nothing learned.
+        assert_eq!(phase_ends(&[0, 0, 0], 64, 88), None);
+        assert_eq!(parse_split(Some("54,123")), Some((54, 123)));
+        assert_eq!(parse_split(Some(" 54 , 123 ")), Some((54, 123)));
+        assert_eq!(parse_split(Some("123,54")), None);
+        assert_eq!(parse_split(Some("54")), None);
+        assert_eq!(parse_split(None), None);
+    }
+
+    #[test]
+    fn parts_of_one_title_list_share_its_position() {
+        let mut o = Ordinals::default();
+        assert_eq!(o.take(7, false), 0);
+        // A stretch and the direct part after it: list 0 still.
+        assert_eq!(o.take(7, true), 0);
+        assert_eq!(o.take(7, true), 0);
+        assert_eq!(o.take(7, false), 1);
+        // A new frame starts over, a continued part first takes a place.
+        assert_eq!(o.take(8, true), 0);
+        assert_eq!(o.take(8, false), 1);
+    }
+
+    fn part(sub: u64, ord: u16, draws: u32, q: u8) -> Node {
+        Node {
+            q,
+            sub,
+            kind: if q == C { Kind::Stretch } else { Kind::Title },
+            dur: Some(0.1),
+            span: None,
+            ord,
+            lead: 0,
+            title: q == D,
+            draws,
+            textures: Vec::new(),
+            twinned: Vec::new(),
+            carried: Vec::new(),
+            deps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn frames_learn_the_phases_and_parts_take_their_lists_phase() {
+        let mut s = Shadowing::new();
+        let draws = game_draws();
+        for frame in 1..=10u64 {
+            s.new_frame(frame);
+            let sub = s.next_sub();
+            let first = s.next_node();
+            for (ord, &d) in draws.iter().enumerate() {
+                // Every title list in two parts: a stretch, then its draws.
+                s.nodes.push_back(part(sub, ord as u16, 0, C));
+                s.nodes.push_back(part(sub, ord as u16, d, D));
+            }
+            let end = s.next_node();
+            s.subs.push_back(SubRec {
+                value: frame,
+                first,
+                end,
+                kinds: 0,
+                layer: false,
+                ours: false,
+                sync: false,
+                uploads: Vec::new(),
+                reads: Vec::new(),
+                writes: Vec::new(),
+                sends: [0; 2],
+                cpu: 0,
+                ord: 0,
+                lead: 0,
+            });
+        }
+        let (e, g, n) = s.phases().unwrap();
+        assert_eq!((e, n), (54, 213));
+        assert!((105..=123).contains(&g), "{g}");
+        let i = s.frames.len() - 3;
+        let p = s.pair(i, (e, g, n)).unwrap();
+        for x in &p.nodes {
+            let want = if x.ord < e {
+                Phase::E
+            } else if x.ord < g {
+                Phase::G
+            } else {
+                Phase::L
+            };
+            assert_eq!(x.phase, want, "list {}", x.ord);
+        }
+        // The stretch part of list 60 is G like its draws.
+        assert!(p.nodes.iter().any(|x| x.ord == 60 && x.q == C && x.phase == Phase::G));
+        let ev = evaluate(&p, None);
+        assert!(ev.draws[1] / ev.draws.iter().sum::<f64>() > 0.85, "{:?}", ev.draws);
+    }
+
+    #[test]
+    fn title_parts_between_stamps_share_the_unaccounted_time() {
+        // Direct parts: stamped 0-1 ms, a title part with no time, a prelude
+        // with no time, a part estimated 0.5 ms, stamped 4-5 ms. At 1,000
+        // ticks a ms: 5 ms of span, 2 busy, 0.5 estimated: 2.5 ms for the
+        // title part alone.
+        let mut nodes = vec![
+            PNode { q: D, dur: 1.0, timed: true, title: true, ..PNode::default() },
+            PNode { q: D, title: true, ..PNode::default() },
+            PNode { q: D, kind: Kind::Prelude, ..PNode::default() },
+            PNode { q: D, est: 0.5, dur: 0.5, title: true, ..PNode::default() },
+            PNode { q: C, title: false, ..PNode::default() },
+            PNode { q: D, dur: 1.0, timed: true, title: true, ..PNode::default() },
+        ];
+        let spans = [Some((0, 1000)), None, None, None, None, Some((4000, 5000))];
+        fill_unaccounted(&mut nodes, &spans, 1e6);
+        assert!(nodes[1].filled && near(nodes[1].dur, 2.5), "{:?}", nodes[1]);
+        assert!(!nodes[2].filled && !nodes[3].filled && !nodes[4].filled);
+        assert!(near(nodes[3].dur, 0.5));
     }
 }

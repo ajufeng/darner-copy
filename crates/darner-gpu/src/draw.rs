@@ -4597,6 +4597,8 @@ impl State {
         // The card meter's count of the pipeline's draws and dispatches
         // (`DARNER_CARD_METER_PIPELINES=1`).
         list.metered_command();
+        // `DARNER_FRAME_BESIDE=check`: the title's draws and dispatches by list.
+        crate::host::q2::beside::work(list, compute);
         // `DARNER_OVERLAP_CENSUS=1`: a draw or dispatch, with its pipeline.
         let census = crate::overlap::wants(list);
         if census {
