@@ -43,6 +43,9 @@ mod overlap;
 /// Second host copies by frame parity, checked (`DARNER_FRAME_TWINS=check`).
 #[cfg(windows)]
 mod twins;
+/// The game's passes by the call site that records a list (`DARNER_PASS_TABLE`).
+#[cfg(windows)]
+mod passes;
 #[cfg(windows)]
 mod clobber;
 #[cfg(windows)]

@@ -1635,6 +1635,7 @@ pub(crate) fn cache_root() -> Option<std::path::PathBuf> {
 pub fn save_pipeline_cache() {
     refused::summary(true);
     held::at_exit();
+    crate::passes::at_exit();
     library::finish();
 }
 

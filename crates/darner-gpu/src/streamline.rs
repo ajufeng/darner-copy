@@ -1726,6 +1726,7 @@ pub(crate) fn render_submit_begin(frame: u64) {
     // `DARNER_OVERLAP_CENSUS` files its lists under this frame.)
     crate::overlap::title_frame(frame);
     crate::twins::title_frame(frame);
+    crate::passes::title_frame(frame);
     if !pcl_active() {
         return;
     }

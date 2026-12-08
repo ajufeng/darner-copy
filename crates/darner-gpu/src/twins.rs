@@ -1640,8 +1640,13 @@ static PHASE_SPLIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 /// [`SPLIT_FRAMES`] frames' splits, [`SPLIT_STABLE_OF`] of them within
 /// [`SPLIT_NEAR`] lists of it; always with `DARNER_FRAME_TWINS_SPLIT`):
 /// lists at or before it are the frame's early and geometry part. `None`
-/// while it is not.
+/// while it is not. Once `crate::passes` is ready, the frame's own split
+/// from who recorded its lists: the list before its first list recorded
+/// after the split (all lists are before it until that one is submitted).
 pub(crate) fn phase_split() -> Option<u16> {
+    if crate::passes::ready() {
+        return crate::passes::split_position().map_or(Some(u16::MAX), |p| p.checked_sub(1));
+    }
     u16::try_from(PHASE_SPLIT.load(Relaxed)).ok()
 }
 

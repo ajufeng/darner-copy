@@ -99,6 +99,10 @@ pub(crate) struct Facts {
     /// the split on B copies alone (`crate::twins::phase_clean`); only such
     /// a submission goes ahead. Always with the other modes.
     pub(crate) clean: bool,
+    /// Once `crate::passes` is ready: whether it holds a title list recorded
+    /// after the split (`crate::passes::phase_of`); the tail begins at the
+    /// first such submission, whatever the split list. `None`: not ready.
+    pub(crate) after: Option<bool>,
 }
 
 /// Presents counted on the line's thread ([`presenting`]).
@@ -186,14 +190,18 @@ pub(crate) fn facts(runs: &[&super::super::HostList]) -> Option<Facts> {
     let mut learner = LEARNER.lock().unwrap_or_else(|e| e.into_inner());
     let learner = learner.get_or_insert_with(Learner::default);
     let (mut last, mut clean) = (None, true);
+    let mut after = crate::passes::ready().then_some(false);
     for run in runs.iter().filter(|r| r.mark_kind == crate::marks::ListKind::Title) {
         let (draws, _, continued) = run.stretch.work();
         let ord = learner.ordinals.take(frame, continued);
         learner.list(frame, ord, draws);
         last = Some(ord);
         clean &= !crate::twins::phase() || crate::twins::phase_clean(run);
+        if let Some(after) = after.as_mut() {
+            *after |= crate::passes::phase_of(crate::passes::key_of(&run.passes)) == crate::passes::Phase::After;
+        }
     }
-    Some(Facts { frame, last, clean })
+    Some(Facts { frame, last, clean, after })
 }
 
 /// The split list now: fixed; the twins' stable split with
@@ -335,10 +343,11 @@ impl<T> Hold<T> {
         let Some(facts) = s.facts else {
             return if self.active() { Decision::Release(Reason::Drain) } else { Decision::Plain };
         };
-        let Some(split) = split else {
-            return if self.active() { Decision::Release(Reason::Depends) } else { Decision::Plain };
+        let at_split = match (facts.after, split) {
+            (Some(after), _) => after,
+            (None, Some(split)) => facts.last.is_some_and(|l| l >= split),
+            (None, None) => return if self.active() { Decision::Release(Reason::Depends) } else { Decision::Plain },
         };
-        let at_split = facts.last.is_some_and(|l| l >= split);
         if !self.active() {
             return if at_split { Decision::Tail } else { Decision::Plain };
         }
@@ -627,7 +636,7 @@ mod tests {
     use super::*;
 
     fn facts(frame: u64, last: Option<u16>) -> Incoming {
-        Incoming { facts: Some(Facts { frame, last, clean: true }), direct_only: true }
+        Incoming { facts: Some(Facts { frame, last, clean: true, after: None }), direct_only: true }
     }
 
     fn direct(waits: u64, what: &'static str) -> Item<&'static str> {
@@ -683,8 +692,15 @@ mod tests {
         let split = Some(50);
         // (a) is the caller's (a present on the direct queue); here: (b)-(e).
         assert_eq!(h.decide(Incoming { facts: None, direct_only: true }, split, false), Decision::Release(Reason::Drain));
-        assert_eq!(h.decide(Incoming { facts: Some(Facts { frame: 6, last: Some(3), clean: true }), direct_only: false }, split, false), Decision::Release(Reason::Depends));
-        let unclean = Incoming { facts: Some(Facts { frame: 6, last: Some(3), clean: false }), direct_only: true };
+        assert_eq!(
+            h.decide(Incoming { facts: Some(Facts { frame: 6, last: Some(3), clean: true, after: None }), direct_only: false }, split, false),
+            Decision::Release(Reason::Depends)
+        );
+        let unclean = Incoming { facts: Some(Facts { frame: 6, last: Some(3), clean: false, after: None }), direct_only: true };
+        // (With the pass table: who recorded the lists decides, not the split list.)
+        let by_key = |after| Incoming { facts: Some(Facts { frame: 6, last: Some(90), clean: true, after: Some(after) }), direct_only: true };
+        assert_eq!(h.decide(by_key(true), None, false), Decision::Release(Reason::Split));
+        assert_eq!(h.decide(by_key(false), None, false), Decision::Ahead);
         assert_eq!(h.decide(unclean, split, false), Decision::Release(Reason::Depends), "a list not on B copies alone");
         assert_eq!(h.decide(facts(6, None), split, false), Decision::Release(Reason::Depends), "no title list: not known");
         assert_eq!(h.decide(facts(7, Some(1)), split, false), Decision::Release(Reason::Depends), "two frames on");

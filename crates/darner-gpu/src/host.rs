@@ -3263,6 +3263,9 @@ pub(crate) struct HostList {
     /// title textures' uses; with `=1` also the copies it chose and its
     /// preludes' carries (`crate::twins`).
     pub(crate) frame_twins: crate::twins::Slot,
+    /// `DARNER_PASS_TABLE`: the keys of the game's call site that recorded
+    /// it (`crate::passes`).
+    pub(crate) passes: crate::passes::Slot,
     /// `DARNER_STRETCH_QUEUE`: what the recording is to the stretches of
     /// compute moved to the compute queue (`q2::PartMarks`).
     pub(crate) stretch: q2::PartMarks,
@@ -10444,6 +10447,7 @@ impl Host {
                 mark_kind: kind,
                 overlap: crate::overlap::Slot::default(),
                 frame_twins: crate::twins::Slot::default(),
+                passes: crate::passes::Slot::default(),
                 stretch: q2::PartMarks::default(),
                 marked: std::sync::atomic::AtomicU8::new(marked),
                 #[cfg(feature = "diagnostics")]
@@ -13567,6 +13571,12 @@ impl Host {
         // Uploads hoisted into its first prelude keep a compute submission
         // on the direct queue (`DARNER_COMPUTE_QUEUE`).
         let hoisted_any = !hoisted.is_empty();
+        // `DARNER_PASS_TABLE`: the title's lists land in their frame, ahead of
+        // the twins' walk, which reads the frame's split from it.
+        crate::passes::submitted(runs.iter().filter(|run| run.mark_kind == crate::marks::ListKind::Title).map(|run| {
+            let (draws, _, continued) = run.stretch.work();
+            (&run.passes, draws, continued)
+        }));
         // `DARNER_FRAME_TWINS=check|1`: the title's lists in the order their
         // preludes are prepared below, which is the card's order (`=1`: the
         // frame twins' masks and the carries `prepare_prelude` takes, on

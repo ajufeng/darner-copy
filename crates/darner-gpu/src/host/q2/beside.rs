@@ -220,7 +220,7 @@ pub(crate) fn share_end(draws: &[u32], share: u32) -> Option<u16> {
 /// parts after a cut marked ([`work`], `super::PartMarks::continues`): for
 /// this check, and for frame twins' split (`crate::twins`).
 pub(crate) fn counting() -> bool {
-    on() || crate::twins::copies()
+    on() || crate::twins::copies() || crate::passes::on()
 }
 
 /// A title draw (`compute`: dispatch) recorded into `list`

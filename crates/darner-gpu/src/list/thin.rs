@@ -389,6 +389,10 @@ pub(crate) struct Recording {
     /// The threads that translate it run later, when the title may have
     /// presented again (`crate::twins::late`).
     frame: u64,
+    /// `DARNER_PASS_TABLE`: the keys of the game's call site that began it
+    /// (`crate::passes::capture`, on its thread; 0 without the switch).
+    #[cfg_attr(test, allow(dead_code))]
+    pass_keys: [u64; 2],
 }
 
 #[derive(Default)]
@@ -424,6 +428,7 @@ impl Recording {
             abandoned: AtomicBool::new(false),
             early: Arc::default(),
             frame: if crate::twins::on() { crate::queue::presented() + 1 } else { 0 },
+            pass_keys: crate::passes::capture(),
         }
     }
 
@@ -500,6 +505,13 @@ impl Recording {
         let tally = crate::tally::gather();
         // (`DARNER_FRAME_TWINS`: what is recorded now is of the frame the title began it in.)
         let _frame = crate::twins::late(self.frame);
+        // (`DARNER_PASS_TABLE`: the host list carries its call site's keys to submission.)
+        #[cfg(not(test))]
+        if self.pass_keys[0] != 0
+            && let Some(host) = super::host_list_held(back)
+        {
+            crate::passes::tag(&host.passes, self.pass_keys);
+        }
         #[cfg(not(test))]
         let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
         #[cfg(test)]
