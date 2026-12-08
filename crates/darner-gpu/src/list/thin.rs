@@ -384,6 +384,11 @@ pub(crate) struct Recording {
     abandoned: AtomicBool,
     /// What it refreshes, once translated (`crate::host::early`).
     pub(crate) early: Arc<crate::host::early::Cell>,
+    /// `DARNER_FRAME_TWINS`: the title's frame when it began the recording
+    /// (its present count plus one, read on its thread; 0: the switch off).
+    /// The threads that translate it run later, when the title may have
+    /// presented again (`crate::twins::late`).
+    frame: u64,
 }
 
 #[derive(Default)]
@@ -418,6 +423,7 @@ impl Recording {
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
             early: Arc::default(),
+            frame: if crate::twins::on() { crate::queue::presented() + 1 } else { 0 },
         }
     }
 
@@ -492,6 +498,8 @@ impl Recording {
         // (The per-draw counts of `crate::draw` and `crate::list` are this thread's own
         // until the stream is translated: added up once, not per draw.)
         let tally = crate::tally::gather();
+        // (`DARNER_FRAME_TWINS`: what is recorded now is of the frame the title began it in.)
+        let _frame = crate::twins::late(self.frame);
         #[cfg(not(test))]
         let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
         #[cfg(test)]

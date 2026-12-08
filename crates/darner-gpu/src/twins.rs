@@ -291,12 +291,56 @@ pub(crate) fn opened(slot: &Slot, reset: bool) {
     if !on() {
         return;
     }
-    let presented = crate::queue::presented();
-    slot.parity.store(((presented + 1) & 1) as u8, Relaxed);
-    slot.guessed_at.store(presented + 1, Relaxed);
+    // (The parity is guessed at the first use noted after this ([`guess`]),
+    // which is when a copy would be chosen: taken here it is taken long
+    // before the recording by a list that is reset at landing or opened
+    // ahead. Run `twc-1`: 124 of 224 lists a frame "recorded later".)
     if reset {
         slot.walked.store(0, Relaxed);
+        slot.guessed_at.store(0, Relaxed);
         *slot.uses.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// The parity guessed for `slot`'s recording, at its first note: the frame
+/// the title began the recording in when this thread translates one of its
+/// ([`late`], `crate::list::thin`: our threads translate a list after the
+/// title has gone on; taken from the present count then, 38 lists a frame
+/// took the next frame's parity, run `twc-2`; with the title's own frame
+/// 0.0, run `twc-5`), else the present count's.
+fn guess(slot: &Slot) {
+    let frame = match LATE.get() {
+        0 => crate::queue::presented() + 1,
+        frame => frame,
+    };
+    slot.parity.store((frame & 1) as u8, Relaxed);
+    slot.guessed_at.store(frame, Relaxed);
+}
+
+thread_local! {
+    /// The title's frame of the recording this thread translates now
+    /// ([`late`]; 0: none).
+    static LATE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// While it lives, lists recorded on this thread belong to `frame`.
+pub(crate) struct Late(u64);
+
+/// This thread translates a recording the title began in its frame `frame`
+/// (0: not known) until the value returned is dropped
+/// (`crate::list::thin`'s `translate_on`).
+pub(crate) fn late(frame: u64) -> Late {
+    if !on() {
+        return Late(0);
+    }
+    Late(LATE.replace(frame))
+}
+
+impl Drop for Late {
+    fn drop(&mut self) {
+        if on() {
+            LATE.set(self.0);
+        }
     }
 }
 
@@ -323,6 +367,9 @@ pub(crate) fn texture(slot: &Slot, title: bool, resource: crate::object::This, c
     let whole = crate::alias_rt::current_init();
     let (read, write, _) = crate::overlap::state_use(state);
     let mut uses = slot.uses.lock().unwrap_or_else(|e| e.into_inner());
+    if uses.is_none() {
+        guess(slot);
+    }
     uses.get_or_insert_with(|| Box::new(Uses::new())).texture(resource as usize, read, write, whole, || named(resource, copy));
 }
 
@@ -366,6 +413,9 @@ pub(crate) fn program(slot: &Slot, name: &str) {
         return;
     }
     let mut uses = slot.uses.lock().unwrap_or_else(|e| e.into_inner());
+    if uses.is_none() {
+        guess(slot);
+    }
     uses.get_or_insert_with(|| Box::new(Uses::new())).program(name);
 }
 
