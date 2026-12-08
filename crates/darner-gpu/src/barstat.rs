@@ -247,6 +247,25 @@ unsafe fn compute_check(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESO
         let (from, to) = (t.StateBefore.0 as u32, t.StateAfter.0 as u32);
         if !crate::host::q2::compute_legal(from) || !crate::host::q2::compute_legal(to) {
             crate::host::q2::illegal(from, to);
+            // (The first ones in full: who recorded a barrier the host will
+            // refuse at the list's close. Only ever reached by a fault.)
+            static TOLD: AtomicU64 = AtomicU64::new(0);
+            if TOLD.fetch_add(1, Relaxed) < 6 {
+                let trace = std::backtrace::Backtrace::force_capture().to_string();
+                let ours: Vec<&str> = trace
+                    .lines()
+                    .filter(|l| l.contains("darner_") && !l.contains("barstat::"))
+                    .map(str::trim)
+                    .take(14)
+                    .collect();
+                tracing::error!(
+                    from = format_args!("{from:#x}"),
+                    to = format_args!("{to:#x}"),
+                    cause = ?CAUSE.get(),
+                    "a barrier a compute list may not hold was recorded into one; by: {}",
+                    ours.join(" <- ")
+                );
+            }
         }
     }
 }

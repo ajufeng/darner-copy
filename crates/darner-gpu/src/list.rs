@@ -780,12 +780,16 @@ pub(crate) fn type_cut(this: This, why: crate::host::q2::Cut) {
         let waits = std::mem::take(&mut list.gate);
         list.earlier.push(Part { waits, host: done });
     }
-    // What the title set so far, on the new host list.
+    // What the title set so far, on the new host list; before the call that
+    // made the cut, the twins the compute part wrote and could not copy to
+    // their depth textures (a drawn pass, `HostList::twins_written`), and
+    // the title's state once more if that pass changed the bindings.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.replay(host);
+        if host.twins_handed() {
+            state.replay(host);
+        }
     }
 }
 

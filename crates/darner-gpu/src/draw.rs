@@ -7879,10 +7879,15 @@ impl State {
         // The depth the pass reads (Resolve and Miss; Radiance and Air read
         // none): a shader resource, and still depth-read for the title's
         // draws that test it (D3D12 debug layer message 538 otherwise). A
-        // texture that is no depth target takes the shader states only.
+        // texture that is no depth target takes the shader states only, and
+        // so does any in a compute list, which may name no depth state and
+        // holds no draw (debug layer: the barrier to 0x60 was refused there,
+        // the list did not close and the device was lost, run `str-check6`).
         let depth_title = found_views.borrow().iter().find(|(h, _)| *h == depth.ptr).map(|&(_, r)| r);
         if let Some(resource) = depth_title {
-            let state = if seen.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+            let state = if seen.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+                && list.engine() != crate::host::q2::Engine::Compute
+            {
                 DEPTH_READ | SHADER_RESOURCE
             } else {
                 SHADER_RESOURCE

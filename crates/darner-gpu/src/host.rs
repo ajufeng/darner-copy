@@ -16028,6 +16028,49 @@ impl HostList {
         // (`crate::alias_rt::depth_twins`).
         let aliased = aliased && crate::alias_rt::strict();
         if depth_planes || aliased {
+            // A compute list may hold no draw and no depth state: the copy
+            // is a drawn pass with depth-write barriers (debug layer:
+            // "ResourceBarrier: invalid flags (0x10) for compute command
+            // list"; the list did not close and the device was lost, runs
+            // `str-check4`, `str-check5`). The twin stays ahead here
+            // ([`HostList::twins_ahead`]): the title's next call cuts the
+            // recording into a direct list (`crate::list::type_cut`, also at
+            // its close), which copies it before anything else
+            // ([`HostList::twins_handed`]). Nothing is recorded between.
+            if self.engine == q2::Engine::Compute {
+                return false;
+            }
+            self.flush_indirect();
+            if let Some((run, _)) = self.indirect_run().as_mut() {
+                run.settled = false;
+            }
+            self.twins_to_depth_where(
+                |u| u.twin.plane.is_some() || (aliased && u.depth.aliased_rt.is_some()),
+                crate::twintrace::Trigger::AfterShaderWrite,
+            );
+        }
+        depth_planes
+    }
+
+    /// After a cut out of a compute list (`crate::list::type_cut`): the
+    /// twins handed to this direct list that the compute part wrote and
+    /// could not copy ([`HostList::twins_written`]) are copied to their
+    /// depth textures now, where the compute part's dispatch would have
+    /// had them copied, before the title's next call is recorded. Returns
+    /// true when the pass changed the list's bindings.
+    pub(crate) fn twins_handed(&self) -> bool {
+        if self.engine == q2::Engine::Compute || !self.has_twins.load(Ordering::Relaxed) {
+            return false;
+        }
+        let (depth_planes, aliased) = self
+            .twins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|u| u.behind[0] == Some(true) || u.late)
+            .fold((false, false), |(p, a), u| (p | u.twin.plane.is_some(), a | u.depth.aliased_rt.is_some()));
+        let aliased = aliased && crate::alias_rt::strict();
+        if depth_planes || aliased {
             self.flush_indirect();
             if let Some((run, _)) = self.indirect_run().as_mut() {
                 run.settled = false;
