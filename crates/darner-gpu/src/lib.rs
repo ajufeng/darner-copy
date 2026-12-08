@@ -40,6 +40,9 @@ mod capture;
 mod cardmeter;
 #[cfg(windows)]
 mod overlap;
+/// Second host copies by frame parity, checked (`DARNER_FRAME_TWINS=check`).
+#[cfg(windows)]
+mod twins;
 #[cfg(windows)]
 mod clobber;
 #[cfg(windows)]

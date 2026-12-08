@@ -3254,6 +3254,9 @@ pub(crate) struct HostList {
     /// `DARNER_OVERLAP_CENSUS=1`: what the recording uses, in sampled frames
     /// (`crate::overlap`).
     pub(crate) overlap: crate::overlap::Slot,
+    /// `DARNER_FRAME_TWINS=check`: the recording's parity guess and its
+    /// title textures' uses (`crate::twins`).
+    pub(crate) frame_twins: crate::twins::Slot,
     /// `DARNER_STRETCH_QUEUE`: what the recording is to the stretches of
     /// compute moved to the compute queue (`q2::PartMarks`).
     pub(crate) stretch: q2::PartMarks,
@@ -10392,6 +10395,7 @@ impl Host {
                 pipeline_cmds: AtomicU32::new(0),
                 mark_kind: kind,
                 overlap: crate::overlap::Slot::default(),
+                frame_twins: crate::twins::Slot::default(),
                 stretch: q2::PartMarks::default(),
                 marked: std::sync::atomic::AtomicU8::new(marked),
                 #[cfg(feature = "diagnostics")]
@@ -13510,6 +13514,14 @@ impl Host {
         // Uploads hoisted into its first prelude keep a compute submission
         // on the direct queue (`DARNER_COMPUTE_QUEUE`).
         let hoisted_any = !hoisted.is_empty();
+        // `DARNER_FRAME_TWINS=check`: the title's lists in the order their
+        // preludes are prepared below, which is the card's order (counting
+        // only; `crate::twins`).
+        crate::twins::walk(
+            runs.iter()
+                .filter(|run| run.mark_kind == crate::marks::ListKind::Title)
+                .map(|run| (&run.frame_twins, run.recording())),
+        );
         for (run_idx, list) in runs.iter().enumerate() {
             let started = detail.then(Instant::now);
             let refreshed = batch.detail_refresh_ns;
@@ -14923,6 +14935,9 @@ impl HostList {
         if self.waits_for_open() {
             self.open_shared();
         }
+        // `DARNER_FRAME_TWINS=check`: a part's guess is taken as it opens (its
+        // reset may have been at landing, long before).
+        crate::twins::opened(&self.frame_twins, false);
     }
 
     /// With `crate::allocators`: whether the list is closed and was not
@@ -15155,6 +15170,8 @@ impl HostList {
         let left_open = self.still_left_open();
         self.changed_something();
         self.recorded.store(next_epoch(), Ordering::Relaxed);
+        // `DARNER_FRAME_TWINS=check`: the frame parity guessed for the recording.
+        crate::twins::opened(&self.frame_twins, true);
         self.holding.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
@@ -15455,6 +15472,7 @@ impl HostList {
         let aliased = copy.aliased_rt.is_some().then(|| copy.clone());
         let wanted = self.engine_state(legal_for(copy.flags(), wanted));
         crate::overlap::texture(self, resource, std::sync::Arc::as_ptr(&copy) as usize, wanted);
+        crate::twins::texture(&self.frame_twins, self.mark_kind == crate::marks::ListKind::Title, resource, &copy, wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let out = match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -16536,6 +16554,9 @@ impl HostList {
         // that goes back to a pipeline it bound before is timed as that one.
         self.meter_pipeline(name);
         self.mark_first_pipeline(name);
+        if self.mark_kind == crate::marks::ListKind::Title {
+            crate::twins::program(&self.frame_twins, name);
+        }
         {
             let mut deferred = self.deferred();
             if !deferred.bound.insert(pso.as_raw() as usize) {

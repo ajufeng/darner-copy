@@ -284,6 +284,12 @@ impl ResourceDesc {
         (self.dimension, self.width, self.height, self.depth_or_array_size, self.mip_levels, self.format)
     }
 
+    /// The title's flags: 1 render target, 2 depth, 4 unordered access
+    /// (`crate::twins`).
+    pub(crate) fn flags(&self) -> u32 {
+        self.flags
+    }
+
     /// The texture of this one's levels from `base` on.
     fn levels_from(&self, base: u32) -> ResourceDesc {
         let mut d = *self;
@@ -6921,6 +6927,11 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
 impl HostTexture {
     pub(crate) fn flags(&self) -> u32 {
         self.flags
+    }
+
+    /// The bytes the host gives it (0 if made without memory of its own).
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
     }
 
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {

@@ -3123,7 +3123,7 @@ pub(crate) fn clear_uav_on_host(
         }
     }
     crate::overlap::work(list, crate::overlap::Work::ClearUav, None);
-    if crate::overlap::on() && rects.is_empty() && crate::alias_rt::whole_one_level(&texture) {
+    if (crate::overlap::on() || crate::twins::on()) && rects.is_empty() && crate::alias_rt::whole_one_level(&texture) {
         crate::overlap::whole(list, resource);
     }
     crate::external::output_written(resource);

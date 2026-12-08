@@ -294,7 +294,7 @@ const RESOLVE_DEST: u32 = 0x1000;
 const RESOLVE_SOURCE: u32 = 0x2000;
 
 /// What a state is a use of: (reads, writes, kinds).
-fn state_use(state: u32) -> (bool, bool, u8) {
+pub(crate) fn state_use(state: u32) -> (bool, bool, u8) {
     let mut kinds = 0;
     if state & RENDER_TARGET != 0 {
         kinds |= K_TARGET;
@@ -544,6 +544,8 @@ pub(crate) fn layer_texture(
 
 /// The use just noted of title resource `resource` wrote every texel.
 pub(crate) fn whole(list: &crate::host::HostList, resource: crate::object::This) {
+    // (`DARNER_FRAME_TWINS=check` takes the same signal.)
+    crate::twins::whole(&list.frame_twins, resource);
     if !wants(list) {
         return;
     }

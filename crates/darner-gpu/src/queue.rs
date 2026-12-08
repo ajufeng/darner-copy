@@ -1542,6 +1542,13 @@ extern "system" fn present(
     }
     #[cfg(windows)]
     let order = plane_order(plane_parameters, planes);
+    // `DARNER_FRAME_TWINS=check`: present planes cannot be twinned.
+    #[cfg(windows)]
+    if crate::twins::on() && !plane_parameters.is_null() {
+        for index in 0..planes.min(2) as usize {
+            crate::twins::plane(plane_resource(plane_parameters, index));
+        }
+    }
     #[cfg(windows)]
     if behind::on() && !this.is_null() {
         const COPY_SOURCE: u32 = 0x800;
