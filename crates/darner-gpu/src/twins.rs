@@ -639,17 +639,24 @@ fn pair_of_raw(raw: usize) -> Option<Arc<Pair>> {
 /// Counts of stage T1c since the start: tables made for a list because they
 /// span a twinned slot, entries of tables made from copy B, binds of
 /// programs that pick views from the whole heap, pairs demoted because the
-/// sampled marks showed a picked read of their A's slot.
-static T1C: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// sampled marks showed a picked read of their A's slot, and such tables a
+/// list took as kept for its parity (`crate::draw::TwinTables`).
+static T1C: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 const T1C_TABLES: usize = 0;
 const T1C_B_ENTRIES: usize = 1;
 const T1C_PICKS: usize = 2;
 const T1C_MARKED: usize = 3;
+const T1C_REUSED: usize = 4;
 
 /// `=1`: a table that spans a twinned slot was made for the list binding it
 /// (`crate::draw::State::tables`).
-pub(crate) fn table_rebuilt() {
+pub(crate) fn table_made() {
     T1C[T1C_TABLES].fetch_add(1, Relaxed);
+}
+
+/// `=1`: a list took such a table as made for its parity before.
+pub(crate) fn table_reused() {
+    T1C[T1C_REUSED].fetch_add(1, Relaxed);
 }
 
 /// `=1`: an entry of a table made for a list described copy B.
@@ -1667,7 +1674,7 @@ struct Sim {
     /// [`DEMOTED`] at the last summary.
     real_at: [u64; 6],
     /// `=1`: [`T1C`] at the last summary.
-    t1c_at: [u64; 4],
+    t1c_at: [u64; 5],
     /// `=1`: the count of picks at the last check of the marks
     /// ([`marked_check`]).
     picks_at: u64,
@@ -1706,7 +1713,7 @@ impl Sim {
             listing_at: now,
             promoted_at: 0,
             real_at: [0; 6],
-            t1c_at: [0; 4],
+            t1c_at: [0; 5],
             picks_at: 0,
             poisons: Vec::new(),
             poison_for_test: false,
@@ -2256,7 +2263,7 @@ struct On {
     /// In the window ([`T1C`]): tables made for a list because they span a
     /// twinned slot, entries made from copy B, binds of programs picking
     /// views from the whole heap, pairs demoted for a picked read.
-    t1c: [u64; 4],
+    t1c: [u64; 5],
     /// The split in use and the percent of the window's draws at or before
     /// it (`None`: not learned yet).
     split: Option<(u16, f64)>,
@@ -2352,7 +2359,7 @@ impl Summary {
             "frame twins (on): twins {} ({:.1} MB; E1 {} {:.1} MB, E2 {} {:.1} MB; second copies made {} {:.1} MB, refused {}); \
              lists A {:.1} B {:.1}/frame; parity from the recording's frame {:.1}, from the present count {:.1}/frame, flipped {:.1}; \
              parity misses {:.1}/frame; carries {:.1}/frame {:.1} MB ({}); breaks {} ({} in all); {}; \
-             tables made for twins {:.1}/frame, entries from B {:.1}/frame; picks {:.1}/frame ({} demoted by the marks); \
+             tables for twins made {:.1}, reused {:.1}/frame, entries from B {:.1}/frame; picks {:.1}/frame ({} demoted by the marks); \
              demotions {} ({} after B was chosen; {} in all); outside lookups {:.1}/frame; refused: {}; learner dropped {}; frames {}{}",
             e1 + e2,
             mb(e1_bytes + e2_bytes),
@@ -2376,6 +2383,7 @@ impl Summary {
             self.breaks_total,
             split,
             per(on.t1c[T1C_TABLES]),
+            per(on.t1c[T1C_REUSED]),
             per(on.t1c[T1C_B_ENTRIES]),
             per(on.t1c[T1C_PICKS]),
             on.t1c[T1C_MARKED],
@@ -2704,7 +2712,7 @@ mod tests {
                 outside: 20,
                 demoted: (1, 0, 2),
                 described: (3, 30 << 20),
-                t1c: [4120, 2050, 30, 1],
+                t1c: [4120, 2050, 30, 1, 9000],
                 split: Some((96, 88.4)),
                 t1d: [1, 0, 0, 2, 20, 0, 4, 0, 0, 0, 0, 0, 3, 0],
                 poison: true,
@@ -2712,7 +2720,7 @@ mod tests {
             ..Summary::default()
         };
         let text = s.text();
-        assert!(text.contains("breaks 10 (12 in all); split at title list 96 (draws before it 88.4 %); tables made for twins"), "{text}");
+        assert!(text.contains("breaks 10 (12 in all); split at title list 96 (draws before it 88.4 %); tables for twins"), "{text}");
         assert!(
             text.ends_with(
                 "frames 10; stopped crossing 3; shared copies 1; late slots 2; errors: carries left out 0, doubled barriers 0; \
@@ -2733,7 +2741,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("tables made for twins 412.0/frame, entries from B 205.0/frame; picks 3.0/frame (1 demoted by the marks); "),
+            text.contains("tables for twins made 412.0, reused 900.0/frame, entries from B 205.0/frame; picks 3.0/frame (1 demoted by the marks); "),
             "{text}"
         );
         assert!(text.contains("demotions 1 (0 after B was chosen; 2 in all); outside lookups 2.0/frame; "), "{text}");
@@ -3276,6 +3284,87 @@ void main() {
         crate::resource::unpair(this as usize, &pair);
         drop((heap, pair, a, b));
         release(this);
+    }
+
+    /// Tables spanning a twinned slot, kept per parity
+    /// (`crate::draw::TwinTables`): a second bind of a parity takes the
+    /// run made for the first; the other parity gets its own; a record
+    /// written, a pair let go or another epoch makes it again; a run a list
+    /// holds goes back only once let go.
+    #[test]
+    fn a_table_spanning_twins_is_kept_per_parity_and_made_again_after_a_write_or_a_pair_let_go() {
+        use crate::draw::{TwinTables, table_key};
+        TEST_COPIES.set(true);
+        let (even, odd) = (Slot::default(), Slot::default());
+        even.parity.store(0, Relaxed);
+        even.guessed_at.store(10, Relaxed);
+        odd.parity.store(1, Relaxed);
+        odd.guessed_at.store(11, Relaxed);
+        // Title memory of a table of four records.
+        let mut records = [[0u32; 8]; 4];
+        for (k, r) in records.iter_mut().enumerate() {
+            r[0] = 0x100 + k as u32;
+        }
+        let (heap, id) = (0x5000usize, 7u64);
+        let at = |first: u32| (heap, id, first);
+        let key = |records: &[[u32; 8]; 4], slot: &Slot| {
+            // SAFETY: the four records above.
+            ((heap, unsafe { table_key(records.as_ptr() as u64, 4, &[]) }), id, views_key(slot))
+        };
+        let mut kept = TwinTables::default();
+        // The first bind of the even parity finds none: made and kept.
+        let k_even = key(&records, &even);
+        assert_eq!(kept.find_in(k_even, 5), None);
+        assert!(kept.add_in(k_even, 100, 4, 5));
+        kept.let_go_in(at(100));
+        // The second takes it.
+        assert_eq!(kept.find_in(key(&records, &even), 5), Some(100), "the same parity reuses");
+        kept.let_go_in(at(100));
+        // The other parity gets its own.
+        let k_odd = key(&records, &odd);
+        assert_ne!(k_odd, k_even);
+        assert_eq!(kept.find_in(k_odd, 5), None);
+        assert!(kept.add_in(k_odd, 104, 4, 5));
+        assert!(!kept.add_in(k_odd, 108, 4, 5), "one run kept a key");
+        kept.let_go_in(at(104));
+        assert_eq!(kept.find_in(k_even, 5), Some(100));
+        assert_eq!(kept.find_in(k_odd, 5), Some(104));
+        kept.let_go_in(at(104));
+        // A record written: the next bind makes it again.
+        records[2][1] ^= 1;
+        let k_written = key(&records, &even);
+        assert_ne!(k_written, k_even);
+        assert_eq!(kept.find_in(k_written, 5), None, "a slot written is made again");
+        records[2][1] ^= 1;
+        assert_eq!(key(&records, &even), k_even);
+        // A pair let go: so does the next bind of either parity.
+        let before = views_key(&even);
+        let mut let_go = false;
+        if let Some(this) = target() {
+            if let Some((pair, b)) = title_pair(this) {
+                crate::resource::unpair(this as usize, &pair);
+                drop((pair, b));
+                let_go = true;
+            }
+            release(this);
+        }
+        if !let_go {
+            // (Without a card: what letting one go moves.)
+            GENERATION.fetch_add(1, Relaxed);
+        }
+        assert_ne!(views_key(&even), before);
+        assert_eq!(kept.find_in(key(&records, &even), 5), None, "a pair let go is made again");
+        assert_eq!(kept.find_in(key(&records, &odd), 5), None);
+        // Another epoch: no longer found; the run still held by a list goes
+        // back once that list lets it go, the other at once.
+        assert!(kept.taken_gone().is_empty());
+        assert_eq!(kept.find_in(k_even, 6), None, "stale");
+        kept.let_go_in(at(100));
+        assert_eq!(kept.taken_gone(), vec![(heap, id, 100, 4)]);
+        assert_eq!(kept.find_in(k_odd, 6), None);
+        assert_eq!(kept.taken_gone(), vec![(heap, id, 104, 4)]);
+        TEST_COPIES.set(false);
+        assert_eq!(views_key(&even), 0, "nothing kept by parity without the switch");
     }
 
     // ------------------------------------------ stage T1d: split, checks
