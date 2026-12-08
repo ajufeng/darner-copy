@@ -150,7 +150,7 @@ pub(crate) fn mode() -> Mode {
             ),
             Mode::Phase => tracing::info!(
                 budget_mb = budget_bytes() >> 20,
-                "DARNER_FRAME_TWINS=phase: second host copies by the list's place in the frame: B before the split (predicted per recording), A after it; B copied to A once at the split"
+                "DARNER_FRAME_TWINS=phase: second host copies by the list's place in the frame: B of a texture for a recording whose first lookup of it is as a target, else A; B copied to A once at the split"
             ),
             Mode::Off => {}
         }
@@ -174,14 +174,15 @@ pub(crate) fn copies() -> bool {
 }
 
 /// Whether the copy is chosen by the list's place in the frame
-/// (`DARNER_FRAME_TWINS=phase`): a recording whose key ([`recording_key`])
-/// landed before the split in each of the last [`PHASE_STREAK`] frames it
-/// was seen in, while the split is stable ([`phase_split`]), uses B; every
-/// other list A, which is what every descriptor shows, so nothing of twins
-/// happens on its binds. At submission, in the card's order ([`walk`]), the
-/// prelude of the frame's first list after the split copies B to A for every
-/// pair whose B a list of this frame wrote ([`Sim::switch_over`]); the
-/// carries keep any wrong guess right.
+/// (`DARNER_FRAME_TWINS=phase`), by role: a recording whose first lookup of
+/// a twinned texture is as a target uses B of it throughout, one whose first
+/// lookup is anything else A, which is what every descriptor shows ([`copy_in`]);
+/// a list that chose B of nothing binds as without the switch. At
+/// submission, in the card's order ([`walk`]), the prelude of the frame's
+/// first list after the stable split ([`phase_split`]) copies B to A for
+/// every pair whose B a list of this frame wrote ([`Sim::switch_over`]); the
+/// carries keep everything else right. A texture whose B a list after the
+/// split used is kept on A for [`STOP_FRAMES`] frames ([`Pair::stop`]).
 #[inline]
 pub(crate) fn phase() -> bool {
     #[cfg(test)]
@@ -473,12 +474,10 @@ pub(crate) struct Slot {
     /// may copy from them until its flight lands; the list's own states
     /// hold the destinations).
     held: Mutex<Vec<Arc<HostTexture>>>,
-    /// `=phase`: the recording's keys ([`recording_key`]; 0: none), taken
-    /// with the guess; by kind, a bit if it predicted B then; the `targets`
-    /// vote (0 none yet, 1 A, 2 B: [`vote`]).
-    keys: [AtomicU64; 2],
-    pred: AtomicU8,
-    vote: AtomicU8,
+    /// `=phase`: the textures the recording chose B of so far, folded (0:
+    /// none; [`copy_in`]): what views made for it hold good for
+    /// ([`views_key`]).
+    b_set: AtomicU64,
     /// `=phase`: as the walk found its last submission ([`phase_clean`]):
     /// 0 not walked, 1 clean, 2 not.
     clean: AtomicU8,
@@ -491,6 +490,8 @@ pub(crate) struct Chosen {
     pair: Option<Arc<Pair>>,
     /// Which copy: 0 A, 1 B.
     q: u8,
+    /// `=phase`: chosen at a lookup as a target ([`as_target`]).
+    target: bool,
 }
 
 /// A copy a list's prelude makes before the list: `to` (the copy the list
@@ -513,11 +514,7 @@ pub(crate) fn opened(slot: &Slot, reset: bool) {
     if reset {
         slot.walked.store(0, Relaxed);
         slot.guessed_at.store(0, Relaxed);
-        for k in &slot.keys {
-            k.store(0, Relaxed);
-        }
-        slot.pred.store(0, Relaxed);
-        slot.vote.store(0, Relaxed);
+        slot.b_set.store(0, Relaxed);
         slot.clean.store(0, Relaxed);
         *slot.uses.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if copies() {
@@ -542,29 +539,13 @@ static SOURCES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// 0.0, run `twc-5`), else the present count's.
 fn guess(slot: &Slot) {
     if phase() {
-        // (The recording's frame and key; parity 1: B, before the split.)
+        // (The recording's frame alone: the copy goes by each texture's
+        // first lookup, [`copy_in`].)
         let frame = match LATE.get() {
             0 => crate::queue::presented() + 1,
             frame => frame,
         };
-        let keys = LATE_KEYS.get();
-        let mut pred = 0u8;
-        {
-            let split = phase_split();
-            let learned = KEYS.lock().unwrap_or_else(|e| e.into_inner());
-            for (k, &key) in keys.iter().enumerate() {
-                slot.keys[k].store(key, Relaxed);
-                pred |= u8::from(predicted_in(learned.as_ref(), key, frame, split)) << k;
-            }
-        }
-        slot.pred.store(pred, Relaxed);
-        // (`targets`: A until the recording's first lookup of a twinned
-        // texture, [`vote`].)
-        let b = match kind_in_use() {
-            Some(k @ (KIND_OBJECT | KIND_ORDER)) => pred >> k & 1,
-            _ => 0,
-        };
-        slot.parity.store(b, Relaxed);
+        slot.parity.store(0, Relaxed);
         slot.guessed_at.store(frame, Relaxed);
         return;
     }
@@ -625,23 +606,30 @@ pub(crate) fn copy_in(
     // (A pair holds the copy A it was made for, and pins it: no other is
     // made while it lives. Checked all the same.)
     let pair = pair().filter(|p| Arc::ptr_eq(&p.a, &a));
-    // (`=phase`: the recording's first lookup of a twinned texture is its
-    // `targets` vote, which may give it B from here on.)
-    if phase() && pair.is_some() {
-        let _ = parity(slot);
-        vote(slot);
-    }
-    let mut c = Chosen { copy: a, pair, q: 0 };
+    // `=phase`: by the role of this first lookup of the texture in the
+    // recording: as a target B, anything else A.
+    let target = phase() && pair.is_some() && as_target();
+    let mut c = Chosen { copy: a, pair, q: 0, target };
     if let Some(p) = &c.pair
-        && parity(slot) == 1
-        && let Some(b) = p.b_in(slot.guessed_at.load(Relaxed), || make_b(&p.a))
+        && if phase() { target } else { parity(slot) == 1 }
+        && let Some(b) = p.b_in(guessed(slot), || make_b(&p.a))
     {
         c.copy = b;
         c.q = 1;
+        if phase() {
+            PH[PH_GIVEN_B].fetch_add(1, Relaxed);
+            slot.b_set.fetch_xor((key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, Relaxed);
+        }
     }
     let copy = c.copy.clone();
     chosen.insert(key, c);
     copy
+}
+
+/// The frame of `slot`'s recording, guessed now if not yet.
+fn guessed(slot: &Slot) -> u64 {
+    let _ = parity(slot);
+    slot.guessed_at.load(Relaxed)
 }
 
 /// `=1`: a recording goes on in a new part (a cut, `crate::list`): the part
@@ -654,15 +642,11 @@ pub(crate) fn hand_to(from: &Slot, to: &Slot) {
     }
     to.parity.store(from.parity.load(Relaxed), Relaxed);
     to.guessed_at.store(from.guessed_at.load(Relaxed), Relaxed);
-    for k in 0..2 {
-        to.keys[k].store(from.keys[k].load(Relaxed), Relaxed);
-    }
-    to.pred.store(from.pred.load(Relaxed), Relaxed);
-    to.vote.store(from.vote.load(Relaxed), Relaxed);
+    to.b_set.store(from.b_set.load(Relaxed), Relaxed);
     let chosen = from.chosen.lock().unwrap_or_else(|e| e.into_inner());
     let mut next = to.chosen.lock().unwrap_or_else(|e| e.into_inner());
     for (&key, c) in chosen.iter() {
-        next.entry(key).or_insert_with(|| Chosen { copy: c.copy.clone(), pair: c.pair.clone(), q: c.q });
+        next.entry(key).or_insert_with(|| Chosen { copy: c.copy.clone(), pair: c.pair.clone(), q: c.q, target: c.target });
     }
 }
 
@@ -688,7 +672,9 @@ pub(crate) fn views_key(slot: &Slot) -> u64 {
     if !copies() {
         return 0;
     }
-    let key = ((GENERATION.load(Relaxed) << 1) | u64::from(parity(slot))) + 1;
+    let mut key = ((GENERATION.load(Relaxed) << 1) | u64::from(parity(slot))) + 1;
+    // (`=phase`: the textures chosen B so far tell them apart.)
+    key ^= slot.b_set.load(Relaxed).rotate_left(17);
     // A frame for which a pair is told apart from the frames around it (not
     // yet in use, on A for that frame, paused: [`PairState`]) has views of
     // its own.
@@ -696,24 +682,33 @@ pub(crate) fn views_key(slot: &Slot) -> u64 {
     if frame <= FRAME_KEYED.load(Relaxed) {
         return (key ^ frame.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15)).max(1);
     }
-    key
+    key.max(1)
 }
 
 /// The latest frame for which some pair's copy may differ from what the
 /// parity says ([`views_key`]).
 static FRAME_KEYED: AtomicU64 = AtomicU64::new(0);
 
-/// Whether tables the list of `slot` binds are checked for twinned slots
-/// (`crate::draw::State::tables`): `=1` every list; `=phase` only a list
-/// given B (one given A reads what every descriptor shows).
-pub(crate) fn tables_for(slot: &Slot) -> bool {
-    copies() && (!phase() || parity(slot) == 1)
+/// Whether the recording of `slot` uses B of some texture: `=1` parity B;
+/// `=phase` B chosen of a texture so far.
+fn uses_some_b(slot: &Slot) -> bool {
+    if phase() { slot.b_set.load(Relaxed) != 0 } else { parity(slot) == 1 }
 }
 
-/// `=1`: the title's frame of the recording of `slot` if it has parity B
-/// (a table it binds in place reads copy A: `crate::descriptor::host::HostHeap::bound_in_place`).
+/// Whether tables the list of `slot` binds are checked for twinned slots
+/// (`crate::draw::State::tables`): `=1` every list; `=phase` only a list
+/// that chose B of some texture so far (one with A of all reads what every
+/// descriptor shows; a texture read through a table is looked up as read
+/// first, which chooses A).
+pub(crate) fn tables_for(slot: &Slot) -> bool {
+    copies() && (!phase() || uses_some_b(slot))
+}
+
+/// `=1`: the title's frame of the recording of `slot` if it uses B of some
+/// texture (a table it binds in place reads copy A:
+/// `crate::descriptor::host::HostHeap::bound_in_place`).
 pub(crate) fn in_place_frame(slot: &Slot) -> Option<u64> {
-    (copies() && parity(slot) == 1).then(|| slot.guessed_at.load(Relaxed))
+    (copies() && uses_some_b(slot)).then(|| guessed(slot))
 }
 
 /// `=1`: a table kept for twins was found changed and made again
@@ -1326,6 +1321,9 @@ struct PairState {
     /// and the pauses so far.
     paused: (u64, u64),
     pauses: u8,
+    /// `=phase`: recordings of frames before this one use A: a list after
+    /// the split used B ([`STOP_FRAMES`]).
+    stopped_until: u64,
 }
 
 impl PairState {
@@ -1337,6 +1335,23 @@ impl PairState {
             && frame >= self.active_from
             && self.on_a[frame as usize % FRAMES_TOLD] != frame + 1
             && !(self.paused.0..self.paused.1).contains(&frame)
+            && frame >= self.stopped_until
+    }
+}
+
+impl Pair {
+    /// `=phase`: a list after the split of frame `frame` used B: recordings
+    /// use A of it for [`STOP_FRAMES`] frames (counted); whether that began
+    /// now.
+    fn stop(&self, frame: u64) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.stopped_until > frame {
+            return false;
+        }
+        s.stopped_until = frame + STOP_FRAMES;
+        GENERATION.fetch_add(1, Relaxed);
+        PH[PH_STOPPED].fetch_add(1, Relaxed);
+        true
     }
 }
 
@@ -1520,24 +1535,22 @@ thread_local! {
     /// The title's frame of the recording this thread translates now
     /// ([`late`]; 0: none).
     static LATE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// `=phase`: the keys of that recording ([`recording_key`]; 0: none).
-    static LATE_KEYS: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
     /// `=phase`: the state the lookup made now is for ([`wanted`]; 0: none
     /// told).
     static WANTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// While it lives, lists recorded on this thread belong to a frame and keys.
-pub(crate) struct Late(u64, [u64; 2]);
+/// While it lives, lists recorded on this thread belong to `frame`.
+pub(crate) struct Late(u64);
 
 /// This thread translates a recording the title began in its frame `frame`
-/// (0: not known), of keys `keys` ([`recording_key`]), until the value
-/// returned is dropped (`crate::list::thin`'s `translate_on`).
-pub(crate) fn late(frame: u64, keys: [u64; 2]) -> Late {
+/// (0: not known) until the value returned is dropped
+/// (`crate::list::thin`'s `translate_on`).
+pub(crate) fn late(frame: u64) -> Late {
     if !on() {
-        return Late(0, [0; 2]);
+        return Late(0);
     }
-    Late(LATE.replace(frame), LATE_KEYS.replace(keys))
+    Late(LATE.replace(frame))
 }
 
 /// While it lives, a lookup on this thread is for a use in state `state`.
@@ -1545,8 +1558,8 @@ pub(crate) struct Wanted(u32);
 
 /// `=phase`: the lookups made until the value returned is dropped are for
 /// a use in state `state` (`crate::host::HostList::transition`): a
-/// recording's first lookup of a twinned texture as a render or depth
-/// target to write is what the `targets` key goes by ([`vote`]).
+/// recording's first lookup of a twinned texture as a target gives it B of
+/// that texture ([`copy_in`], [`as_target`]).
 pub(crate) fn wanted(state: u32) -> Wanted {
     Wanted(if phase() { WANTED.replace(state) } else { 0 })
 }
@@ -1563,17 +1576,12 @@ impl Drop for Late {
     fn drop(&mut self) {
         if on() {
             LATE.set(self.0);
-            LATE_KEYS.set(self.1);
         }
     }
 }
 
-// ------------------------------------------------- `=phase`: the predictor
+// ------------------------------------------------------ `=phase`: the split
 
-/// Frames in a row a key must land before the split in to be given B.
-const PHASE_STREAK: u32 = 32;
-/// Frames a key that used B after the split is given A.
-const PHASE_BLOCK: u64 = 600;
 /// The frames' splits the split in use is the median of, how many of them
 /// must lie within [`SPLIT_NEAR`] lists of it for it to be stable
 /// ([`phase_split`]), and how many lists before it a list must land to
@@ -1582,15 +1590,14 @@ const SPLIT_FRAMES: usize = 64;
 const SPLIT_STABLE_OF: usize = 56;
 const SPLIT_NEAR: u16 = 4;
 const SPLIT_BAND: u16 = 6;
-/// The most keys kept.
-const KEYS_MOST: usize = 8192;
 
 /// Where a list landed against the stable split.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Place {
     /// At least [`SPLIT_BAND`] lists before it.
     Before,
-    /// Nearer, at or before it: counted before it, learned as neither.
+    /// Nearer, at or before it: before it, but a texture whose B it used is
+    /// not taken out of use for that.
     Band,
     After,
 }
@@ -1616,114 +1623,14 @@ fn stable_split(splits: &VecDeque<u16>) -> Option<u16> {
     (splits.iter().filter(|&&s| s.abs_diff(m) <= SPLIT_NEAR).count() >= SPLIT_STABLE_OF).then_some(m)
 }
 
-/// The kinds of keys a recording's copy is predicted by
-/// (`DARNER_FRAME_TWINS_KEY`): the title's list object with its use count in
-/// the frame, the recording's begin order in its frame, and what the
-/// recording's first lookup of a twinned texture is for ([`vote`]).
-const KEY_KINDS: [&str; 3] = ["object", "order", "targets"];
-const KIND_OBJECT: usize = 0;
-const KIND_ORDER: usize = 1;
-const KIND_TARGETS: usize = 2;
-/// Frames a kind's counts for `auto` are taken over (two halves).
-const KIND_FRAMES: u64 = 128;
-
-/// `DARNER_FRAME_TWINS_KEY`: the kind asked for (`None`: `auto`).
-fn kind_asked() -> Option<usize> {
-    static KIND: OnceLock<Option<usize>> = OnceLock::new();
-    *KIND.get_or_init(|| {
-        let v = std::env::var("DARNER_FRAME_TWINS_KEY").ok()?;
-        KEY_KINDS.iter().position(|n| *n == v.trim())
-    })
-}
-
-/// The kind in use (`u8::MAX`: none yet: every list uses A).
-static KIND_IN_USE: AtomicU8 = AtomicU8::new(u8::MAX);
-
-fn kind_in_use() -> Option<usize> {
-    kind_asked().or_else(|| match KIND_IN_USE.load(Relaxed) {
-        u8::MAX => None,
-        k => Some(usize::from(k)),
-    })
-}
-
-/// Per kind over a stretch of frames: lists that landed surely before the
-/// split, of them those the kind gave B, and lists after it it gave B.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-struct KindCounts {
-    before: u64,
-    given: u64,
-    misses: u64,
-}
-
-/// `auto`: of the counts `counts` by kind, the kind with the largest share
-/// of lists before the split given B, of those with no miss (`None`: none
-/// gave any B).
-fn best_kind(counts: &[KindCounts; 3]) -> Option<usize> {
-    (0..3)
-        .filter(|&k| counts[k].misses == 0 && counts[k].given > 0)
-        .max_by(|&x, &y| {
-            let share = |k: usize| counts[k].given as f64 / counts[k].before.max(1) as f64;
-            share(x).total_cmp(&share(y))
-        })
-}
-
-/// `=phase`: the `targets` vote of the recording of `slot`, at its first
-/// lookup of a twinned texture: B if that lookup is for writing it as a
-/// render or depth target ([`wanted`]), else A. In use: the recording's
-/// copy from then on.
-fn vote(slot: &Slot) {
+/// `=phase`: whether the lookup made now is for a target: a render target,
+/// or a depth target to write or to read as one ([`wanted`]).
+fn as_target() -> bool {
     const RENDER_TARGET: u32 = 0x4;
     const DEPTH_WRITE: u32 = 0x10;
-    if slot.vote.load(Relaxed) != 0 {
-        return;
-    }
-    let target = WANTED.get() & (RENDER_TARGET | DEPTH_WRITE) != 0;
-    slot.vote.store(if target { 2 } else { 1 }, Relaxed);
-    if target && kind_in_use() == Some(KIND_TARGETS) && phase_split().is_some() {
-        slot.parity.store(1, Relaxed);
-    }
+    const DEPTH_READ: u32 = 0x20;
+    WANTED.get() & (RENDER_TARGET | DEPTH_WRITE | DEPTH_READ) != 0
 }
-
-/// What the walk learned of a recording key.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-struct KeyState {
-    /// Frames in a row (of those it was seen in) it landed before the split.
-    streak: u32,
-    /// The last frame it was seen in, and whether it was before then.
-    frame: u64,
-    before: bool,
-    /// Given A until this frame.
-    blocked_until: u64,
-}
-
-impl KeyState {
-    /// Seen landing in frame `frame`, before the split or not.
-    fn landed(&mut self, frame: u64, before: bool) {
-        if frame != self.frame {
-            self.streak = if before { self.streak.saturating_add(1) } else { 0 };
-            self.frame = frame;
-            self.before = before;
-        } else if !before && self.before {
-            // (Seen twice in a frame, once after the split.)
-            self.streak = 0;
-            self.before = false;
-        }
-    }
-
-    /// It used B after the split in frame `frame`: A for [`PHASE_BLOCK`]
-    /// frames, and the streak starts over.
-    fn wrong(&mut self, frame: u64) {
-        self.streak = 0;
-        self.blocked_until = frame + PHASE_BLOCK;
-    }
-
-    /// Whether a recording of it in frame `frame` uses B.
-    fn b(&self, frame: u64) -> bool {
-        self.streak >= PHASE_STREAK && frame >= self.blocked_until
-    }
-}
-
-static KEYS: Mutex<Option<HashMap<u64, KeyState>>> = Mutex::new(None);
 
 /// The stable split ([`phase_split`]): the title list, `u32::MAX` none.
 static PHASE_SPLIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
@@ -1737,83 +1644,10 @@ pub(crate) fn phase_split() -> Option<u16> {
     u16::try_from(PHASE_SPLIT.load(Relaxed)).ok()
 }
 
-/// Whether a recording of `key` (0: none) of frame `frame` is predicted
-/// to land before the split: then it uses B.
-/// With the keys learned `keys` and the stable split `split`.
-fn predicted_in(keys: Option<&HashMap<u64, KeyState>>, key: u64, frame: u64, split: Option<u16>) -> bool {
-    key != 0 && split.is_some() && keys.and_then(|m| m.get(&key)).is_some_and(|k| k.b(frame))
-}
-
-/// The walk saw `key` land in frame `frame`, before the split or not;
-/// `wrong`: it used B after the split (A for [`PHASE_BLOCK`] frames).
-fn key_landed(key: u64, frame: u64, before: bool, wrong: bool) {
-    if key == 0 {
-        return;
-    }
-    let mut keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
-    let keys = keys.get_or_insert_with(HashMap::new);
-    if keys.len() >= KEYS_MOST && !keys.contains_key(&key) {
-        keys.retain(|_, k| k.frame + FORGET_AFTER >= frame);
-        if keys.len() >= KEYS_MOST {
-            return;
-        }
-    }
-    let k = keys.entry(key).or_default();
-    k.landed(frame, before);
-    if wrong {
-        k.wrong(frame);
-    }
-}
-
-/// The use counts of the title's list objects in its frame, and the
-/// recordings begun in it ([`recording_key`]).
-static USES: Mutex<Option<(HashMap<usize, (u64, u32)>, (u64, u32))>> = Mutex::new(None);
-
-/// `=phase`: the keys of a recording the title begins now on its list object
-/// `list`: `object` (the object with its use count in the title's frame, the
-/// n-th recording of that object in the frame) and `order` (the recording's
-/// begin order in the frame); 0 without the mode. Called on the title's
-/// thread at its reset of the list (`crate::list::thin`).
-pub(crate) fn recording_key(list: usize) -> [u64; 2] {
-    if !phase() {
-        return [0; 2];
-    }
-    let frame = crate::queue::presented() + 1;
-    let mut uses = USES.lock().unwrap_or_else(|e| e.into_inner());
-    let (uses, begun) = uses.get_or_insert_with(Default::default);
-    if begun.0 != frame {
-        *begun = (frame, 0);
-    }
-    let order = begun.1;
-    begun.1 += 1;
-    let n = match uses.get_mut(&list) {
-        Some((f, n)) if *f == frame => {
-            *n += 1;
-            *n
-        }
-        Some(entry) => {
-            *entry = (frame, 0);
-            0
-        }
-        None => {
-            if uses.len() >= KEYS_MOST {
-                uses.retain(|_, (f, _)| *f + FORGET_AFTER >= frame);
-            }
-            uses.insert(list, (frame, 0));
-            0
-        }
-    };
-    // (The two kinds never meet: an order key has its top bit set.)
-    [
-        (((list as u64) ^ u64::from(n).wrapping_mul(0x9E37_79B9_7F4A_7C15)) & !(1 << 63)).max(1),
-        (1 << 63) | u64::from(order),
-    ]
-}
-
 /// `=phase`: whether the last submission of host list `list` landed before
-/// the split and used B of every twinned texture it used, with nothing
-/// carried into it: it may run before the previous frame's lists after the
-/// split. False for anything else, and without the mode. (For the reorder
+/// the split and touched every twinned texture it touched as B, with no
+/// carry into A in its prelude: it may run before the previous frame's
+/// lists after the split. False for anything else, and without the mode. (For the reorder
 /// that reads it at submission; nothing does yet.)
 #[allow(dead_code)]
 pub(crate) fn phase_clean(list: &crate::host::HostList) -> bool {
@@ -1821,20 +1655,32 @@ pub(crate) fn phase_clean(list: &crate::host::HostList) -> bool {
 }
 
 /// `=phase` counts since the start: switch-over copies and bytes, A to B
-/// carries and bytes, lists before and after the split, wrong copies (A
-/// before, B after), frames without a stable split, lists given B.
+/// carries and bytes, lists before and after the split, frames without a
+/// stable split, recordings x textures given B, B to A carries before the
+/// split and bytes, target lookups of twinned textures by lists before the
+/// split and of them those given B, textures taken out of use, lists before
+/// the split found clean ([`phase_clean`]).
 static PH: [AtomicU64; PH_N] = [const { AtomicU64::new(0) }; PH_N];
-const PH_N: usize = 10;
-const PH_GIVEN_B: usize = 9;
+const PH_N: usize = 14;
 const PH_SWITCH: usize = 0;
 const PH_SWITCH_BYTES: usize = 1;
 const PH_A_TO_B: usize = 2;
 const PH_A_TO_B_BYTES: usize = 3;
 const PH_BEFORE: usize = 4;
 const PH_AFTER: usize = 5;
-const PH_WRONG_A: usize = 6;
-const PH_WRONG_B: usize = 7;
-const PH_UNSTABLE: usize = 8;
+const PH_UNSTABLE: usize = 6;
+const PH_GIVEN_B: usize = 7;
+const PH_READ_CARRY: usize = 8;
+const PH_READ_CARRY_BYTES: usize = 9;
+const PH_PRE_TARGETS: usize = 10;
+const PH_PRE_TARGETS_B: usize = 11;
+const PH_STOPPED: usize = 12;
+const PH_CLEAN: usize = 13;
+
+/// `=phase`: frames a texture a list after the split used B of is kept on
+/// A, and frames the readers before the split are listed every.
+const STOP_FRAMES: u64 = 600;
+const READERS_EVERY: u64 = 2000;
 
 /// Uses of title textures in host lists that are not the title's.
 static OUTSIDE: AtomicU64 = AtomicU64::new(0);
@@ -2014,20 +1860,31 @@ fn carry_step(pair: &Pair, q: u8, first: First, wrote: bool, miss: bool, resubmi
     }
 }
 
-/// `=phase`: of a list that landed before the split (`before`) or not, the
-/// twinned textures it used A of before the split (it wrote the front
-/// directly) and B of after it.
-fn wrong_copies(chosen: &HashMap<usize, Chosen>, before: bool) -> (u64, u64) {
-    let mut wrong = (0, 0);
+/// `=phase`: a list that chose `chosen` landed at `place` in frame `frame`:
+/// a texture it used B of after the split is taken out of use
+/// ([`Pair::stop`]: a target writer after the split); before it, its target
+/// lookups are counted with those given B. Whether it touched A of a
+/// twinned texture.
+fn phase_landed(chosen: &HashMap<usize, Chosen>, frame: u64, place: Place) -> bool {
+    let mut touched_a = false;
     for c in chosen.values() {
         let Some(pair) = &c.pair else { continue };
-        if before && c.q == 0 && pair.state.lock().unwrap_or_else(|e| e.into_inner()).active {
-            wrong.0 += 1;
-        } else if !before && c.q == 1 {
-            wrong.1 += 1;
+        match place {
+            Place::After => {
+                if c.q == 1 {
+                    pair.stop(frame);
+                }
+            }
+            Place::Before | Place::Band => {
+                if c.target {
+                    PH[PH_PRE_TARGETS].fetch_add(1, Relaxed);
+                    PH[PH_PRE_TARGETS_B].fetch_add(u64::from(c.q == 1), Relaxed);
+                }
+                touched_a |= c.q == 0;
+            }
         }
     }
-    wrong
+    touched_a
 }
 
 /// `=phase`: the switch-over carries of `pairs` in frame `frame`
@@ -2240,13 +2097,13 @@ struct Sim {
     splits64: VecDeque<u16>,
     switched: u64,
     ph_at: [u64; PH_N],
-    /// `=phase`: by key kind, the counts of this half and the last of the
-    /// stretch `auto` chooses by ([`best_kind`]), the frame this half
-    /// began; the counts and the keys seen since the summary.
-    kinds: [[KindCounts; 3]; 2],
-    kinds_from: u64,
-    kinds_window: [KindCounts; 3],
-    keys_seen: [HashSet<u64>; 2],
+    /// `=phase`: where the list walked now landed ([`Sim::real`]); by
+    /// texture, the B to A carries into lists before the split since the
+    /// last listing of their readers (count, the programs at their first
+    /// use), and the frame of that listing.
+    place_now: Option<Place>,
+    readers: HashMap<usize, (u64, HashSet<Box<str>>)>,
+    readers_at: u64,
 }
 
 impl Sim {
@@ -2280,10 +2137,9 @@ impl Sim {
             splits64: VecDeque::new(),
             switched: 0,
             ph_at: [0; PH_N],
-            kinds: Default::default(),
-            kinds_from: 0,
-            kinds_window: Default::default(),
-            keys_seen: Default::default(),
+            place_now: None,
+            readers: HashMap::new(),
+            readers_at: 0,
         }
     }
 
@@ -2351,48 +2207,33 @@ impl Sim {
         }
     }
 
-    /// `=phase`: the list of `slot` landed at `place` in frame `frame`: each
-    /// kind of key is counted by what it gave the list (all three, whichever
-    /// is in use), the `object` and `order` keys learn where they landed (not
-    /// in the band near the split; a key that gave B after it gets A for
-    /// [`PHASE_BLOCK`] frames), and every [`KIND_FRAMES`] frames `auto`
-    /// chooses the kind in use over the last two such stretches.
-    fn landed(&mut self, slot: &Slot, frame: u64, place: Place) {
-        if frame >= self.kinds_from + KIND_FRAMES {
-            let sum: [KindCounts; 3] = std::array::from_fn(|k| KindCounts {
-                before: self.kinds[0][k].before + self.kinds[1][k].before,
-                given: self.kinds[0][k].given + self.kinds[1][k].given,
-                misses: self.kinds[0][k].misses + self.kinds[1][k].misses,
-            });
-            KIND_IN_USE.store(best_kind(&sum).map_or(u8::MAX, |k| k as u8), Relaxed);
-            self.kinds = [Default::default(), self.kinds[0]];
-            self.kinds_from = frame;
+    /// `=phase`: once in [`READERS_EVERY`] frames, the twinned textures B was
+    /// carried to A for more than once a frame in lists before the split
+    /// (readers through tables), the most first, with their size and the
+    /// programs at those lists' first use of them.
+    fn readers_listing(&mut self, frame: u64) {
+        if frame < self.readers_at + READERS_EVERY {
+            return;
         }
-        let pred = slot.pred.load(Relaxed);
-        let would = [pred & 1 != 0, pred & 2 != 0, slot.vote.load(Relaxed) == 2];
-        for (k, &b) in would.iter().enumerate() {
-            for c in [&mut self.kinds[0][k], &mut self.kinds_window[k]] {
-                match place {
-                    Place::Before => {
-                        c.before += 1;
-                        c.given += u64::from(b);
-                    }
-                    Place::After => c.misses += u64::from(b),
-                    Place::Band => {}
-                }
-            }
-        }
-        for k in 0..2 {
-            let key = slot.keys[k].load(Relaxed);
-            if key == 0 {
-                continue;
-            }
-            if self.keys_seen[k].len() < KEYS_MOST {
-                self.keys_seen[k].insert(key);
-            }
-            if place != Place::Band {
-                key_landed(key, frame, place == Place::Before, place == Place::After && would[k]);
-            }
+        let frames = frame - self.readers_at;
+        self.readers_at = frame;
+        let readers = std::mem::take(&mut self.readers);
+        let mut top: Vec<_> = readers.into_iter().filter(|(_, (n, _))| *n > frames).collect();
+        top.sort_unstable_by(|a, b| b.1.0.cmp(&a.1.0));
+        for (key, (n, progs)) in top.into_iter().take(8) {
+            let (id, bytes) = self.textures.get(&key).map_or((Ident::default(), 0), |t| (t.id, t.bytes));
+            let mut progs: Vec<&str> = progs.iter().map(|p| &**p).collect();
+            progs.sort_unstable();
+            tracing::info!(
+                "frame twins (phase): read before the split {}x{} f{} @{:#x} {:.1} MB: B to A {:.2}/frame; programs [{}]",
+                id.width,
+                id.height,
+                id.format,
+                id.at,
+                mb(bytes),
+                n as f64 / frames.max(1) as f64,
+                progs.join("], [")
+            );
         }
     }
 
@@ -2553,9 +2394,20 @@ impl Sim {
             if c.q == 1 && u.wrote {
                 pair.b_written.store(frame, Relaxed);
             }
-            if phase() && c.q == 1 && carry.is_some() {
-                PH[PH_A_TO_B].fetch_add(1, Relaxed);
-                PH[PH_A_TO_B_BYTES].fetch_add(pair.bytes, Relaxed);
+            if phase() && carry.is_some() {
+                if c.q == 1 {
+                    PH[PH_A_TO_B].fetch_add(1, Relaxed);
+                    PH[PH_A_TO_B_BYTES].fetch_add(pair.bytes, Relaxed);
+                } else if self.place_now.is_some_and(|p| p != Place::After) {
+                    // (A reader before the split: B to A.)
+                    PH[PH_READ_CARRY].fetch_add(1, Relaxed);
+                    PH[PH_READ_CARRY_BYTES].fetch_add(pair.bytes, Relaxed);
+                    let r = self.readers.entry(key).or_default();
+                    r.0 += 1;
+                    if r.1.len() < 8 {
+                        r.1.insert(uses.name(u.prog).into());
+                    }
+                }
             }
             // `DARNER_FRAME_TWINS_POISON=1`: the other copy left stale by this
             // list's write, poisoned in its prelude after the carry.
@@ -2742,13 +2594,7 @@ impl Sim {
             let ph_now = PH.each_ref().map(|c| c.load(Relaxed));
             let ph: [u64; PH_N] = std::array::from_fn(|k| ph_now[k] - self.ph_at[k]);
             self.ph_at = ph_now;
-            let phase_line = phase().then(|| PhaseLine {
-                ph,
-                split: phase_split(),
-                kinds: std::mem::take(&mut self.kinds_window),
-                keys: self.keys_seen.each_mut().map(|s| std::mem::take(s).len()),
-                in_use: kind_in_use(),
-            });
+            let phase_line = phase().then(|| PhaseLine { ph, split: phase_split() });
             s.on = Some(On {
                 t1c,
                 t1d,
@@ -2946,10 +2792,6 @@ struct PhaseLine {
     ph: [u64; PH_N],
     /// The stable split.
     split: Option<u16>,
-    /// By key kind in the window, and keys seen (`object`, `order`).
-    kinds: [KindCounts; 3],
-    keys: [usize; 2],
-    in_use: Option<usize>,
 }
 
 impl Summary {
@@ -3037,36 +2879,27 @@ impl Summary {
             Some(p) => {
                 let ph = &p.ph;
                 let mb_per = |b: u64| mb(b) / self.frames.max(1) as f64;
-                let kinds: Vec<String> = (0..3)
-                    .map(|k| {
-                        let c = p.kinds[k];
-                        let seen = if k < 2 { format!("{} keys seen, ", p.keys[k]) } else { String::new() };
-                        format!(
-                            "{} {seen}B to {:.1} % of lists before the split, {} B after it",
-                            KEY_KINDS[k],
-                            c.given as f64 * 100.0 / c.before.max(1) as f64,
-                            c.misses
-                        )
-                    })
-                    .collect();
                 (
                     "phase",
                     format!(
-                        "split {}; key in use {} ({}); lists given B {:.1}/frame, before the split {:.1} after it {:.1}/frame; \
-                         switch-over copies {:.1}/frame {:.1} MB; A->B copies {:.1}/frame {:.1} MB; \
-                         wrong copies: A before the split {:.1}, B after it {:.1}/frame; frames without a stable split {}; ",
+                        "split {}; recordings x textures given B {:.1}/frame; target uses before the split given B {:.1} % of {:.1}/frame; \
+                         B->A read carries before the split {:.1}/frame {:.1} MB; A->B carries {:.1}/frame {:.1} MB; \
+                         switch-over copies {:.1}/frame {:.1} MB; textures taken out of use {}; \
+                         lists clean {:.1} of {:.1} before the split ({:.1} after it)/frame; frames without a stable split {}; ",
                         p.split.map_or_else(|| "not stable".to_owned(), |s| format!("at title list {s}")),
-                        p.in_use.map_or("none", |k| KEY_KINDS[k]),
-                        kinds.join("; "),
                         per(ph[PH_GIVEN_B]),
-                        per(ph[PH_BEFORE]),
-                        per(ph[PH_AFTER]),
-                        per(ph[PH_SWITCH]),
-                        mb_per(ph[PH_SWITCH_BYTES]),
+                        ph[PH_PRE_TARGETS_B] as f64 * 100.0 / ph[PH_PRE_TARGETS].max(1) as f64,
+                        per(ph[PH_PRE_TARGETS]),
+                        per(ph[PH_READ_CARRY]),
+                        mb_per(ph[PH_READ_CARRY_BYTES]),
                         per(ph[PH_A_TO_B]),
                         mb_per(ph[PH_A_TO_B_BYTES]),
-                        per(ph[PH_WRONG_A]),
-                        per(ph[PH_WRONG_B]),
+                        per(ph[PH_SWITCH]),
+                        mb_per(ph[PH_SWITCH_BYTES]),
+                        ph[PH_STOPPED],
+                        per(ph[PH_CLEAN]),
+                        per(ph[PH_BEFORE]),
+                        per(ph[PH_AFTER]),
                         ph[PH_UNSTABLE]
                     ),
                 )
@@ -3176,24 +3009,25 @@ pub(crate) fn walk<'a>(lists: impl Iterator<Item = (&'a Slot, u64, (u32, bool))>
         }
         // `=phase`: where it landed: before the split (at or before it) or not.
         let place = if phase() && frame != 0 { phase_split().map(|s| place_of(sim.last_pos, s)) } else { None };
-        let before = place.map(|p| p != Place::After);
         if real {
             // (The frame's first list after the split copies B to A first.)
-            let mut carries = if before == Some(false) { sim.switch_over(frame) } else { Vec::new() };
-            let switched = !carries.is_empty();
-            let (own, wrong) = {
+            let mut carries = if place == Some(Place::After) { sim.switch_over(frame) } else { Vec::new() };
+            sim.place_now = place;
+            let read_carries = PH[PH_READ_CARRY].load(Relaxed);
+            let (own, touched_a) = {
                 let chosen = slot.chosen.lock().unwrap_or_else(|e| e.into_inner());
                 let own = sim.real(guess, guessed_at, frame, resubmitted, uses.as_deref(), &chosen);
-                (own, before.map(|b| wrong_copies(&chosen, b)))
+                (own, place.map(|p| phase_landed(&chosen, frame, p)))
             };
-            if let (Some(p), Some((on_a, on_b))) = (place, wrong) {
-                let b = p != Place::After;
-                PH[if b { PH_BEFORE } else { PH_AFTER }].fetch_add(1, Relaxed);
-                PH[PH_WRONG_A].fetch_add(on_a, Relaxed);
-                PH[PH_WRONG_B].fetch_add(on_b, Relaxed);
-                PH[PH_GIVEN_B].fetch_add(u64::from(guess == 1), Relaxed);
-                sim.landed(slot, frame, p);
-                let clean = b && on_a == 0 && own.is_empty() && !switched;
+            sim.place_now = None;
+            if let (Some(p), Some(touched_a)) = (place, touched_a) {
+                let before = p != Place::After;
+                PH[if before { PH_BEFORE } else { PH_AFTER }].fetch_add(1, Relaxed);
+                // (Clean: every twinned texture touched as B, nothing
+                // carried into A; carries into B are fine.)
+                let into_a = PH[PH_READ_CARRY].load(Relaxed) != read_carries;
+                let clean = before && !touched_a && !into_a;
+                PH[PH_CLEAN].fetch_add(u64::from(clean), Relaxed);
                 slot.clean.store(if clean { 1 } else { 2 }, Relaxed);
             } else if phase() {
                 slot.clean.store(2, Relaxed);
@@ -3206,6 +3040,9 @@ pub(crate) fn walk<'a>(lists: impl Iterator<Item = (&'a Slot, u64, (u32, bool))>
     if real && frame != 0 {
         sim.promote(frame);
         marked_check(frame, &mut sim.picks_at);
+        if phase() {
+            sim.readers_listing(frame);
+        }
     }
     if frame == 0 {
         return;
@@ -3631,7 +3468,7 @@ mod tests {
         let Some((this, pair, b)) = real_pair() else { return };
         let key = this as usize;
         let mut sim = Sim::new();
-        let chosen_b: HashMap<usize, Chosen> = [(key, Chosen { copy: b.clone(), pair: Some(pair.clone()), q: B })].into();
+        let chosen_b: HashMap<usize, Chosen> = [(key, Chosen { copy: b.clone(), pair: Some(pair.clone()), q: B, target: false })].into();
         let reads = uses_of(key, true, false, false, 1);
         // Frame 9 (odd, B): both lists read B, which A holds the content of.
         let first = sim.real(B, 9, 9, false, Some(&reads), &chosen_b);
@@ -3649,7 +3486,7 @@ mod tests {
         drop((chosen_b, first));
         assert!(!pair.done());
         // The next list uses A (demoted): A from B, then the pair may go.
-        let chosen_a: HashMap<usize, Chosen> = [(key, Chosen { copy: pair.a.clone(), pair: Some(pair.clone()), q: A })].into();
+        let chosen_a: HashMap<usize, Chosen> = [(key, Chosen { copy: pair.a.clone(), pair: Some(pair.clone()), q: A, target: false })].into();
         let carried = sim.real(A, 10, 10, false, Some(&reads), &chosen_a);
         assert_eq!(carried.len(), 1);
         assert!(Arc::ptr_eq(&carried[0].from, &b));
@@ -3707,7 +3544,7 @@ mod tests {
         let chosen = from.chosen.lock().unwrap();
         let mut next = to.chosen.lock().unwrap();
         for (&key, c) in chosen.iter() {
-            next.insert(key, Chosen { copy: c.copy.clone(), pair: c.pair.clone(), q: c.q });
+            next.insert(key, Chosen { copy: c.copy.clone(), pair: c.pair.clone(), q: c.q, target: c.target });
         }
     }
 
@@ -4232,57 +4069,88 @@ void main() {
 
     // ------------------------------------------------------------- `=phase`
 
-    /// A key is given B once it landed before the split in
-    /// [`PHASE_STREAK`] frames in a row it was seen in, and only while the
-    /// split is stable; one landing after the split (or B used there) gives
-    /// it A again, for [`PHASE_BLOCK`] frames when it used B.
+    /// `=phase`: each texture's copy goes by the role of the recording's
+    /// first lookup of it: as a render or depth target (written or read as
+    /// one) B, anything else A; later lookups keep it. A recording that chose
+    /// B of a texture has views of its own and has its tables checked.
     #[test]
-    fn the_predictor_gives_b_to_a_key_that_always_landed_before_the_split() {
-        let mut k = KeyState::default();
-        for f in 1..PHASE_STREAK as u64 {
-            k.landed(f, true);
-            k.landed(f, true);
+    fn the_copy_goes_by_the_role_of_the_first_lookup() {
+        let Some(this) = target() else { return };
+        let Some(a) = crate::resource::host_copy(this) else {
+            release(this);
+            return;
+        };
+        let pair = Arc::new(Pair::new(this as usize, a.clone(), Class::E1, Ident::default()));
+        pair.activate();
+        let Some(b) = pair.b_for(|| crate::resource::twin_b(this, &a)) else {
+            release(this);
+            return;
+        };
+        TEST_PHASE.set(true);
+        TEST_COPIES.set(true);
+        let from = pair.state.lock().unwrap().active_from;
+        let key = this as usize;
+        let no_b = |_: &HostTexture| -> Option<Arc<HostTexture>> { panic!("B is made") };
+        let pick = |slot: &Slot, state: u32| {
+            let _w = wanted(state);
+            copy_in(slot, true, key, a.clone(), || Some(pair.clone()), no_b)
+        };
+        for (state, is_b, what) in [(0x4, true, "a render target"), (0x10, true, "a depth target"), (0x20, true, "a read-only depth target"), (0x80 | 0x40, false, "a read"), (0x800, false, "a copy source"), (0x8, false, "unordered access")] {
+            let slot = Slot::default();
+            slot.guessed_at.store(from + 1, Relaxed);
+            let first = pick(&slot, state);
+            assert_eq!(Arc::ptr_eq(&first, &b), is_b, "{what}");
+            assert_eq!(tables_for(&slot), is_b, "{what}: tables checked");
+            // A later lookup in another role keeps it.
+            let later = pick(&slot, if is_b { 0x80 } else { 0x4 });
+            assert!(Arc::ptr_eq(&first, &later), "{what}: kept");
         }
-        assert!(!k.b(PHASE_STREAK as u64), "one frame short");
-        k.landed(PHASE_STREAK as u64, true);
-        assert!(k.b(PHASE_STREAK as u64 + 1));
-        let keys: HashMap<u64, KeyState> = [(7, k)].into();
-        assert!(predicted_in(Some(&keys), 7, 40, Some(5)));
-        assert!(!predicted_in(Some(&keys), 7, 40, None), "no stable split: A");
-        assert!(!predicted_in(Some(&keys), 8, 40, Some(5)), "an unknown key: A");
-        assert!(!predicted_in(Some(&keys), 0, 40, Some(5)), "no key: A");
-        // Seen after the split in a frame: the streak starts over.
-        let mut late = k;
-        late.landed(50, true);
-        late.landed(50, false);
-        assert!(!late.b(51));
-        // B used after the split: A for the block, though it lands before.
-        k.wrong(60);
-        for f in 61..61 + PHASE_BLOCK {
-            k.landed(f, true);
-            assert!(!k.b(f + 1) || f + 1 >= 60 + PHASE_BLOCK);
-        }
-        assert!(!k.b(60 + PHASE_BLOCK - 1));
-        assert!(k.b(60 + PHASE_BLOCK));
+        // Views of a recording with B of it are its own.
+        let (with_b, without) = (Slot::default(), Slot::default());
+        with_b.guessed_at.store(from + 1, Relaxed);
+        without.guessed_at.store(from + 1, Relaxed);
+        pick(&with_b, 0x4);
+        pick(&without, 0x80);
+        assert_ne!(views_key(&with_b), views_key(&without));
+        // A texture taken out of use (a list after the split used B): A for
+        // all, from the frame of the stop for STOP_FRAMES frames.
+        let stopped = PH[PH_STOPPED].load(Relaxed);
+        assert!(pair.stop(from + 2));
+        assert!(!pair.stop(from + 3), "once while it lasts");
+        assert!(PH[PH_STOPPED].load(Relaxed) > stopped);
+        let slot = Slot::default();
+        slot.guessed_at.store(from + 4, Relaxed);
+        assert!(Arc::ptr_eq(&pick(&slot, 0x4), &a), "stopped: A");
+        let slot = Slot::default();
+        slot.guessed_at.store(from + 2 + STOP_FRAMES, Relaxed);
+        assert!(Arc::ptr_eq(&pick(&slot, 0x4), &b), "the stop over");
+        TEST_PHASE.set(false);
+        TEST_COPIES.set(false);
+        drop((pair, a, b));
+        release(this);
     }
 
-    /// `=phase`: a recording without a key, or before anything is learned,
-    /// uses A; a title list object's recordings are told apart by their
-    /// count in the frame.
+    /// `=phase`: a list after the split that used B of a texture takes it out
+    /// of use; one before it counts its target lookups and whether it
+    /// touched A.
     #[test]
-    fn a_recording_with_no_learned_key_uses_a() {
-        TEST_PHASE.set(true);
-        let slot = Slot::default();
-        let _late = late(0, [0; 2]);
-        assert_eq!(parity(&slot), 0, "no key: A");
-        let first = recording_key(0x1000);
-        let second = recording_key(0x1000);
-        assert_ne!(first[KIND_OBJECT], second[KIND_OBJECT], "the n-th recording of a list object in a frame");
-        assert_ne!(first[KIND_ORDER], second[KIND_ORDER], "the begin order");
-        assert!(first.iter().all(|&k| k != 0));
-        assert_ne!(first[KIND_OBJECT], first[KIND_ORDER]);
-        TEST_PHASE.set(false);
-        assert_eq!(recording_key(0x1000), [0; 2], "none without the mode");
+    fn a_target_writer_after_the_split_takes_the_texture_out_of_use() {
+        let Some((this, pair, b)) = real_pair() else { return };
+        let from = pair.state.lock().unwrap().active_from;
+        let on_b: HashMap<usize, Chosen> = [(pair.key, Chosen { copy: b.clone(), pair: Some(pair.clone()), q: B, target: true })].into();
+        let on_a: HashMap<usize, Chosen> = [(pair.key, Chosen { copy: pair.a.clone(), pair: Some(pair.clone()), q: A, target: false })].into();
+        let (targets, given) = (PH[PH_PRE_TARGETS].load(Relaxed), PH[PH_PRE_TARGETS_B].load(Relaxed));
+        assert!(!phase_landed(&on_b, from + 5, Place::Before), "B only: clean");
+        assert!(phase_landed(&on_a, from + 5, Place::Band), "A touched");
+        assert!(PH[PH_PRE_TARGETS].load(Relaxed) > targets && PH[PH_PRE_TARGETS_B].load(Relaxed) > given);
+        assert!(pair.state.lock().unwrap().uses_b(from + 6), "still in use");
+        phase_landed(&on_a, from + 5, Place::After);
+        assert!(pair.state.lock().unwrap().uses_b(from + 6), "A after the split is right");
+        phase_landed(&on_b, from + 5, Place::After);
+        assert!(!pair.state.lock().unwrap().uses_b(from + 6), "B after the split: out of use");
+        assert!(pair.state.lock().unwrap().uses_b(from + 5 + STOP_FRAMES));
+        drop((on_a, on_b, pair, b));
+        release(this);
     }
 
     /// The split in use is the median of the last frames' splits, stable
@@ -4303,34 +4171,25 @@ void main() {
         assert_eq!(place_of(133, 133), Place::Band);
         assert_eq!(place_of(134, 133), Place::After);
         assert_eq!(place_of(0, 3), Place::Band);
-        // A key learns nothing in the band: its streak stays.
-        let mut k = KeyState { streak: 40, frame: 1, before: true, blocked_until: 0 };
-        k.landed(2, true);
-        assert_eq!(k.streak, 41);
     }
 
     #[test]
     fn the_phase_line_reads_as_designed() {
         let mut ph = [0u64; PH_N];
         ph[PH_GIVEN_B] = 700;
+        ph[PH_PRE_TARGETS] = 400;
+        ph[PH_PRE_TARGETS_B] = 360;
+        ph[PH_READ_CARRY] = 25;
+        ph[PH_READ_CARRY_BYTES] = 250 << 20;
         ph[PH_SWITCH] = 90;
         ph[PH_SWITCH_BYTES] = 900 << 20;
+        ph[PH_STOPPED] = 2;
+        ph[PH_CLEAN] = 1000;
+        ph[PH_BEFORE] = 1340;
+        ph[PH_AFTER] = 890;
         let s = Summary {
             frames: 10,
-            on: Some(On {
-                phase: Some(PhaseLine {
-                    ph,
-                    split: Some(133),
-                    kinds: [
-                        KindCounts { before: 1270, given: 0, misses: 0 },
-                        KindCounts { before: 1270, given: 600, misses: 3 },
-                        KindCounts { before: 1270, given: 1143, misses: 0 },
-                    ],
-                    keys: [400, 230],
-                    in_use: Some(KIND_TARGETS),
-                }),
-                ..On::default()
-            }),
+            on: Some(On { phase: Some(PhaseLine { ph, split: Some(133) }), ..On::default() }),
             ..Summary::default()
         };
         let text = s.text();
@@ -4338,60 +4197,19 @@ void main() {
         assert!(!text.contains("parity"), "{text}");
         assert!(
             text.contains(
-                "split at title list 133; key in use targets (object 400 keys seen, B to 0.0 % of lists before the split, 0 B after it; \
-                 order 230 keys seen, B to 47.2 % of lists before the split, 3 B after it; targets B to 90.0 % of lists before the split, 0 B after it); \
-                 lists given B 70.0/frame, before the split 0.0 after it 0.0/frame; switch-over copies 9.0/frame 90.0 MB; "
+                "split at title list 133; recordings x textures given B 70.0/frame; target uses before the split given B 90.0 % of 40.0/frame; \
+                 B->A read carries before the split 2.5/frame 25.0 MB; A->B carries 0.0/frame 0.0 MB; \
+                 switch-over copies 9.0/frame 90.0 MB; textures taken out of use 2; \
+                 lists clean 100.0 of 134.0 before the split (89.0 after it)/frame; frames without a stable split 0; "
             ),
             "{text}"
         );
     }
 
-    /// `targets`: a recording's first lookup of a twinned texture votes:
-    /// B if it is for writing it as a render or depth target, A otherwise;
-    /// the vote stays for the recording.
-    #[test]
-    fn the_targets_key_votes_by_the_first_lookup() {
-        TEST_PHASE.set(true);
-        let target = Slot::default();
-        {
-            let _w = wanted(0x4);
-            vote(&target);
-        }
-        assert_eq!(target.vote.load(Relaxed), 2, "a render target: B");
-        {
-            let _w = wanted(0x80);
-            vote(&target);
-        }
-        assert_eq!(target.vote.load(Relaxed), 2, "the first lookup's");
-        let depth = Slot::default();
-        {
-            let _w = wanted(0x10);
-            vote(&depth);
-        }
-        assert_eq!(depth.vote.load(Relaxed), 2, "a depth target: B");
-        let read = Slot::default();
-        {
-            let _w = wanted(0x80 | 0x40);
-            vote(&read);
-        }
-        assert_eq!(read.vote.load(Relaxed), 1, "a read: A");
-        let none = Slot::default();
-        vote(&none);
-        assert_eq!(none.vote.load(Relaxed), 1, "no state told: A");
-        TEST_PHASE.set(false);
-        // `auto`: the kind giving B to the most lists before the split, of
-        // those with no B after it.
-        let c = |before, given, misses| KindCounts { before, given, misses };
-        assert_eq!(best_kind(&[c(100, 0, 0), c(100, 0, 0), c(100, 0, 0)]), None);
-        assert_eq!(best_kind(&[c(100, 40, 0), c(100, 90, 2), c(100, 70, 0)]), Some(KIND_TARGETS));
-        assert_eq!(best_kind(&[c(100, 80, 0), c(100, 90, 2), c(100, 70, 0)]), Some(KIND_OBJECT));
-    }
-
     /// `=phase`: the switch-over at the frame's first list after the split
     /// copies B to A for the pairs whose B this frame wrote and whose A is
     /// stale; not for a pair written in another frame, one whose A holds it,
-    /// nor one on A for the frame (nothing wrote B). The wrong copies of a
-    /// list are told by where it landed.
+    /// nor one on A for the frame (nothing wrote B).
     #[test]
     fn the_switch_over_copies_only_what_this_frame_wrote_into_b() {
         let mut pairs = Vec::new();
@@ -4424,15 +4242,7 @@ void main() {
         assert_eq!(pairs[0].valid.load(Relaxed), 1 << A | 1 << B, "both hold it after");
         assert_eq!(pairs[1].valid.load(Relaxed), 1 << B);
         assert!(PH[PH_SWITCH].load(Relaxed) > switch);
-        // A list using A of pair 0 and B of pair 2.
-        let chosen: HashMap<usize, Chosen> = [
-            (pairs[0].key, Chosen { copy: pairs[0].a.clone(), pair: Some(pairs[0].clone()), q: A }),
-            (pairs[2].key, Chosen { copy: things[2].1.clone(), pair: Some(pairs[2].clone()), q: B }),
-        ]
-        .into();
-        assert_eq!(wrong_copies(&chosen, true), (1, 0), "before the split: A of one");
-        assert_eq!(wrong_copies(&chosen, false), (0, 1), "after it: B of one");
-        drop((carries, chosen, pairs));
+        drop((carries, pairs));
         for (this, b) in things {
             drop(b);
             release(this);
@@ -4487,13 +4297,13 @@ void main() {
         // B holds the content; another title texture (sharing A) reads A.
         pair.valid.store(1 << B, Relaxed);
         let other = this as usize + 8;
-        let chosen: HashMap<usize, Chosen> = [(other, Chosen { copy: a.clone(), pair: None, q: A })].into();
+        let chosen: HashMap<usize, Chosen> = [(other, Chosen { copy: a.clone(), pair: None, q: A, target: false })].into();
         let mut sim = Sim::new();
         let carried = sim.real(A, 10, 10, false, Some(&uses_many(&[(other, true, false, false)])), &chosen);
         assert!(carried.is_empty(), "not the other's pair: no carry into A in its name");
         assert_eq!(pair.valid.load(Relaxed), 1 << B);
         // Its own texture's use is still carried.
-        let own: HashMap<usize, Chosen> = [(this as usize, Chosen { copy: a.clone(), pair: None, q: A })].into();
+        let own: HashMap<usize, Chosen> = [(this as usize, Chosen { copy: a.clone(), pair: None, q: A, target: false })].into();
         assert_eq!(sim.real(A, 10, 10, false, Some(&uses_many(&[(this as usize, true, false, false)])), &own).len(), 1);
         *a.twin_of.lock().unwrap() = Weak::new();
         drop((chosen, own, pair, a, b));
@@ -4615,7 +4425,7 @@ void main() {
         pair.valid.store(1 << A, Relaxed);
         let mut sim = Sim::new();
         sim.poison_for_test = true;
-        let chosen: HashMap<usize, Chosen> = [(key, Chosen { copy: b.clone(), pair: Some(pair.clone()), q: B })].into();
+        let chosen: HashMap<usize, Chosen> = [(key, Chosen { copy: b.clone(), pair: Some(pair.clone()), q: B, target: false })].into();
         assert!(sim.real(B, 9, 9, false, Some(&uses_many(&[(key, false, true, true)])), &chosen).is_empty());
         assert_eq!(pair.valid.load(Relaxed), 1 << B);
         assert_eq!(sim.poisons.len(), 1);

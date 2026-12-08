@@ -389,10 +389,6 @@ pub(crate) struct Recording {
     /// The threads that translate it run later, when the title may have
     /// presented again (`crate::twins::late`).
     frame: u64,
-    /// `DARNER_FRAME_TWINS=phase`: its keys, the title's list object with
-    /// its use count in the frame and the begin order in the frame
-    /// (`crate::twins::recording_key`; 0: none).
-    keys: [AtomicU64; 2],
 }
 
 #[derive(Default)]
@@ -428,7 +424,6 @@ impl Recording {
             abandoned: AtomicBool::new(false),
             early: Arc::default(),
             frame: if crate::twins::on() { crate::queue::presented() + 1 } else { 0 },
-            keys: [const { AtomicU64::new(0) }; 2],
         }
     }
 
@@ -504,7 +499,7 @@ impl Recording {
         // until the stream is translated: added up once, not per draw.)
         let tally = crate::tally::gather();
         // (`DARNER_FRAME_TWINS`: what is recorded now is of the frame the title began it in.)
-        let _frame = crate::twins::late(self.frame, self.keys.each_ref().map(|k| k.load(Relaxed)));
+        let _frame = crate::twins::late(self.frame);
         #[cfg(not(test))]
         let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
         #[cfg(test)]
@@ -996,17 +991,7 @@ extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HR
     }
     // SAFETY: the title passes one of our lists.
     let kind = unsafe { (*this.cast::<List>()).kind };
-    let front = front(this);
-    front.begin(kind, pipeline);
-    // (`DARNER_FRAME_TWINS=phase`: the recording's key, this list object
-    // and its use count in the frame.)
-    if crate::twins::phase()
-        && let Some(recording) = &front.recording
-    {
-        for (k, key) in recording.keys.iter().zip(crate::twins::recording_key(this as usize)) {
-            k.store(key, Relaxed);
-        }
-    }
+    front(this).begin(kind, pipeline);
     S_OK
 }
 extern "system" fn list_reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
