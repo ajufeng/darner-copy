@@ -768,6 +768,8 @@ pub(crate) fn type_cut(this: This, why: crate::host::q2::Cut) {
         return;
     };
     q2::cut(why);
+    // (Held work goes with the part it was recorded in, [`held_out`].)
+    held_out(this, current);
     // (Also a part with no work in it: what it recorded, a barrier before
     // any work, stays where it was in the order.)
     current.hand_twins_to(&fresh);
@@ -810,6 +812,11 @@ pub(crate) fn stretch_cut(this: This) {
     let Some(fresh) = fresh_list_of(Engine::Compute) else {
         return;
     };
+    // What the title recorded but the layer holds back (the mesh pre-pass's
+    // run of draws, an indirect execution kept to merge with the next) goes
+    // into the direct part now: recorded later it would land in the compute
+    // list, which may hold no draw (the device was lost so, 2026-12-08).
+    held_out(this, current);
     fresh.stretch.begin();
     current.hand_twins_to(&fresh);
     current.close();
@@ -825,6 +832,17 @@ pub(crate) fn stretch_cut(this: This) {
             .unwrap_or_else(|e| e.into_inner())
             .replay(host);
     }
+}
+
+/// Before a cut to a host list of another type ([`type_cut`],
+/// [`stretch_cut`]): the work the layer holds back for the title's list
+/// `this` (the mesh pre-pass's run of draws, `DARNER_MESH_PREPASS`; an
+/// indirect execution held to merge with the next, `crate::indirect::merge`)
+/// is recorded into `current`, the part it was made in, in the title's order.
+#[cfg(windows)]
+fn held_out(this: This, current: &crate::host::HostList) {
+    flush_mesh_run(this, current, crate::mesh_prepass::End::Recorded);
+    current.flush_indirect();
 }
 
 /// The title's list type of `this` (0: direct).
