@@ -125,6 +125,7 @@ pub(crate) fn mode() -> Mode {
         let value = std::env::var("DARNER_FRAME_TWINS").ok();
         let mut mode = parse(value.as_deref());
         if mode == Mode::On
+            && !std::env::var("DARNER_FRAME_BESIDE").is_ok_and(|v| v.trim() == "1")
             && let Some(name) = second_queue()
         {
             tracing::error!(

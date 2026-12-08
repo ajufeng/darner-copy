@@ -124,10 +124,7 @@ pub(crate) fn on() -> bool {
             return false;
         }
         if one {
-            tracing::info!(
-                target: "darner_gpu::beside",
-                "DARNER_FRAME_BESIDE=1: only the check is built so far; running as =check (nothing on the card changes)"
-            );
+            return false;
         }
         let missing = missing(
             super::overlap(),
