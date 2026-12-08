@@ -4086,7 +4086,7 @@ impl State {
                 let View::Shader(resource, _) = view else {
                     continue;
                 };
-                let Some(texture) = crate::resource::host_resource(resource as This) else {
+                let Some(texture) = crate::resource::look_resource(resource as This) else {
                     continue;
                 };
                 // SAFETY: a live resource.
@@ -5472,6 +5472,8 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         mut sync: Option<&mut BakeSync>,
     ) {
+        // (`DARNER_FRAME_TWINS=1`: its lookups read descriptions only.)
+        let _look = crate::resource::looking();
         static RESCUED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
         let drained = crate::texture::ahead::drain();
         let mut settled = false;
@@ -5820,6 +5822,8 @@ impl State {
         if !bake_sources_on() {
             return None;
         }
+        // (`DARNER_FRAME_TWINS=1`: its lookups read descriptions only.)
+        let _look = crate::resource::looking();
         let mut n = [0u64; BAKE_SOURCE_COUNTS];
         n[0] = 1;
         for index in sources.unwrap_or_else(|| self.bake_sources(p, heap)) {
@@ -6170,6 +6174,8 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("DARNER_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return true;
         }
+        // (`DARNER_FRAME_TWINS=1`: its lookups read descriptions only.)
+        let _look = crate::resource::looking();
         /// Marks this thread as the pass's while it runs
         /// (`crate::descriptor::IN_TEXTURE_PASS`).
         struct InPass(bool);
@@ -7518,7 +7524,7 @@ impl State {
                 .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
                 .filter_map(|u| unordered_at((u.slot, u.table_offset_dwords)))
                 .find(|&(resource, _)| {
-                    crate::resource::host_resource(resource as This).is_some_and(|host| {
+                    crate::resource::look_resource(resource as This).is_some_and(|host| {
                         // SAFETY: a live resource.
                         let d = unsafe { host.GetDesc() };
                         d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == R11G11B10_FLOAT
@@ -7596,7 +7602,7 @@ impl State {
                 Some(m) => m.1,
                 None => self.user_value(true, slot, RootType::Table, 0),
             };
-            let host = crate::resource::host_resource(resource as This)?;
+            let host = crate::resource::look_resource(resource as This)?;
             // SAFETY: a live resource.
             let desc = unsafe { host.GetDesc() };
             let handle = heap.gpu_handle((start + offset * 4) / 32);
@@ -7760,7 +7766,7 @@ impl State {
                     }
                     let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
                     let View::Shader(resource, _) = view else { continue };
-                    let Some(host) = crate::resource::host_resource(resource as This) else { continue };
+                    let Some(host) = crate::resource::look_resource(resource as This) else { continue };
                     // SAFETY: a live resource.
                     let d = unsafe { host.GetDesc() };
                     let fits = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -9024,17 +9030,21 @@ impl State {
     /// its last entry and those it picks by a root constant, as a table
     /// made for the draw holds them ([`Self::tables`]).
     fn spans_twins(&self, group: &TableGroup, compute: bool) -> bool {
+        self.table_span(group, compute).is_some_and(|(host, first, n)| host.spans_twinned(first, n))
+    }
+
+    /// The host view heap, first title slot and slot count of the table
+    /// bound at `group`'s root parameter, as [`Self::spans_twins`] takes it.
+    fn table_span(&self, group: &TableGroup, compute: bool) -> Option<(&crate::descriptor::host::HostHeap, u32, u32)> {
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
-            return false;
+            return None;
         };
-        let Some(heap) = self.heap_of(table) else {
-            return false;
-        };
+        let heap = self.heap_of(table)?;
         if heap.samplers() {
-            return false;
+            return None;
         }
         let (Some(host), Some(first)) = (heap.host(), heap.index(table)) else {
-            return false;
+            return None;
         };
         let mut last = group.max_dword / 8;
         for index in &group.indexed {
@@ -9045,7 +9055,7 @@ impl State {
                 last = last.max(k);
             }
         }
-        host.spans_twinned(first, last + 1)
+        Some((host, first, last + 1))
     }
 
     /// The descriptors a shader reads through tables. Tables holding a
@@ -9177,11 +9187,22 @@ impl State {
         if twins {
             for group in &plan.groups {
                 let slot = group.slot;
-                if !selected_slot(&fresh, slot) && self.spans_twins(group, compute) {
+                if selected_slot(&fresh, slot) {
+                    continue;
+                }
+                let Some((host, first, n)) = self.table_span(group, compute) else { continue };
+                if host.spans_twinned(first, n) {
                     fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
                     twin_tables[usize::from(slot / 64)] |= 1u64 << (slot % 64);
                     crate::tally::add(&TABLES[1], 1);
                     crate::twins::table_rebuilt();
+                } else {
+                    // Bound in place: a slot of it set later to show a
+                    // twinned texture's copy A (deferred mirroring, the
+                    // texture pass, the title's own write before the list
+                    // runs) refuses that texture
+                    // (`HostHeap::bound_in_place`).
+                    host.bound_in_place(first, n);
                 }
             }
         }
@@ -9645,6 +9666,19 @@ impl State {
             crate::copystat::stage("tables.new", &mut mark);
             made.push((slot, first * 32));
         }
+        // `DARNER_FRAME_TWINS=1`: a table spanning a twinned slot that could
+        // not be made for the list (not on 32 bytes, past the most a table
+        // takes) is bound in place: its twinned textures are refused.
+        if twins {
+            for group in &plan.groups {
+                if selected_slot(&twin_tables, group.slot)
+                    && !made.iter().any(|m| m.0 == group.slot)
+                    && let Some((host, first, n)) = self.table_span(group, compute)
+                {
+                    host.refuse_twinned_span(first, n);
+                }
+            }
+        }
         made
     }
 
@@ -10055,7 +10089,7 @@ impl State {
                     return false;
                 } else {
                     let twin = crate::resource::twin_resource(r as This).map(|t| t.as_raw() as usize);
-                    let host = crate::resource::host_resource(r as This).map(|t| t.as_raw() as usize);
+                    let host = crate::resource::look_resource(r as This).map(|t| t.as_raw() as usize);
                     if twin.is_none() && host.is_none() {
                         return false;
                     }
@@ -11613,7 +11647,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                     .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()))
             });
             if !aliased
-                && let Some(t) = crate::resource::host_copy(*resource as This)
+                && let Some(t) = crate::resource::look_copy(*resource as This)
                 && t.flags() & 0x7 == 0
             {
                 // (A texture the title writes: no target, depth or unordered
@@ -11652,14 +11686,14 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 static READS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 // Only textures the card writes (targets, depth, unordered access), not materials.
                 if *READS.get_or_init(|| crate::switch::on("DARNER_DUMP_READS"))
-                    && crate::resource::host_copy(*resource as This).is_some_and(|t| t.flags() & 0x7 != 0)
+                    && crate::resource::look_copy(*resource as This).is_some_and(|t| t.flags() & 0x7 != 0)
                 {
                     crate::capture::note_target(*resource as This);
                 }
             }
             #[cfg(feature = "diagnostics")]
             if tracing::enabled!(tracing::Level::DEBUG)
-                && let Some(t) = crate::resource::host_resource(*resource as This)
+                && let Some(t) = crate::resource::look_resource(*resource as This)
             {
                 // SAFETY: a live resource.
                 let d = unsafe { t.GetDesc() };

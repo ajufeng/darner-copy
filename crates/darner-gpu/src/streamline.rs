@@ -2047,7 +2047,7 @@ fn validate(up: &Upscale) -> Result<(), &'static str> {
         if !crate::resource::is_resource(resource) {
             return Err("a texture of the upscaling is no resource of ours");
         }
-        let Some(copy) = crate::resource::host_copy(resource) else {
+        let Some(copy) = crate::resource::look_copy(resource) else {
             return Err("a texture of the upscaling has no host copy (a buffer?)");
         };
         let wanted = if i == OUTPUT { plan::output_state(state) } else { plan::input_state(state) };
@@ -2117,7 +2117,7 @@ fn fg_inputs_aliased(up: &Upscale) -> bool {
     crate::alias_rt::strict()
         && [DEPTH, MOTION]
             .iter()
-            .any(|&i| crate::resource::host_copy(up.resources[i].0).is_some_and(|t| t.aliased_rt.is_some()))
+            .any(|&i| crate::resource::look_copy(up.resources[i].0).is_some_and(|t| t.aliased_rt.is_some()))
 }
 
 fn fg_snapshots_enabled() -> bool {
@@ -3016,7 +3016,7 @@ pub(crate) fn before_target_draw(
     pipeline: &crate::pipeline::host::HostPipeline,
     triangle: bool,
 ) {
-    let Some(texture) = crate::resource::host_resource(target) else { return };
+    let Some(texture) = crate::resource::look_resource(target) else { return };
     let shown = texture.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Relaxed) == shown) {
         return;

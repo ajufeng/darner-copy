@@ -28,7 +28,8 @@ pub(crate) fn host_texture(list: &HostList, resource: This, state: u32) -> Optio
 /// Prepares a title-authored input with the alias, upload and depth twin
 /// rules a compute shader's resource view has in the renderer.
 pub(crate) fn prepare_input(list: &HostList, resource: This) -> Option<()> {
-    let texture = crate::resource::host_resource(resource)?;
+    // (Its description only: whether the title fills it.)
+    let texture = crate::resource::look_resource(resource)?;
     let aliased = crate::resource::alias_of(resource).is_some_and(|source| crate::texture::alias(list, resource, source.get()));
     if !aliased && crate::texture::title_written(texture) {
         crate::texture::upload_from(list, resource, 0);

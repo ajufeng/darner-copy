@@ -3510,6 +3510,9 @@ struct PreludePlan {
     /// uses from the one that holds the texture's latest content
     /// (`crate::twins::carries`), recorded with the twin copies.
     carries: Vec<crate::twins::Carry>,
+    /// `DARNER_FRAME_TWINS_POISON=1`: stale copies overwritten with a marker
+    /// after everything else of the plan (`crate::twins::poison_op`).
+    poisons: Vec<crate::twins::PoisonOp>,
     aliasing: Vec<D3D12_RESOURCE_BARRIER>,
     to_copy: Vec<D3D12_RESOURCE_BARRIER>,
     barriers: Vec<D3D12_RESOURCE_BARRIER>,
@@ -3813,7 +3816,7 @@ impl PreludePlan {
                 kind |= q2::PRE_LEGAL;
             }
         }
-        if !self.syncs.is_empty() || !self.carries.is_empty() {
+        if !self.syncs.is_empty() || !self.carries.is_empty() || !self.poisons.is_empty() {
             kind |= q2::PRE_TWINS;
         }
         if !self.uploads.is_empty() {
@@ -13529,7 +13532,12 @@ impl Host {
         crate::twins::walk(
             runs.iter()
                 .filter(|run| run.mark_kind == crate::marks::ListKind::Title)
-                .map(|run| (&run.frame_twins, run.recording())),
+                .map(|run| {
+                    // (The title's draws recorded into it, and whether it goes
+                    // on a recording begun before it: the twins' split.)
+                    let (draws, _, continued) = run.stretch.work();
+                    (&run.frame_twins, run.recording(), (draws, continued))
+                }),
         );
         // `DARNER_FRAME_BESIDE=check`: what the learner says of these lists.
         let beside_view = q2::beside::view(runs);
@@ -13583,7 +13591,7 @@ impl Host {
                 let mut carrying = vec![false; runs.len()];
                 for (run, job) in &pending_preludes {
                     with_prelude[*run] = true;
-                    carrying[*run] = job.plans().any(|p| !p.carries.is_empty());
+                    carrying[*run] = job.plans().any(|p| !p.carries.is_empty() || !p.poisons.is_empty());
                 }
                 let few_runs: Vec<few::Run> = runs
                     .iter()
@@ -15577,7 +15585,7 @@ impl HostList {
         if !crate::alias_rt::strict() {
             return true;
         }
-        let Some(copy) = crate::resource::host_copy(resource) else { return true };
+        let Some(copy) = crate::resource::look_copy(resource) else { return true };
         let Some(fp) = &copy.aliased_rt else { return true };
         let held = self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner()).held_by(copy.serial, fp);
         if !held {
@@ -16209,7 +16217,39 @@ impl HostList {
         // `DARNER_FRAME_TWINS=1`: the carries the walk found for this
         // submission of the list, in the same order (`crate::twins::walk`;
         // none otherwise).
-        let carries = crate::twins::carries(&self.frame_twins);
+        let mut carries = crate::twins::carries(&self.frame_twins);
+        // A copy's ends each in one copy state for the whole prelude (its
+        // copies are recorded between one barrier call into the copy states
+        // and one out): a carry naming a texture another copy of the prelude
+        // names in the other role, or a texture as both its ends, cannot be
+        // recorded so and is left out, counted as an error
+        // (`crate::twins::prelude_conflict`; none since a pair is only ever
+        // carried for its own texture).
+        if !carries.is_empty() {
+            let mut roles: ByCopy<u32> = ByCopy::default();
+            for (depth, twin, colour) in &syncs {
+                let (from, to) = if *colour { (depth, &twin.colour) } else { (&twin.colour, depth) };
+                roles.insert(std::sync::Arc::as_ptr(from) as usize, COPY_SOURCE);
+                roles.insert(std::sync::Arc::as_ptr(to) as usize, COPY_DEST);
+            }
+            carries.retain(|c| {
+                let (from, to) = (std::sync::Arc::as_ptr(&c.from) as usize, std::sync::Arc::as_ptr(&c.to) as usize);
+                let fits = from != to
+                    && roles.get(&from).is_none_or(|&s| s == COPY_SOURCE)
+                    && roles.get(&to).is_none_or(|&s| s == COPY_DEST);
+                if fits {
+                    roles.insert(from, COPY_SOURCE);
+                    roles.insert(to, COPY_DEST);
+                } else {
+                    crate::twins::prelude_conflict(&c.from, &c.to);
+                }
+                fits
+            });
+        }
+        // `DARNER_FRAME_TWINS_POISON=1`: the copies the walk left stale in
+        // this list, overwritten with a marker after everything else of the
+        // prelude (`crate::twins::poisons`).
+        let poisons = crate::twins::poisons(&self.frame_twins);
         // (`DARNER_OVERLAP_CENSUS=1`: each the list's read of its source and
         // whole write of its destination, ahead of what the list noted.)
         for carry in &carries {
@@ -16222,6 +16262,7 @@ impl HostList {
             && aliased_prelude.is_empty()
             && card.is_none()
             && carries.is_empty()
+            && poisons.is_empty()
         {
             return None;
         }
@@ -16262,7 +16303,11 @@ impl HostList {
                 for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
                     let key = std::sync::Arc::as_ptr(texture) as usize;
                     let real = texture.state.load(Ordering::Relaxed);
-                    copying.insert(key, state);
+                    // (Named again in the same role: its barriers are
+                    // planned already, one desc a texture a call.)
+                    if copying.insert(key, state).is_some() {
+                        continue;
+                    }
                     if real != state {
                         to_copy.push(transition(
                             &texture.texture,
@@ -16331,9 +16376,20 @@ impl HostList {
                 aliasing.push(crate::alias_rt::aliasing_barrier(&copy.texture));
             }
         }
+        // `DARNER_FRAME_TWINS=1`: one desc a texture in each barrier call
+        // (named otherwise as an error, `crate::twins::prelude_doubled`).
+        if crate::twins::copies() {
+            crate::twins::prelude_doubled(&to_copy);
+            crate::twins::prelude_doubled(&barriers);
+        }
+        // The poisons' barriers and clears, from each copy's tracked state,
+        // which this list does not change (it uses the other copy).
+        let poisons: Vec<crate::twins::PoisonOp> = poisons.into_iter().filter_map(crate::twins::poison_op).collect();
+        legal &= poisons.is_empty();
         if barriers.is_empty()
             && syncs.is_empty()
             && carries.is_empty()
+            && poisons.is_empty()
             && uploads.is_empty()
             && detiles.is_empty()
             && aliasing.is_empty()
@@ -16345,6 +16401,7 @@ impl HostList {
         Some(PreludePlan {
             syncs,
             carries,
+            poisons,
             aliasing,
             to_copy,
             barriers,
@@ -16442,6 +16499,12 @@ impl HostList {
                     }
                     for (copy, state, init) in &plan.activations {
                         crate::alias_rt::record_activation(list, &copy.texture, copy.flags(), *state, true, *init);
+                    }
+                    if !plan.poisons.is_empty() {
+                        let _m = crate::marks::event_n(list, "prelude: frame twins' poison", plan.poisons.len() as u64);
+                        for poison in &plan.poisons {
+                            crate::twins::record_poison(list, poison);
+                        }
                     }
                     // Buffers only: the textures' states above are not touched.
                     for staging in &plan.detiles {

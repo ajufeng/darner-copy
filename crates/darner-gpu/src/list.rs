@@ -2294,7 +2294,7 @@ extern "system" fn copy_texture_region(
                 if made.is_err() && REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 16 {
                     return;
                 }
-                let source = crate::resource::host_resource(src.resource).map(|r| {
+                let source = crate::resource::look_resource(src.resource).map(|r| {
                     // SAFETY: a live resource.
                     let d = unsafe { r.GetDesc() };
                     format!("{}x{} f{} mips {}", d.Width, d.Height, d.Format.0, d.MipLevels)
@@ -3044,7 +3044,7 @@ pub(crate) fn clear_uav_on_host(
     let Some(host) = crate::host::host() else {
         return false;
     };
-    if crate::resource::host_resource(resource).is_none() {
+    if crate::resource::look_resource(resource).is_none() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!("a clear of a buffer's unordered access view: not done"));
         return false;

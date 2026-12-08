@@ -196,6 +196,59 @@ fn budget_bytes() -> u64 {
     *MB.get_or_init(|| std::env::var("DARNER_FRAME_TWINS_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024)) << 20
 }
 
+/// `DARNER_FRAME_TWINS_SHARE`: the percent of a frame's draws by which its
+/// early and geometry part has ended (88): the split ([`Sim::split`]).
+fn twins_share() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DARNER_FRAME_TWINS_SHARE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(88).clamp(1, 100))
+}
+
+/// `DARNER_FRAME_TWINS_SPLIT=<n>`: the split fixed at title list `n`.
+fn split_fixed() -> Option<u16> {
+    static N: OnceLock<Option<u16>> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DARNER_FRAME_TWINS_SPLIT").ok().and_then(|v| v.trim().parse().ok()))
+}
+
+/// `DARNER_FRAME_TWINS_ALL=1`: every texture E1 or E2 is eligible, whether
+/// or not it crosses the split (tests).
+fn all_eligible() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_FRAME_TWINS_ALL").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Frames learned before a split is used.
+const SPLIT_FIRST: usize = 8;
+
+/// The median of `values` (the upper one of an even count).
+fn median_of(values: impl Iterator<Item = u16>) -> Option<u16> {
+    let mut v: Vec<u16> = values.collect();
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_unstable();
+    Some(v[v.len() / 2])
+}
+
+/// Whether a texture with frame uses `ring` crosses `split`: its median
+/// first write at or before it, its median last read after it (frame
+/// twins exist for frame N+1's early and geometry lists to run beside frame
+/// N's lighting: only what the first part writes and the second reads needs
+/// a second copy).
+fn crosses_split(ring: &VecDeque<FrameUse>, split: u16) -> bool {
+    let first_write = median_of(ring.iter().map(|f| f.first_write).filter(|&p| p != NONE));
+    let last_read = median_of(ring.iter().map(|f| f.last_read).filter(|&p| p != NONE));
+    matches!((first_write, last_read), (Some(w), Some(r)) if w <= split && r > split)
+}
+
+/// Whether frame use `f` crosses `split` (its own frame).
+fn frame_crosses(f: &FrameUse, split: u16) -> bool {
+    f.first_write != NONE && f.last_read != NONE && f.first_write <= split && f.last_read > split
+}
+
+/// A pair whose texture's frames have not crossed the split for this many
+/// frames is demoted.
+const UNCROSSED_FRAMES: u64 = 32;
+
 /// A texture's first use in a list or a frame.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum First {
@@ -382,6 +435,9 @@ pub(crate) struct Slot {
     /// entry a submission in the walk's order, taken by its preludes in the
     /// same order ([`walk`], [`carries`]).
     carries: Mutex<VecDeque<Vec<Carry>>>,
+    /// `=1` with `DARNER_FRAME_TWINS_POISON=1`: the copies to poison, one
+    /// entry a submission as `carries` ([`poisons`]).
+    poisons: Mutex<VecDeque<Vec<Arc<HostTexture>>>>,
     /// `=1`: the carries' sources, held until the list is reset (the card
     /// may copy from them until its flight lands; the list's own states
     /// hold the destinations).
@@ -652,6 +708,304 @@ pub(crate) fn picked(name: &str) {
     }
 }
 
+// --------------------------------------------- stage T1d: checks and poison
+
+/// Counts since the start: title textures that share a twinned texture's
+/// copy A (its pair refused, `crate::resource::host_copy_in`); carries left
+/// out of a prelude for a texture in two roles ([`prelude_conflict`]);
+/// prelude barrier calls naming a texture twice ([`prelude_doubled`]);
+/// pairs refused because a view heap slot turned to show their A while a
+/// table spanning it was bound in place ([`slot_turned`]); copies poisoned
+/// by kind (render target, depth, unordered access); copies not poisoned,
+/// by why ([`UNPOISONED_NAMES`]); pairs demoted because their texture
+/// stopped crossing the split ([`Sim::promote`]).
+static T1D: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+const D_SHARED: usize = 0;
+const D_CONFLICT: usize = 1;
+const D_DOUBLED: usize = 2;
+const D_LATE_SLOT: usize = 3;
+const D_POISONED: usize = 4;
+const D_UNPOISONED: usize = 7;
+const UNPOISONED_NAMES: [&str; 5] = ["no second copy", "not 2D or multisampled", "typeless with no typed view", "no target, depth or unordered access", "unordered access to an integer format"];
+const D_UNCROSSED: usize = 12;
+/// Lines logged one by one for the errors above.
+const ERROR_LINES: u64 = 16;
+
+/// A view heap slot that a table bound in place spans (in this frame or
+/// the last) was set to show copy A (host texture `raw`) of an active
+/// pair, or a table spanning such a slot was bound in place: the list reads
+/// A whichever copy it chose. The pair is demoted (refused for new
+/// recordings).
+pub(crate) fn slot_turned(raw: usize) {
+    let Some(pair) = pair_of_raw(raw) else { return };
+    let active = pair.state.lock().unwrap_or_else(|e| e.into_inner()).active;
+    if active && pair.demote() {
+        DEMOTED[0].fetch_add(1, Relaxed);
+        if T1D[D_LATE_SLOT].fetch_add(1, Relaxed) < ERROR_LINES {
+            tracing::info!(
+                "frame twins: demoted {}x{} f{} @{:#x}: a table bound in place reads a slot that shows its copy A",
+                pair.id.width,
+                pair.id.height,
+                pair.id.format,
+                pair.id.at
+            );
+        }
+    }
+}
+
+/// A title texture uses a twinned texture's copy A as its own host copy.
+pub(crate) fn shared_copy() {
+    T1D[D_SHARED].fetch_add(1, Relaxed);
+}
+
+/// A prelude left out the carry `from` -> `to`: one of them is named in
+/// the other role by another copy of the prelude, or they are one texture.
+/// An error: named, counted.
+pub(crate) fn prelude_conflict(from: &HostTexture, to: &HostTexture) {
+    use windows::core::Interface;
+    if T1D[D_CONFLICT].fetch_add(1, Relaxed) < ERROR_LINES {
+        tracing::error!(
+            from = format_args!("{:#x}", from.texture.as_raw() as usize),
+            to = format_args!("{:#x}", to.texture.as_raw() as usize),
+            "frame twins: a carry left out of a prelude: a texture in two roles (copy source and destination) or both ends one texture"
+        );
+    }
+}
+
+/// `barriers`, one call of a prelude: an error is named and counted if a
+/// texture has two transition descs in it.
+pub(crate) fn prelude_doubled(barriers: &[windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER]) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    use windows::core::Interface;
+    if barriers.len() < 2 {
+        return;
+    }
+    let raw = |b: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER| -> Option<usize> {
+        if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+            return None;
+        }
+        // SAFETY: a transition barrier's union member.
+        let t = unsafe { &b.Anonymous.Transition };
+        t.pResource.as_ref().map(|r| r.as_raw() as usize)
+    };
+    let mut seen: Vec<usize> = barriers.iter().filter_map(raw).collect();
+    seen.sort_unstable();
+    let doubled = seen.windows(2).filter(|w| w[0] == w[1]).count() as u64;
+    if doubled > 0 && T1D[D_DOUBLED].fetch_add(doubled, Relaxed) < ERROR_LINES {
+        tracing::error!(doubled, "frame twins: a prelude barrier call names a texture in two descs");
+    }
+}
+
+/// `DARNER_FRAME_TWINS_POISON=1` (with `=1`; off by default): a copy the
+/// walk leaves stale (the list writes the other one: the mask becomes that
+/// one) is overwritten with a marker in that list's prelude, so a read of
+/// a stale copy shows (magenta; depth 0.5, stencil 0xAA). The mask does
+/// not change: the copy was stale already; a carry into it later
+/// overwrites it whole.
+pub(crate) fn poison_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    copies() && *ON.get_or_init(|| std::env::var("DARNER_FRAME_TWINS_POISON").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `=1` with the poison: the copies to poison in the prelude of the next
+/// submission of `slot`'s recording (in the walk's order, as [`carries`]);
+/// held until the list is reset.
+pub(crate) fn poisons(slot: &Slot) -> Vec<Arc<HostTexture>> {
+    if !copies() && !cfg!(test) {
+        return Vec::new();
+    }
+    let poisons = slot.poisons.lock().unwrap_or_else(|e| e.into_inner()).pop_front().unwrap_or_default();
+    if !poisons.is_empty() {
+        slot.held.lock().unwrap_or_else(|e| e.into_inner()).extend(poisons.iter().cloned());
+    }
+    poisons
+}
+
+/// How a copy is poisoned.
+#[derive(Clone, Copy)]
+enum How {
+    Target(windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC),
+    Depth(windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC, bool),
+    Unordered(windows::Win32::Graphics::Direct3D12::D3D12_UNORDERED_ACCESS_VIEW_DESC),
+}
+
+/// A poison planned in a prelude: the copy, the state it is tracked in
+/// (which the list does not change: it uses the other copy), and how.
+pub(crate) struct PoisonOp {
+    copy: Arc<HostTexture>,
+    state: u32,
+    how: How,
+}
+
+/// The marker's colour.
+const MAGENTA: [f32; 4] = [1.0, 0.0, 1.0, 1.0];
+/// DXGI formats that are integer (unordered access is cleared to them with
+/// integers, which the poison does not do).
+const INTEGER_FORMATS: [i32; 21] = [3, 4, 7, 8, 12, 14, 17, 18, 25, 30, 32, 36, 38, 42, 43, 50, 52, 57, 59, 62, 64];
+
+/// A typed format for a view of a texture of `format` (itself if typed):
+/// as a depth view (`depth`) or a colour one; `None` for a typeless format
+/// with none known here.
+fn typed(format: i32, depth: bool) -> Option<i32> {
+    const COLOUR: [(i32, i32); 13] =
+        [(1, 2), (5, 6), (9, 10), (15, 16), (23, 24), (27, 28), (33, 34), (39, 41), (48, 49), (53, 54), (60, 61), (90, 87), (92, 88)];
+    const DEPTH: [(i32, i32); 4] = [(19, 20), (39, 40), (44, 45), (53, 55)];
+    let typeless = |f: i32| matches!(f, 1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97);
+    if depth {
+        if matches!(format, 20 | 40 | 45 | 55) {
+            return Some(format);
+        }
+        return DEPTH.iter().find(|p| p.0 == format).map(|p| p.1);
+    }
+    if !typeless(format) {
+        return Some(format);
+    }
+    COLOUR.iter().find(|p| p.0 == format).map(|p| p.1)
+}
+
+/// The poison of `copy`, planned at its prelude (on the thread that sends,
+/// in the card's order: its tracked state is true here); `None` (counted
+/// by why) if it cannot be.
+pub(crate) fn poison_op(copy: Arc<HostTexture>) -> Option<PoisonOp> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    let not = |why: usize| {
+        T1D[D_UNPOISONED + why].fetch_add(1, Relaxed);
+        None
+    };
+    // SAFETY: a live texture.
+    let d = unsafe { copy.texture.GetDesc() };
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count > 1 {
+        return not(1);
+    }
+    let layers = u32::from(d.DepthOrArraySize.max(1));
+    let flags = d.Flags.0;
+    let (how, kind) = if flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0 {
+        let Some(format) = typed(d.Format.0, true) else { return not(2) };
+        let mut v = D3D12_DEPTH_STENCIL_VIEW_DESC { Format: DXGI_FORMAT(format), ..Default::default() };
+        if layers > 1 {
+            v.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+            v.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_DSV { MipSlice: 0, FirstArraySlice: 0, ArraySize: layers };
+        } else {
+            v.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+            v.Anonymous.Texture2D = D3D12_TEX2D_DSV { MipSlice: 0 };
+        }
+        (How::Depth(v, matches!(format, 20 | 45)), 1)
+    } else if flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 != 0 {
+        let Some(format) = typed(d.Format.0, false) else { return not(2) };
+        let mut v = D3D12_RENDER_TARGET_VIEW_DESC { Format: DXGI_FORMAT(format), ..Default::default() };
+        if layers > 1 {
+            v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+            v.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_RTV { MipSlice: 0, FirstArraySlice: 0, ArraySize: layers, PlaneSlice: 0 };
+        } else {
+            v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+            v.Anonymous.Texture2D = D3D12_TEX2D_RTV { MipSlice: 0, PlaneSlice: 0 };
+        }
+        (How::Target(v), 0)
+    } else if flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 {
+        let Some(format) = typed(d.Format.0, false) else { return not(2) };
+        if INTEGER_FORMATS.contains(&format) {
+            return not(4);
+        }
+        let mut v = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT(format), ..Default::default() };
+        if layers > 1 {
+            v.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+            v.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_UAV { MipSlice: 0, FirstArraySlice: 0, ArraySize: layers, PlaneSlice: 0 };
+        } else {
+            v.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            v.Anonymous.Texture2D = D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 };
+        }
+        (How::Unordered(v), 2)
+    } else {
+        return not(3);
+    };
+    T1D[D_POISONED + kind].fetch_add(1, Relaxed);
+    let state = copy.state.load(Relaxed);
+    Some(PoisonOp { copy, state, how })
+}
+
+/// Descriptors for the poison's unordered access clears: a ring in a heap
+/// shaders see and one they do not (a clear wants both), made at first use.
+struct PoisonViews {
+    shader: windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap,
+    cpu: windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap,
+    step: u32,
+    next: u32,
+}
+
+impl PoisonViews {
+    /// Slots in the ring: far more than the poisons of the frames in flight.
+    const SLOTS: u32 = 16384;
+}
+
+static POISON_VIEWS: Mutex<Option<PoisonViews>> = Mutex::new(None);
+
+/// Records `op` into the prelude `list`: the copy from its tracked state to
+/// the clear's, the marker, and back (its tracked state stays true). Only
+/// the first level is overwritten.
+///
+/// # Safety
+/// `list` is open; the copy is live and not used by anything in the list.
+pub(crate) unsafe fn record_poison(list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList, op: &PoisonOp) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let Some(host) = crate::host::host() else { return };
+    let texture = &op.copy.texture;
+    let to = match op.how {
+        How::Target(_) => 0x4,
+        How::Depth(..) => 0x10,
+        How::Unordered(_) => 0x8,
+    };
+    let state = |s: u32| D3D12_RESOURCE_STATES(s as i32);
+    // SAFETY: the caller's.
+    unsafe {
+        if op.state != to {
+            crate::barstat::rb(list, &[crate::host::transition(texture, state(op.state), state(to))]);
+        }
+        match op.how {
+            How::Target(v) => {
+                let rtv = host.rtv(Some(texture), Some(&v));
+                list.ClearRenderTargetView(rtv, &MAGENTA, None);
+            }
+            How::Depth(v, stencil) => {
+                let dsv = host.dsv(texture, Some(&v));
+                let flags = if stencil { D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL } else { D3D12_CLEAR_FLAG_DEPTH };
+                list.ClearDepthStencilView(dsv, flags, 0.5, 0xAA, None);
+            }
+            How::Unordered(v) => {
+                let mut views = POISON_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+                if views.is_none() {
+                    let heap = |flags| {
+                        host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                            NumDescriptors: PoisonViews::SLOTS,
+                            Flags: flags,
+                            NodeMask: 0,
+                        })
+                    };
+                    if let (Ok(shader), Ok(cpu)) = (heap(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE), heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE)) {
+                        let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                        *views = Some(PoisonViews { shader, cpu, step, next: 0 });
+                    }
+                }
+                if let Some(views) = views.as_mut() {
+                    let offset = (views.next % PoisonViews::SLOTS) * views.step;
+                    views.next = views.next.wrapping_add(1);
+                    let at = |heap: &ID3D12DescriptorHeap| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + offset as usize };
+                    let (shader_cpu, cpu) = (at(&views.shader), at(&views.cpu));
+                    host.device.CreateUnorderedAccessView(texture, None, Some(&v), shader_cpu);
+                    host.device.CreateUnorderedAccessView(texture, None, Some(&v), cpu);
+                    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: views.shader.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(offset) };
+                    list.SetDescriptorHeaps(&[Some(views.shader.clone())]);
+                    list.ClearUnorderedAccessViewFloat(gpu, cpu, texture, &MAGENTA, &[]);
+                }
+            }
+        }
+        if op.state != to {
+            crate::barstat::rb(list, &[crate::host::transition(texture, state(to), state(op.state))]);
+        }
+    }
+}
+
 /// Frames between checks of the sampled marks ([`marked_check`]).
 const MARKS_EVERY: u64 = 32;
 
@@ -695,6 +1049,49 @@ static DEMOTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// with no list in hand (it gets copy A).
 pub(crate) fn outside() {
     OUTSIDE_LOOKUPS.fetch_add(1, Relaxed);
+}
+
+/// Lookups of twinned textures with no list in hand since the last listing,
+/// by call site and whether the site uses the copy (else it reads only the
+/// description).
+type Sites = HashMap<(&'static std::panic::Location<'static>, bool), u64>;
+static SITES: Mutex<Option<Sites>> = Mutex::new(None);
+/// Sites listed in the 30 s lines.
+const SITES_LISTED: usize = 12;
+
+/// `=1`: a twinned texture was looked up with no list in hand at `at`
+/// (`crate::resource`'s lookups); `uses`: the site uses the copy (the
+/// texture is refused there).
+pub(crate) fn outside_at(at: &'static std::panic::Location<'static>, uses: bool) {
+    outside();
+    *SITES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).entry((at, uses)).or_default() += 1;
+}
+
+/// A slot of no list, for refusals made where no list is in hand.
+pub(crate) fn no_slot() -> &'static Slot {
+    static NO_SLOT: OnceLock<Slot> = OnceLock::new();
+    NO_SLOT.get_or_init(Slot::default)
+}
+
+/// The sites' lines for `frames` frames, the most first; the count starts
+/// over.
+fn site_lines(frames: u64) -> Vec<String> {
+    let sites = SITES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let mut sites: Vec<_> = sites.into_iter().collect();
+    sites.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    sites
+        .into_iter()
+        .take(SITES_LISTED)
+        .map(|((at, uses), n)| {
+            format!(
+                "frame twins: outside lookups at {}:{} ({}) {:.1}/frame",
+                at.file(),
+                at.line(),
+                if uses { "uses the copy: texture refused" } else { "description only" },
+                n as f64 / frames.max(1) as f64
+            )
+        })
+        .collect()
 }
 
 /// `=1`: twinned title texture `key` with pair `pair` had a described use
@@ -875,6 +1272,11 @@ impl Pair {
     /// The title resource's copy A.
     pub(crate) fn a(&self) -> &Arc<HostTexture> {
         &self.a
+    }
+
+    /// The title resource it twins (its address).
+    pub(crate) fn key(&self) -> usize {
+        self.key
     }
 }
 
@@ -1240,6 +1642,9 @@ struct Window {
     breaks: u64,
     /// Filled textures used, with their bytes.
     filled: HashMap<usize, u64>,
+    /// Draws at or before the split in use, and all draws, of the frames
+    /// ended ([`Sim::frame_done`]).
+    split_draws: (u64, u64),
     /// The first frame counted.
     since: u64,
 }
@@ -1266,6 +1671,22 @@ struct Sim {
     /// `=1`: the count of picks at the last check of the marks
     /// ([`marked_check`]).
     picks_at: u64,
+    /// `=1` with the poison: the copies [`Sim::real`] found left stale by
+    /// the list just walked (taken by [`walk`]).
+    poisons: Vec<Arc<HostTexture>>,
+    /// Tests: poison without the switch.
+    poison_for_test: bool,
+    /// The title-list positions of the frame ([`Sim::next_list`]), shared
+    /// with `crate::host::q2::beside`'s count.
+    ords: crate::host::q2::beside::Ordinals,
+    /// The frame's draws by title list so far.
+    draws: Vec<u32>,
+    /// The last [`W`] frames' splits ([`split_of`]).
+    splits: VecDeque<u16>,
+    /// [`T1D`] at the last summary.
+    t1d_at: [u64; 14],
+    /// Frames since the last listing.
+    listing_frames: u64,
 }
 
 impl Sim {
@@ -1287,38 +1708,100 @@ impl Sim {
             real_at: [0; 6],
             t1c_at: [0; 4],
             picks_at: 0,
+            poisons: Vec::new(),
+            poison_for_test: false,
+            ords: Default::default(),
+            draws: Vec::new(),
+            splits: VecDeque::new(),
+            t1d_at: [0; 14],
+            listing_frames: 0,
         }
     }
 
-    /// The next title list of `frame`: its position in the frame.
-    fn next_list(&mut self, frame: u64) -> u16 {
+    /// The next title list part of `frame`, with the title's `draws`
+    /// recorded into it; `continued`: it goes on the recording of the part
+    /// before it (a cut). Its position: the title list's ordinal in the frame
+    /// (`crate::host::q2::beside::Ordinals`: the parts of one recording
+    /// share it).
+    fn next_list(&mut self, frame: u64, draws: u32, continued: bool) -> u16 {
         if frame > self.frame {
             if self.frame != 0 {
                 if self.lists_a_frame.len() == W {
                     self.lists_a_frame.pop_front();
                 }
                 self.lists_a_frame.push_back(self.pos);
+                self.frame_done();
             }
             if self.window.frames == 0 {
                 self.window.since = frame;
             }
             self.window.frames += 1;
+            self.listing_frames += 1;
             self.frame = frame;
             self.pos = 0;
             if frame.is_multiple_of(64) {
                 self.textures.retain(|_, t| t.last_frame + FORGET_AFTER >= frame);
             }
         }
-        let pos = self.pos.min(u32::from(NONE) - 1) as u16;
-        self.pos += 1;
+        let pos = self.ords.take(frame, continued);
+        self.pos = self.pos.max(u32::from(pos) + 1);
+        let at = usize::from(pos);
+        if self.draws.len() <= at {
+            self.draws.resize(at + 1, 0);
+        }
+        self.draws[at] = self.draws[at].saturating_add(draws);
         pos
+    }
+
+    /// The frame just ended: its split ([`split_of`]) is learned, and the
+    /// share of its draws before the split in use is counted.
+    fn frame_done(&mut self) {
+        let draws = std::mem::take(&mut self.draws);
+        if let Some(g) = crate::host::q2::beside::share_end(&draws, twins_share()) {
+            if self.splits.len() == W {
+                self.splits.pop_front();
+            }
+            self.splits.push_back(g);
+        }
+        if let Some(split) = self.split() {
+            let total: u64 = draws.iter().map(|&d| u64::from(d)).sum();
+            let before: u64 = draws.iter().take(usize::from(split) + 1).map(|&d| u64::from(d)).sum();
+            self.window.split_draws.0 += before;
+            self.window.split_draws.1 += total;
+        }
+    }
+
+    /// The split in use: the last title list of a frame's early and
+    /// geometry part (`DARNER_FRAME_TWINS_SPLIT`, else the median of the
+    /// last [`W`] frames' once [`SPLIT_FIRST`] are learned).
+    fn split(&self) -> Option<u16> {
+        split_fixed().or_else(|| (self.splits.len() >= SPLIT_FIRST).then(|| median_of(self.splits.iter().copied())).flatten())
+    }
+
+    /// Whether texture `t` crosses the split: its median first write is at
+    /// or before it and its median last read after it, over its frames.
+    /// Always with `DARNER_FRAME_TWINS_ALL=1`.
+    fn crosses(&self, t: &Tex) -> bool {
+        if all_eligible() {
+            return true;
+        }
+        let Some(split) = self.split() else { return false };
+        crosses_split(&t.ring, split)
     }
 
     /// One title list as submitted: its guess, frame and uses; `simulate`:
     /// the carries of virtual copies counted (`=check`), else learned only
     /// (`=1` counts its real ones, [`Sim::real`]).
+    #[cfg(test)]
     fn list(&mut self, guess: u8, guessed_at: u64, frame: u64, resubmitted: bool, uses: Option<&Uses>, simulate: bool) {
-        let pos = self.next_list(frame);
+        self.list_part((0, false), guess, guessed_at, frame, resubmitted, uses, simulate);
+    }
+
+    /// [`Sim::list`] of a part with the title's draws recorded into it and
+    /// whether it goes on the recording before it (`part`).
+    #[allow(clippy::too_many_arguments)]
+    fn list_part(&mut self, part: (u32, bool), guess: u8, guessed_at: u64, frame: u64, resubmitted: bool, uses: Option<&Uses>, simulate: bool) {
+        let pos = self.next_list(frame, part.0, part.1);
         let missed = miss(guess, guessed_at, frame, resubmitted);
         if guessed_at == 0 {
             self.window.unguessed += 1;
@@ -1407,11 +1890,35 @@ impl Sim {
         for (&key, u) in &uses.textures {
             let Some(c) = chosen.get(&key) else { continue };
             // (Chosen before the texture was paired: A, of the pair it has
-            // now.)
-            let Some(pair) = c.pair.clone().or_else(|| c.copy.twin_of.lock().unwrap_or_else(|e| e.into_inner()).upgrade()) else {
+            // now. Only the texture's own pair: a host copy another title
+            // texture shares (`DARNER_ALIAS_SHARE`) names the other's pair,
+            // and taken for it, a list using both textures carried A into B
+            // and B into A in one prelude: run `tw2-dbg2`, the debug
+            // layer's copy and barrier errors.)
+            let Some(pair) = c
+                .pair
+                .clone()
+                .or_else(|| c.copy.twin_of.lock().unwrap_or_else(|e| e.into_inner()).upgrade())
+                .filter(|p| p.key == key)
+            else {
                 continue;
             };
+            let before = pair.valid.load(Relaxed);
             let carry = carry_step(&pair, c.q, u.first, u.wrote, missed, resubmitted);
+            // `DARNER_FRAME_TWINS_POISON=1`: the other copy left stale by this
+            // list's write, poisoned in its prelude after the carry.
+            let other = 1 - c.q;
+            if (poison_on() || self.poison_for_test)
+                && before & (1 << other) != 0
+                && pair.valid.load(Relaxed) & (1 << other) == 0
+            {
+                match pair.copy(other) {
+                    Some(copy) => self.poisons.push(copy),
+                    None => {
+                        T1D[D_UNPOISONED].fetch_add(1, Relaxed);
+                    }
+                }
+            }
             if let Some((cause, from)) = carry {
                 self.window.carries[cause as usize] += 1;
                 self.window.carry_bytes[cause as usize] += pair.bytes;
@@ -1456,13 +1963,31 @@ impl Sim {
             return;
         }
         self.promoted_at = frame;
+        // Pairs whose texture's frames stopped crossing the split: demoted
+        // (they go as any demoted pair, [`Sim::real`]).
+        if let Some(split) = self.split().filter(|_| !all_eligible()) {
+            for t in self.textures.values() {
+                let Some(pair) = t.pair.upgrade() else { continue };
+                let crossed = t.ring.iter().rev().find(|f| frame_crosses(f, split)).map_or(0, |f| f.frame);
+                if crossed + UNCROSSED_FRAMES < frame && pair.demote() {
+                    DEMOTED[0].fetch_add(1, Relaxed);
+                    T1D[D_UNCROSSED].fetch_add(1, Relaxed);
+                }
+            }
+        }
         let live = PAIRS[1].load(Relaxed) + PAIRS[3].load(Relaxed);
         let mut room = budget_bytes().saturating_sub(live);
         let mut candidates: Vec<(u64, usize, Class)> = self
             .textures
             .iter()
             .filter(|(_, t)| {
-                t.kind == Kind::Twinnable && !t.described && !t.refused && t.ring.len() == W && t.last_frame + 2 >= frame && t.pair.strong_count() == 0
+                t.kind == Kind::Twinnable
+                    && !t.described
+                    && !t.refused
+                    && t.ring.len() == W
+                    && t.last_frame + 2 >= frame
+                    && t.pair.strong_count() == 0
+                    && self.crosses(t)
             })
             .filter_map(|(&key, t)| match class(&t.ring, t.bytes) {
                 Class::Neither => None,
@@ -1555,8 +2080,15 @@ impl Sim {
             let t1c_now = T1C.each_ref().map(|c| c.load(Relaxed));
             let t1c = std::array::from_fn(|k| t1c_now[k] - self.t1c_at[k]);
             self.t1c_at = t1c_now;
+            let t1d_now = T1D.each_ref().map(|c| c.load(Relaxed));
+            let t1d = std::array::from_fn(|k| t1d_now[k] - self.t1d_at[k]);
+            self.t1d_at = t1d_now;
+            let (before, all) = w.split_draws;
             s.on = Some(On {
                 t1c,
+                t1d,
+                split: self.split().map(|g| (g, if all == 0 { 0.0 } else { before as f64 * 100.0 / all as f64 })),
+                poison: poison_on(),
                 pairs: [(PAIRS[0].load(Relaxed), PAIRS[1].load(Relaxed)), (PAIRS[2].load(Relaxed), PAIRS[3].load(Relaxed))],
                 b_made: (B_MADE[0].load(Relaxed), B_MADE[1].load(Relaxed)),
                 b_refused: B_MADE[2].load(Relaxed),
@@ -1725,6 +2257,13 @@ struct On {
     /// twinned slot, entries made from copy B, binds of programs picking
     /// views from the whole heap, pairs demoted for a picked read.
     t1c: [u64; 4],
+    /// The split in use and the percent of the window's draws at or before
+    /// it (`None`: not learned yet).
+    split: Option<(u16, f64)>,
+    /// In the window ([`T1D`]).
+    t1d: [u64; 14],
+    /// Whether the poison is on.
+    poison: bool,
 }
 
 impl Summary {
@@ -1789,12 +2328,32 @@ impl Summary {
             ])
             .collect();
         let [(e1, e1_bytes), (e2, e2_bytes)] = on.pairs;
+        let split = match on.split {
+            Some((g, share)) => format!("split at title list {g} (draws before it {share:.1} %)"),
+            None if all_eligible() => "split not used (DARNER_FRAME_TWINS_ALL=1)".into(),
+            None => "split not learned yet".into(),
+        };
+        let d = &on.t1d;
+        let mut checks = format!(
+            "; stopped crossing {}; shared copies {}; late slots {}; errors: carries left out {}, doubled barriers {}",
+            d[D_UNCROSSED], d[D_SHARED], d[D_LATE_SLOT], d[D_CONFLICT], d[D_DOUBLED]
+        );
+        if on.poison {
+            let not: Vec<String> = UNPOISONED_NAMES.iter().enumerate().map(|(k, n)| format!("{n} {:.1}", per(d[D_UNPOISONED + k]))).collect();
+            checks.push_str(&format!(
+                "; poisoned {:.1} targets, {:.1} depth, {:.1} unordered/frame; not poisoned: {}",
+                per(d[D_POISONED]),
+                per(d[D_POISONED + 1]),
+                per(d[D_POISONED + 2]),
+                not.join(", ")
+            ));
+        }
         format!(
             "frame twins (on): twins {} ({:.1} MB; E1 {} {:.1} MB, E2 {} {:.1} MB; second copies made {} {:.1} MB, refused {}); \
              lists A {:.1} B {:.1}/frame; parity from the recording's frame {:.1}, from the present count {:.1}/frame, flipped {:.1}; \
-             parity misses {:.1}/frame; carries {:.1}/frame {:.1} MB ({}); breaks {} ({} in all); \
+             parity misses {:.1}/frame; carries {:.1}/frame {:.1} MB ({}); breaks {} ({} in all); {}; \
              tables made for twins {:.1}/frame, entries from B {:.1}/frame; picks {:.1}/frame ({} demoted by the marks); \
-             demotions {} ({} after B was chosen; {} in all); outside lookups {:.1}/frame; refused: {}; learner dropped {}; frames {}",
+             demotions {} ({} after B was chosen; {} in all); outside lookups {:.1}/frame; refused: {}; learner dropped {}; frames {}{}",
             e1 + e2,
             mb(e1_bytes + e2_bytes),
             e1,
@@ -1815,6 +2374,7 @@ impl Summary {
             carry_parts.join(", "),
             self.breaks,
             self.breaks_total,
+            split,
             per(on.t1c[T1C_TABLES]),
             per(on.t1c[T1C_B_ENTRIES]),
             per(on.t1c[T1C_PICKS]),
@@ -1825,7 +2385,8 @@ impl Summary {
             per(on.outside),
             refused.join(", "),
             self.dropped,
-            self.frames
+            self.frames,
+            checks
         )
     }
 }
@@ -1842,7 +2403,7 @@ static SIM: Mutex<Option<Sim>> = Mutex::new(None);
 /// before their lists), and the pairs' masks change here only (I2): each
 /// list's carries are queued on its slot for its prelude ([`carries`]),
 /// also in a submission with no title frame.
-pub(crate) fn walk<'a>(lists: impl Iterator<Item = (&'a Slot, u64)>) {
+pub(crate) fn walk<'a>(lists: impl Iterator<Item = (&'a Slot, u64, (u32, bool))>) {
     if !on() {
         return;
     }
@@ -1853,20 +2414,21 @@ pub(crate) fn walk<'a>(lists: impl Iterator<Item = (&'a Slot, u64)>) {
     }
     let mut sim = SIM.lock().unwrap_or_else(|e| e.into_inner());
     let sim = sim.get_or_insert_with(Sim::new);
-    let lists: Vec<(&Slot, u64)> = lists.collect();
+    let lists: Vec<(&Slot, u64, (u32, bool))> = lists.collect();
     if real {
         // (Left by a submission that did not reach its preludes; a list met
         // twice below queues twice, in order.)
-        for (slot, _) in &lists {
+        for (slot, ..) in &lists {
             slot.carries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            slot.poisons.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
     }
-    for &(slot, recording) in &lists {
+    for &(slot, recording, part) in &lists {
         let resubmitted = slot.walked.swap(recording + 1, Relaxed) == recording + 1;
         let uses = slot.uses.lock().unwrap_or_else(|e| e.into_inner());
         let (guess, guessed_at) = (slot.parity.load(Relaxed), slot.guessed_at.load(Relaxed));
         if frame != 0 {
-            sim.list(guess, guessed_at, frame, resubmitted, uses.as_deref(), !real);
+            sim.list_part(part, guess, guessed_at, frame, resubmitted, uses.as_deref(), !real);
         }
         if real {
             let carries = {
@@ -1874,6 +2436,7 @@ pub(crate) fn walk<'a>(lists: impl Iterator<Item = (&'a Slot, u64)>) {
                 sim.real(guess, guessed_at, frame, resubmitted, uses.as_deref(), &chosen)
             };
             slot.carries.lock().unwrap_or_else(|e| e.into_inner()).push_back(carries);
+            slot.poisons.lock().unwrap_or_else(|e| e.into_inner()).push_back(std::mem::take(&mut sim.poisons));
         }
     }
     if real && frame != 0 {
@@ -1891,6 +2454,11 @@ pub(crate) fn walk<'a>(lists: impl Iterator<Item = (&'a Slot, u64)>) {
         sim.listing_at = std::time::Instant::now();
         for line in sim.listing() {
             tracing::info!("{line}");
+        }
+        if real {
+            for line in site_lines(std::mem::take(&mut sim.listing_frames)) {
+                tracing::info!("{line}");
+            }
         }
     }
 }
@@ -2137,10 +2705,22 @@ mod tests {
                 demoted: (1, 0, 2),
                 described: (3, 30 << 20),
                 t1c: [4120, 2050, 30, 1],
+                split: Some((96, 88.4)),
+                t1d: [1, 0, 0, 2, 20, 0, 4, 0, 0, 0, 0, 0, 3, 0],
+                poison: true,
             }),
             ..Summary::default()
         };
         let text = s.text();
+        assert!(text.contains("breaks 10 (12 in all); split at title list 96 (draws before it 88.4 %); tables made for twins"), "{text}");
+        assert!(
+            text.ends_with(
+                "frames 10; stopped crossing 3; shared copies 1; late slots 2; errors: carries left out 0, doubled barriers 0; \
+                 poisoned 2.0 targets, 0.0 depth, 0.4 unordered/frame; not poisoned: no second copy 0.0, not 2D or multisampled 0.0, \
+                 typeless with no typed view 0.0, no target, depth or unordered access 0.0, unordered access to an integer format 0.0"
+            ),
+            "{text}"
+        );
         assert!(
             text.starts_with(
                 "frame twins (on): twins 41 (125.0 MB; E1 34 120.0 MB, E2 7 5.0 MB; second copies made 41 125.0 MB, refused 0); \
@@ -2695,6 +3275,271 @@ void main() {
         TEST_COPIES.set(false);
         crate::resource::unpair(this as usize, &pair);
         drop((heap, pair, a, b));
+        release(this);
+    }
+
+    // ------------------------------------------ stage T1d: split, checks
+
+    /// Uses of title textures `keys` in one list: (key, read, write, whole).
+    fn uses_many(textures: &[(usize, bool, bool, bool)]) -> Uses {
+        let mut u = Uses::new();
+        u.program("[lead]");
+        for &(key, read, write, whole) in textures {
+            u.texture(key, read, write, whole, || {
+                (Ident { at: key as u64, width: 64, height: 64, format: 28 }, 1 << 20, Facts { flags: 1, ..Facts::default() })
+            });
+        }
+        u
+    }
+
+    #[test]
+    fn the_split_is_where_the_draws_pass_the_share_and_only_crossing_textures_qualify() {
+        let mut sim = Sim::new();
+        // Each frame: title list 0 (10 draws) writes 1 whole; list 1 (80
+        // draws, cut in two parts) is geometry; list 2 (10 draws) reads 1
+        // and writes and reads 2. 88 % of the draws are passed by list 1.
+        for frame in 1..=12 {
+            let parity = (frame & 1) as u8;
+            sim.list_part((10, false), parity, frame, frame, false, Some(&uses_many(&[(1, false, true, true)])), true);
+            sim.list_part((60, false), parity, frame, frame, false, None, true);
+            sim.list_part((20, true), parity, frame, frame, false, None, true);
+            sim.list_part((10, false), parity, frame, frame, false, Some(&uses_many(&[(1, true, false, false), (2, true, true, true)])), true);
+        }
+        assert_eq!(sim.splits.back(), Some(&1));
+        assert_eq!(sim.split(), Some(1));
+        assert!(sim.crosses(&sim.textures[&1]), "written before the split, read after it");
+        assert!(!sim.crosses(&sim.textures[&2]), "written and read after the split");
+        assert_eq!(sim.textures[&1].ring.back().map(|f| (f.first_write, f.last_read)), Some((0, 2)), "positions are title lists, not parts");
+        // The share of the draws before the split, counted per frame ended.
+        assert_eq!(sim.window.split_draws, (90 * 4, 100 * 4));
+        assert_eq!(crate::host::q2::beside::share_end(&[10, 80, 10], 88), Some(1));
+        assert_eq!(crate::host::q2::beside::share_end(&[0, 0], 88), None);
+        assert!(crosses_split(&sim.textures[&1].ring, 0));
+        assert!(!crosses_split(&sim.textures[&1].ring, 2));
+    }
+
+    #[test]
+    fn a_host_copy_another_texture_shares_is_not_carried_for_it() {
+        let Some((this, pair, b)) = real_pair() else { return };
+        let a = pair.a.clone();
+        *a.twin_of.lock().unwrap() = Arc::downgrade(&pair);
+        // B holds the content; another title texture (sharing A) reads A.
+        pair.valid.store(1 << B, Relaxed);
+        let other = this as usize + 8;
+        let chosen: HashMap<usize, Chosen> = [(other, Chosen { copy: a.clone(), pair: None, q: A })].into();
+        let mut sim = Sim::new();
+        let carried = sim.real(A, 10, 10, false, Some(&uses_many(&[(other, true, false, false)])), &chosen);
+        assert!(carried.is_empty(), "not the other's pair: no carry into A in its name");
+        assert_eq!(pair.valid.load(Relaxed), 1 << B);
+        // Its own texture's use is still carried.
+        let own: HashMap<usize, Chosen> = [(this as usize, Chosen { copy: a.clone(), pair: None, q: A })].into();
+        assert_eq!(sim.real(A, 10, 10, false, Some(&uses_many(&[(this as usize, true, false, false)])), &own).len(), 1);
+        *a.twin_of.lock().unwrap() = Weak::new();
+        drop((chosen, own, pair, a, b));
+        release(this);
+    }
+
+    #[test]
+    fn a_barrier_call_naming_a_texture_twice_is_counted() {
+        let Some((this, pair, b)) = real_pair() else { return };
+        let a = pair.a.clone();
+        let t = |copy: &HostTexture| {
+            crate::host::transition(
+                &copy.texture,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_RENDER_TARGET,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )
+        };
+        let before = T1D[D_DOUBLED].load(Relaxed);
+        prelude_doubled(&[t(&a), t(&b)]);
+        assert_eq!(T1D[D_DOUBLED].load(Relaxed), before);
+        prelude_doubled(&[t(&a), t(&b), t(&a)]);
+        assert!(T1D[D_DOUBLED].load(Relaxed) > before);
+        drop((pair, a, b));
+        release(this);
+    }
+
+    /// A texture's first level read back: its texels, 4x4 RGBA8.
+    fn read_texels(host: &crate::host::Host, copy: &Arc<HostTexture>) -> Vec<[u8; 4]> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        const COPY_SOURCE: u32 = 0x800;
+        let list = host.new_list().expect("a host list");
+        list.use_copy_for_test(copy, COPY_SOURCE);
+        let readback: ID3D12Resource = {
+            let mut made = None;
+            // SAFETY: plain creation of a read-back buffer.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: 256 * 4,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut made,
+                )
+            }
+            .expect("a read-back buffer");
+            made.expect("a read-back buffer")
+        };
+        // SAFETY: an open list; the copy is in the copy source state the
+        // list starts with; the buffer is ours.
+        unsafe {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&readback),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: copy.texture.GetDesc().Format, Width: 4, Height: 4, Depth: 1, RowPitch: 256 },
+                    },
+                },
+            };
+            let source = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&copy.texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+        }
+        list.close();
+        host.execute(&[&list]);
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: the submission has run; 4 rows of 256 bytes.
+        unsafe {
+            readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 1024 }), Some(&mut mapped)).expect("mapped");
+            let texels = (0..4)
+                .flat_map(|r| (0..4).map(move |c| (r, c)))
+                .map(|(r, c)| mapped.cast::<u8>().add(r * 256 + c * 4).cast::<[u8; 4]>().read())
+                .collect();
+            readback.Unmap(0, Some(&D3D12_RANGE::default()));
+            texels
+        }
+    }
+
+    /// Clears `copy` to `value` in a list of its own.
+    fn clear_to(host: &crate::host::Host, copy: &Arc<HostTexture>, value: [f32; 4]) {
+        let list = host.new_list().expect("a host list");
+        list.use_copy_for_test(copy, 0x4);
+        let rtv = host.rtv(Some(&copy.texture), None);
+        // SAFETY: an open list; a view of a live texture in the state the list has it in.
+        unsafe { list.list.ClearRenderTargetView(rtv, &value, None) };
+        list.close();
+        host.execute(&[&list]);
+    }
+
+    /// The poison on the card: the walk finds A left stale by a whole write
+    /// of B; the next prelude overwrites A with the marker (read back:
+    /// magenta), tracked states true; a carry into A later restores it.
+    #[test]
+    fn a_poisoned_copy_shows_the_marker_until_a_carry_restores_it() {
+        const RENDER_TARGET: u32 = 0x4;
+        let Some(host) = crate::host::host() else { return };
+        let _ = host.log_messages();
+        let Some((this, pair, b)) = real_pair() else { return };
+        let a = pair.a.clone();
+        clear_to(host, &a, [0.25, 0.5, 0.75, 1.0]);
+        clear_to(host, &b, [0.0, 1.0, 0.0, 1.0]);
+        let key = this as usize;
+        // B written whole by an odd list: A was valid, is stale now.
+        pair.valid.store(1 << A, Relaxed);
+        let mut sim = Sim::new();
+        sim.poison_for_test = true;
+        let chosen: HashMap<usize, Chosen> = [(key, Chosen { copy: b.clone(), pair: Some(pair.clone()), q: B })].into();
+        assert!(sim.real(B, 9, 9, false, Some(&uses_many(&[(key, false, true, true)])), &chosen).is_empty());
+        assert_eq!(pair.valid.load(Relaxed), 1 << B);
+        assert_eq!(sim.poisons.len(), 1);
+        assert!(Arc::ptr_eq(&sim.poisons[0], &a));
+        // Its prelude: A poisoned; the list itself uses B.
+        let list = host.new_list().expect("a host list");
+        list.use_copy_for_test(&b, RENDER_TARGET);
+        list.frame_twins.poisons.lock().unwrap().push_back(std::mem::take(&mut sim.poisons));
+        let targets = T1D[D_POISONED].load(Relaxed);
+        list.close();
+        host.execute(&[&list]);
+        assert!(T1D[D_POISONED].load(Relaxed) > targets);
+        assert_eq!(a.state.load(Relaxed), RENDER_TARGET, "A's tracked state as it was");
+        assert!(read_texels(host, &a).iter().all(|t| *t == [255, 0, 255, 255]), "A shows the marker");
+        // A list using A again: the walk carries B into it, whole.
+        let carry = carry_step(&pair, A, First::Read, false, false, false).expect("a carry");
+        let list = host.new_list().expect("a host list");
+        list.use_copy_for_test(&a, RENDER_TARGET);
+        list.frame_twins.carries.lock().unwrap().push_back(vec![Carry { from: carry.1, to: a.clone() }]);
+        list.close();
+        host.execute(&[&list]);
+        assert!(read_texels(host, &a).iter().all(|t| *t == [0, 255, 0, 255]), "A holds B's content again");
+        assert_eq!(host.log_messages(), None);
+        drop((chosen, pair, a, b));
+        release(this);
+    }
+
+    /// The prelude's planning with a texture in both roles: carries A -> B
+    /// and B -> A for one list (what a host copy shared by two title
+    /// textures gave, run `tw2-dbg2`): the second is left out and counted,
+    /// one barrier desc a texture, no error from the debug layer.
+    #[test]
+    fn a_carry_naming_a_texture_in_the_other_role_is_left_out() {
+        const RENDER_TARGET: u32 = 0x4;
+        let Some(host) = crate::host::host() else { return };
+        let _ = host.log_messages();
+        let Some((this, pair, b)) = real_pair() else { return };
+        let a = pair.a.clone();
+        clear_to(host, &a, [0.0, 0.0, 1.0, 1.0]);
+        clear_to(host, &b, [1.0, 0.0, 0.0, 1.0]);
+        let conflicts = T1D[D_CONFLICT].load(Relaxed);
+        let doubled = T1D[D_DOUBLED].load(Relaxed);
+        let list = host.new_list().expect("a host list");
+        list.use_copy_for_test(&a, RENDER_TARGET);
+        list.use_copy_for_test(&b, RENDER_TARGET);
+        list.frame_twins
+            .carries
+            .lock()
+            .unwrap()
+            .push_back(vec![Carry { from: a.clone(), to: b.clone() }, Carry { from: b.clone(), to: a.clone() }]);
+        list.close();
+        TEST_COPIES.set(true);
+        host.execute(&[&list]);
+        TEST_COPIES.set(false);
+        assert_eq!(T1D[D_CONFLICT].load(Relaxed), conflicts + 1);
+        assert_eq!(T1D[D_DOUBLED].load(Relaxed), doubled);
+        assert_eq!(host.log_messages(), None);
+        assert_eq!((a.state.load(Relaxed), b.state.load(Relaxed)), (RENDER_TARGET, RENDER_TARGET));
+        assert!(read_texels(host, &b).iter().all(|t| *t == [0, 0, 255, 255]), "the first carry made");
+        drop((pair, a, b));
+        release(this);
+    }
+
+    #[test]
+    fn a_use_of_a_twinned_copy_with_no_list_refuses_it_and_a_look_does_not() {
+        let Some(this) = target() else { return };
+        let Some((pair, b)) = title_pair(this) else {
+            release(this);
+            return;
+        };
+        TEST_COPIES.set(true);
+        assert!(crate::resource::look_copy(this).is_some());
+        {
+            let _look = crate::resource::looking();
+            assert!(crate::resource::host_copy(this).is_some());
+        }
+        assert!(!pair.demoted(), "a description, or a texture pass, refuses nothing");
+        assert!(crate::resource::host_copy(this).is_some());
+        assert!(pair.demoted(), "a use of the copy with no list refuses it");
+        TEST_COPIES.set(false);
+        let lines = site_lines(1);
+        assert!(lines.iter().any(|l| l.contains("twins.rs") && l.contains("(uses the copy: texture refused)")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("twins.rs") && l.contains("(description only)")), "{lines:?}");
+        crate::resource::unpair(this as usize, &pair);
+        drop((pair, b));
         release(this);
     }
 }

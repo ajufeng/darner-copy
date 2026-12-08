@@ -2035,7 +2035,7 @@ impl PartMarks {
 
     /// The list is a part after a cut of a recording begun before it.
     pub(crate) fn continues(&self) {
-        if beside::on() {
+        if beside::counting() {
             self.continued.store(true, Relaxed);
         }
     }

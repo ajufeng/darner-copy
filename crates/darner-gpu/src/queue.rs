@@ -1002,7 +1002,7 @@ fn placement(parameters: *const Plane, index: usize, texture: This) -> crate::co
     }
     // SAFETY: the bytes of a `RetailPlane`, copied.
     let plane = unsafe { bytes.as_ptr().cast::<RetailPlane>().read_unaligned() };
-    let size = crate::resource::host_resource(texture).map(|t| {
+    let size = crate::resource::look_resource(texture).map(|t| {
         // SAFETY: a live host resource.
         let d = unsafe { t.GetDesc() };
         (d.Width, d.Height)

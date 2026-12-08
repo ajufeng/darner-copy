@@ -189,25 +189,47 @@ fn phase_ends(draws: &[u32], least: u32, share: u32) -> Option<(u16, u16)> {
     if total == 0 {
         return None;
     }
-    let (mut sum, mut e, mut g) = (0u64, None, None);
+    let (mut sum, mut e) = (0u64, None);
     for (i, &d) in draws.iter().enumerate() {
         sum += u64::from(d);
         if e.is_none() && d >= least && sum * 100 >= total * 3 {
             e = Some(i);
         }
-        if g.is_none() && sum * 100 >= total * u64::from(share) {
-            g = Some(i + 1);
-        }
     }
     let e = e?.min(usize::from(NONE) - 1) as u16;
-    let g = (g?.min(usize::from(NONE) - 1) as u16).max(e);
+    let g = (share_end(draws, share)? + 1).max(e);
     Some((e, g))
+}
+
+/// The title list (its ordinal in the frame) by which the frame's draws
+/// `draws` (by title list) pass `share` % (`None`: no draws). Also frame
+/// twins' split (`crate::twins`, `DARNER_FRAME_TWINS_SHARE`).
+pub(crate) fn share_end(draws: &[u32], share: u32) -> Option<u16> {
+    let total: u64 = draws.iter().map(|&d| u64::from(d)).sum();
+    if total == 0 {
+        return None;
+    }
+    let mut sum = 0u64;
+    for (i, &d) in draws.iter().enumerate() {
+        sum += u64::from(d);
+        if sum * 100 >= total * u64::from(share) {
+            return Some(i.min(usize::from(NONE) - 2) as u16);
+        }
+    }
+    None
+}
+
+/// Whether the title's draws and dispatches are counted per host list and
+/// parts after a cut marked ([`work`], `super::PartMarks::continues`): for
+/// this check, and for frame twins' split (`crate::twins`).
+pub(crate) fn counting() -> bool {
+    on() || crate::twins::copies()
 }
 
 /// A title draw (`compute`: dispatch) recorded into `list`
 /// (`crate::draw::State::bind`, before every draw and dispatch).
 pub(crate) fn work(list: &super::super::HostList, compute: bool) {
-    if on() {
+    if counting() {
         list.stretch.worked(compute);
     }
 }
@@ -436,9 +458,9 @@ pub(crate) fn view(runs: &[&super::super::HostList]) -> Option<crate::twins::Bes
 }
 
 /// Title lists of a frame counted in submission order: the frame and the
-/// next position.
+/// next position. (Also frame twins' positions, `crate::twins`.)
 #[derive(Default)]
-struct Ordinals {
+pub(crate) struct Ordinals {
     frame: u64,
     next: u32,
 }
@@ -446,7 +468,7 @@ struct Ordinals {
 impl Ordinals {
     /// The position of a title part of `frame`; `continued`: it goes on the
     /// recording of the title part before it.
-    fn take(&mut self, frame: u64, continued: bool) -> u16 {
+    pub(crate) fn take(&mut self, frame: u64, continued: bool) -> u16 {
         if frame != self.frame {
             *self = Ordinals { frame, next: 0 };
         }

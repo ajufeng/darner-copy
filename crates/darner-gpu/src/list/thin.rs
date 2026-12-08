@@ -1355,7 +1355,7 @@ fn full_kind(op: u64, w: &[u64]) -> bool {
             let barriers: *const super::Barrier = at_or(w, 1);
             // SAFETY: `n` barriers written down by `barrier`.
             let barriers = if n == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(barriers, n) } };
-            barriers.iter().any(|b| b.kind != 0 || crate::resource::host_copy(b.first).is_none())
+            barriers.iter().any(|b| b.kind != 0 || crate::resource::look_copy(b.first).is_none())
         }
         BARRIER_GROUPS => true,
         o => o == Plain::SYNC as u64 || o == Plain::WAIT_VALUE as u64 || o == Plain::WAIT_VALUE64 as u64,

@@ -653,7 +653,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // `crate::resource::alias_share`): nothing to copy, and the list's
     // barriers for either texture move that one copy.
     if crate::resource::alias_share()
-        && let (Some(a), Some(b)) = (crate::resource::host_copy(placed), crate::resource::host_copy(source))
+        && let (Some(a), Some(b)) = (crate::resource::look_copy(placed), crate::resource::look_copy(source))
     {
         if Arc::ptr_eq(&a, &b) {
             return true;

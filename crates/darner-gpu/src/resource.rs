@@ -529,7 +529,7 @@ pub(crate) fn stands_in(this: This) -> bool {
     }
     let own = pc_format(resource(this).desc.format);
     target_format(own) != own
-        && host_resource(this)
+        && look_resource(this)
             // SAFETY: a live resource.
             .is_some_and(|host| unsafe { host.GetDesc() }.Format.0 as u32 == target_format(own))
 }
@@ -1374,7 +1374,7 @@ pub(crate) fn desc_text(this: This) -> String {
 /// the host copy is typed.
 pub(crate) fn view_format(this: This) -> Option<u32> {
     // First: a view of no resource (a typed null view) has none.
-    let host = host_resource(this)?;
+    let host = look_resource(this)?;
     let own = pc_format(resource(this).desc.format);
     // SAFETY: a live resource.
     let format = unsafe { host.GetDesc() }.Format.0 as u32;
@@ -7097,7 +7097,13 @@ pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u
 /// The host GPU's copy of a title resource, if it has one: made now if
 /// this is the texture's first use ([`Hosted`]). Asking is a use; what must
 /// not count as one asks `host_made`.
+///
+/// `DARNER_FRAME_TWINS=1`: copy A; a use of a twinned texture's copy with
+/// no title list in hand, counted by call site, refuses the texture (the
+/// list's copy is not known here): sites that only read the description
+/// ask [`look_resource`] / [`look_copy`] (or run under [`looking`]).
 #[cfg(windows)]
+#[track_caller]
 pub(crate) fn host_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
@@ -7106,8 +7112,34 @@ pub(crate) fn host_resource<'a>(
 
 /// As `host_resource`, preserving temporary memory failure for a queued upload.
 #[cfg(windows)]
+#[track_caller]
 pub(crate) fn host_resource_for_upload<'a>(
     this: This,
+) -> Result<Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource>, TextureDeferred> {
+    resource_for(this, true)
+}
+
+/// [`host_resource`] for a site that reads only the copy's description
+/// (format, size, flags, identity): never refuses a twinned texture (A's
+/// description is B's).
+#[cfg(windows)]
+#[track_caller]
+pub(crate) fn look_resource<'a>(this: This) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    resource_for(this, false).ok().flatten()
+}
+
+/// [`host_copy`] for a site that reads only the copy's description.
+#[cfg(windows)]
+#[track_caller]
+pub(crate) fn look_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    copy_for(this, false)
+}
+
+#[cfg(windows)]
+#[track_caller]
+fn resource_for<'a>(
+    this: This,
+    uses: bool,
 ) -> Result<Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource>, TextureDeferred> {
     if this.is_null() {
         return Ok(None);
@@ -7116,7 +7148,7 @@ pub(crate) fn host_resource_for_upload<'a>(
         return Ok(None);
     };
     if crate::twins::copies() {
-        outside_of_lists(this);
+        outside_of_lists(this, uses);
     }
     // SAFETY: the resource holds the host copy until the title releases it
     // (lists and slots that name the texture hold it past that), or until
@@ -7134,25 +7166,66 @@ pub(crate) fn is_resource(this: This) -> bool {
         && usize::from_ne_bytes(table) == RESOURCE_FUNCTIONS.0.as_ptr() as usize
 }
 
-/// A title texture's host copy, shared, for a list to hold.
+/// A title texture's host copy, shared, for a list to hold. (As
+/// [`host_resource`] with frame twins.)
 #[cfg(windows)]
+#[track_caller]
 pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    copy_for(this, true)
+}
+
+#[cfg(windows)]
+#[track_caller]
+fn copy_for(this: This, uses: bool) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
         return None;
     }
     let copy = hosted(this, true).map(|made| made.0);
     if copy.is_some() && crate::twins::copies() {
-        outside_of_lists(this);
+        outside_of_lists(this, uses);
     }
     copy
 }
 
-/// `DARNER_FRAME_TWINS=1`: a lookup of title texture `this` with no title
-/// list in hand gets copy A; counted if the texture is twinned.
+thread_local! {
+    /// [`looking`]: lookups on this thread read descriptions only.
+    static LOOKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, this thread's lookups with no title list in hand are
+/// counted as reading descriptions only ([`looking`]).
+pub(crate) struct Looking(bool);
+
+/// The texture passes over slots (uploads of textures the title fills,
+/// bakes' sources): they look at every texture a slot shows, a twinned one
+/// only to find it is not the title's to fill; what they show of it is a
+/// mirror slot's (copy A by design; picks are the pick guard's,
+/// `crate::twins::picked`).
 #[cfg(windows)]
-fn outside_of_lists(this: This) {
+pub(crate) fn looking() -> Looking {
+    Looking(LOOKING.replace(true))
+}
+
+impl Drop for Looking {
+    fn drop(&mut self) {
+        LOOKING.set(self.0);
+    }
+}
+
+/// `DARNER_FRAME_TWINS=1`: a lookup of title texture `this` with no title
+/// list in hand gets copy A; counted by call site if the texture is
+/// twinned. `uses`: the site binds, copies, describes a view of or reads
+/// back the copy (not only its description): the texture is refused
+/// ([`twin_refused`]; the copy the lists use is not known here).
+#[cfg(windows)]
+#[track_caller]
+fn outside_of_lists(this: This, uses: bool) {
     if resource(this).host.twinned.load(std::sync::atomic::Ordering::Relaxed) {
-        crate::twins::outside();
+        let uses = uses && !LOOKING.get();
+        crate::twins::outside_at(std::panic::Location::caller(), uses);
+        if uses {
+            twin_refused(this, crate::twins::no_slot());
+        }
     }
 }
 
@@ -7171,6 +7244,18 @@ pub(crate) fn host_copy_in(this: This, list: &crate::host::HostList) -> Option<s
         return None;
     }
     let a = hosted(this, true)?.0;
+    // A host copy another title texture's pair holds as its A, shared by
+    // this one (`DARNER_ALIAS_SHARE`): this texture reads and writes A
+    // whatever the other's recording chose, so the other is refused (a
+    // pair is never made of a copy that may be shared, `make_pair`; this
+    // holds should one be shared later).
+    let owner = a.twin_of.lock().unwrap_or_else(|e| e.into_inner()).upgrade().map(|p| p.key());
+    if let Some(owner) = owner
+        && owner != this as usize
+    {
+        crate::twins::shared_copy();
+        twin_refused(owner as This, &list.frame_twins);
+    }
     Some(crate::twins::copy_in(&list.frame_twins, list.is_title(), this as usize, a, || twin_pair(this), |a| twin_b(this, a)))
 }
 
@@ -7265,7 +7350,10 @@ pub(crate) fn make_pair(
     let Some((a, twin)) = made.as_ref() else {
         return Err(Refused::Gone);
     };
-    if twin.is_some() || a.aliased_rt.is_some() || a.tiled.is_some() || a.filled {
+    // (A castable copy with `DARNER_ALIAS_SHARE` on may be given to title
+    // textures placed over this one, `shared_source`: they would use A
+    // whatever the list chose.)
+    if twin.is_some() || a.aliased_rt.is_some() || a.tiled.is_some() || a.filled || (alias_share() && is_castable(&a.texture)) {
         return Err(Refused::Kind);
     }
     let mut slot = r.host.twin.lock().unwrap_or_else(|e| e.into_inner());
