@@ -99,6 +99,10 @@ pub(crate) enum Mode {
     Check,
     /// Second copies, carries and masks (`1`).
     On,
+    /// The same, the copy chosen by the list's place in the frame (`phase`):
+    /// B before the split, A (what every descriptor shows) after it
+    /// ([`phase`]).
+    Phase,
 }
 
 /// `DARNER_FRAME_TWINS` as given.
@@ -106,6 +110,7 @@ fn parse(value: Option<&str>) -> Mode {
     match value.map(str::trim) {
         Some("check") => Mode::Check,
         Some("1") => Mode::On,
+        Some("phase") => Mode::Phase,
         _ => Mode::Off,
     }
 }
@@ -124,12 +129,13 @@ pub(crate) fn mode() -> Mode {
     *MODE.get_or_init(|| {
         let value = std::env::var("DARNER_FRAME_TWINS").ok();
         let mut mode = parse(value.as_deref());
-        if mode == Mode::On
+        if matches!(mode, Mode::On | Mode::Phase)
             && !std::env::var("DARNER_FRAME_BESIDE").is_ok_and(|v| v.trim() == "1")
             && let Some(name) = second_queue()
         {
             tracing::error!(
-                "DARNER_FRAME_TWINS=1 refused: {name} is on, and the carries between the two copies keep the card's order on one queue only; running as =check (counting only)"
+                "DARNER_FRAME_TWINS={} refused: {name} is on, and the carries between the two copies keep the card's order on one queue only; running as =check (counting only)",
+                value.as_deref().unwrap_or("").trim()
             );
             mode = Mode::Check;
         }
@@ -141,6 +147,10 @@ pub(crate) fn mode() -> Mode {
                 budget_mb = budget_bytes() >> 20,
                 flip = flip_every(),
                 "DARNER_FRAME_TWINS=1: second host copies by frame parity for textures written whole (or small and written in place) every frame; tables naming them made for each list's copy"
+            ),
+            Mode::Phase => tracing::info!(
+                budget_mb = budget_bytes() >> 20,
+                "DARNER_FRAME_TWINS=phase: second host copies by the list's place in the frame: B before the split (predicted per recording), A after it; B copied to A once at the split"
             ),
             Mode::Off => {}
         }
@@ -160,13 +170,33 @@ pub(crate) fn copies() -> bool {
     if TEST_COPIES.get() {
         return true;
     }
-    mode() == Mode::On
+    matches!(mode(), Mode::On | Mode::Phase)
+}
+
+/// Whether the copy is chosen by the list's place in the frame
+/// (`DARNER_FRAME_TWINS=phase`): a recording whose key ([`recording_key`])
+/// landed before the split in each of the last [`PHASE_STREAK`] frames it
+/// was seen in, while the split is stable ([`phase_split`]), uses B; every
+/// other list A, which is what every descriptor shows, so nothing of twins
+/// happens on its binds. At submission, in the card's order ([`walk`]), the
+/// prelude of the frame's first list after the split copies B to A for every
+/// pair whose B a list of this frame wrote ([`Sim::switch_over`]); the
+/// carries keep any wrong guess right.
+#[inline]
+pub(crate) fn phase() -> bool {
+    #[cfg(test)]
+    if TEST_PHASE.get() {
+        return true;
+    }
+    mode() == Mode::Phase
 }
 
 #[cfg(test)]
 thread_local! {
     /// Tests: [`copies`] on this thread without the switch.
     static TEST_COPIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: [`phase`] on this thread without the switch.
+    static TEST_PHASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `DARNER_FRAME_TWINS_FLIP=<n>`: every n-th recording takes the other
@@ -443,6 +473,12 @@ pub(crate) struct Slot {
     /// may copy from them until its flight lands; the list's own states
     /// hold the destinations).
     held: Mutex<Vec<Arc<HostTexture>>>,
+    /// `=phase`: the recording's key ([`recording_key`]; 0: none), taken
+    /// with the guess.
+    key: AtomicU64,
+    /// `=phase`: as the walk found its last submission ([`phase_clean`]):
+    /// 0 not walked, 1 clean, 2 not.
+    clean: AtomicU8,
 }
 
 /// The copy a recording uses of a title texture.
@@ -474,6 +510,8 @@ pub(crate) fn opened(slot: &Slot, reset: bool) {
     if reset {
         slot.walked.store(0, Relaxed);
         slot.guessed_at.store(0, Relaxed);
+        slot.key.store(0, Relaxed);
+        slot.clean.store(0, Relaxed);
         *slot.uses.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if copies() {
             // (Every submission of the recording has run: the copies and
@@ -496,6 +534,18 @@ static SOURCES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// took the next frame's parity, run `twc-2`; with the title's own frame
 /// 0.0, run `twc-5`), else the present count's.
 fn guess(slot: &Slot) {
+    if phase() {
+        // (The recording's frame and key; parity 1: B, before the split.)
+        let frame = match LATE.get() {
+            0 => crate::queue::presented() + 1,
+            frame => frame,
+        };
+        let key = LATE_KEY.get();
+        slot.key.store(key, Relaxed);
+        slot.parity.store(u8::from(predicted_before(key, frame)), Relaxed);
+        slot.guessed_at.store(frame, Relaxed);
+        return;
+    }
     let frame = match LATE.get() {
         0 => {
             SOURCES[1].fetch_add(1, Relaxed);
@@ -576,6 +626,7 @@ pub(crate) fn hand_to(from: &Slot, to: &Slot) {
     }
     to.parity.store(from.parity.load(Relaxed), Relaxed);
     to.guessed_at.store(from.guessed_at.load(Relaxed), Relaxed);
+    to.key.store(from.key.load(Relaxed), Relaxed);
     let chosen = from.chosen.lock().unwrap_or_else(|e| e.into_inner());
     let mut next = to.chosen.lock().unwrap_or_else(|e| e.into_inner());
     for (&key, c) in chosen.iter() {
@@ -619,6 +670,13 @@ pub(crate) fn views_key(slot: &Slot) -> u64 {
 /// The latest frame for which some pair's copy may differ from what the
 /// parity says ([`views_key`]).
 static FRAME_KEYED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether tables the list of `slot` binds are checked for twinned slots
+/// (`crate::draw::State::tables`): `=1` every list; `=phase` only a list
+/// given B (one given A reads what every descriptor shows).
+pub(crate) fn tables_for(slot: &Slot) -> bool {
+    copies() && (!phase() || parity(slot) == 1)
+}
 
 /// `=1`: the title's frame of the recording of `slot` if it has parity B
 /// (a table it binds in place reads copy A: `crate::descriptor::host::HostHeap::bound_in_place`).
@@ -803,8 +861,9 @@ pub(crate) fn slot_turned(raw: usize, frame: u64) {
         FRAME_KEYED.fetch_max(frame, Relaxed);
         T1D[D_ON_A].fetch_add(1, Relaxed);
         "its copy A for that frame"
-    } else if s.pauses + 1 < PAUSES_MOST {
-        s.pauses += 1;
+    } else if s.pauses + 1 < PAUSES_MOST || phase() {
+        // (`=phase`: membership stays; paused again each time.)
+        s.pauses = s.pauses.saturating_add(1);
         s.paused = (frame, frame + PAUSE_FRAMES);
         FRAME_KEYED.fetch_max(frame + PAUSE_FRAMES, Relaxed);
         T1D[D_PAUSED].fetch_add(1, Relaxed);
@@ -1208,6 +1267,8 @@ pub(crate) struct Pair {
     id: Ident,
     /// Its copy A is in [`RAWS`] ([`Pair::register`]).
     registered: AtomicBool,
+    /// `=phase`: the title's frame in which a list last wrote B (the walk's).
+    b_written: AtomicU64,
 }
 
 #[derive(Default)]
@@ -1263,6 +1324,7 @@ impl Pair {
             bytes,
             id,
             registered: AtomicBool::new(false),
+            b_written: AtomicU64::new(0),
         }
     }
 
@@ -1302,6 +1364,9 @@ impl Pair {
     /// [`Pair::register`]): a table bound in place before is of a frame that
     /// uses A.
     pub(crate) fn activate(&self) {
+        // (`=phase` too: a recording translated across the activation may
+        // have bound tables in place over slots showing A before their bits
+        // were set.)
         let from = crate::queue::presented() + 1 + ACTIVE_AFTER;
         {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1423,28 +1488,185 @@ thread_local! {
     /// The title's frame of the recording this thread translates now
     /// ([`late`]; 0: none).
     static LATE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// `=phase`: the key of that recording ([`recording_key`]; 0: none).
+    static LATE_KEY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// While it lives, lists recorded on this thread belong to `frame`.
-pub(crate) struct Late(u64);
+/// While it lives, lists recorded on this thread belong to a frame and key.
+pub(crate) struct Late(u64, u64);
 
 /// This thread translates a recording the title began in its frame `frame`
-/// (0: not known) until the value returned is dropped
-/// (`crate::list::thin`'s `translate_on`).
-pub(crate) fn late(frame: u64) -> Late {
+/// (0: not known), of key `key` ([`recording_key`]), until the value
+/// returned is dropped (`crate::list::thin`'s `translate_on`).
+pub(crate) fn late(frame: u64, key: u64) -> Late {
     if !on() {
-        return Late(0);
+        return Late(0, 0);
     }
-    Late(LATE.replace(frame))
+    Late(LATE.replace(frame), LATE_KEY.replace(key))
 }
 
 impl Drop for Late {
     fn drop(&mut self) {
         if on() {
             LATE.set(self.0);
+            LATE_KEY.set(self.1);
         }
     }
 }
+
+// ------------------------------------------------- `=phase`: the predictor
+
+/// Frames in a row a key must land before the split in to be given B.
+const PHASE_STREAK: u32 = 32;
+/// Frames a key that used B after the split is given A.
+const PHASE_BLOCK: u64 = 600;
+/// Frames the split must stay the same in, and the least share of the
+/// frame's draws before it, for it to be stable ([`phase_split`]).
+const SPLIT_STABLE_FRAMES: u64 = 64;
+const SPLIT_STABLE_SHARE: u64 = 80;
+/// The most keys kept.
+const KEYS_MOST: usize = 8192;
+
+/// What the walk learned of a recording key.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct KeyState {
+    /// Frames in a row (of those it was seen in) it landed before the split.
+    streak: u32,
+    /// The last frame it was seen in, and whether it was before then.
+    frame: u64,
+    before: bool,
+    /// Given A until this frame.
+    blocked_until: u64,
+}
+
+impl KeyState {
+    /// Seen landing in frame `frame`, before the split or not.
+    fn landed(&mut self, frame: u64, before: bool) {
+        if frame != self.frame {
+            self.streak = if before { self.streak.saturating_add(1) } else { 0 };
+            self.frame = frame;
+            self.before = before;
+        } else if !before && self.before {
+            // (Seen twice in a frame, once after the split.)
+            self.streak = 0;
+            self.before = false;
+        }
+    }
+
+    /// It used B after the split in frame `frame`: A for [`PHASE_BLOCK`]
+    /// frames, and the streak starts over.
+    fn wrong(&mut self, frame: u64) {
+        self.streak = 0;
+        self.blocked_until = frame + PHASE_BLOCK;
+    }
+
+    /// Whether a recording of it in frame `frame` uses B.
+    fn b(&self, frame: u64) -> bool {
+        self.streak >= PHASE_STREAK && frame >= self.blocked_until
+    }
+}
+
+static KEYS: Mutex<Option<HashMap<u64, KeyState>>> = Mutex::new(None);
+
+/// The stable split ([`phase_split`]): the title list, `u32::MAX` none.
+static PHASE_SPLIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// `=phase`: the split while it is stable (the same over the last
+/// [`SPLIT_STABLE_FRAMES`] frames and at least [`SPLIT_STABLE_SHARE`] % of
+/// the last frame's draws at or before it; always with
+/// `DARNER_FRAME_TWINS_SPLIT`): lists at or before it are the frame's early
+/// and geometry part. `None` while it is not.
+pub(crate) fn phase_split() -> Option<u16> {
+    u16::try_from(PHASE_SPLIT.load(Relaxed)).ok()
+}
+
+/// Whether a recording of `key` (0: none) of frame `frame` is predicted
+/// to land before the split: then it uses B.
+fn predicted_before(key: u64, frame: u64) -> bool {
+    predicted_in(KEYS.lock().unwrap_or_else(|e| e.into_inner()).as_ref(), key, frame, phase_split())
+}
+
+/// [`predicted_before`] with the keys `keys` and the stable split `split`.
+fn predicted_in(keys: Option<&HashMap<u64, KeyState>>, key: u64, frame: u64, split: Option<u16>) -> bool {
+    key != 0 && split.is_some() && keys.and_then(|m| m.get(&key)).is_some_and(|k| k.b(frame))
+}
+
+/// The walk saw `key` land in frame `frame`, before the split or not;
+/// `wrong`: it used B after the split (A for [`PHASE_BLOCK`] frames).
+fn key_landed(key: u64, frame: u64, before: bool, wrong: bool) {
+    if key == 0 {
+        return;
+    }
+    let mut keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    let keys = keys.get_or_insert_with(HashMap::new);
+    if keys.len() >= KEYS_MOST && !keys.contains_key(&key) {
+        keys.retain(|_, k| k.frame + FORGET_AFTER >= frame);
+        if keys.len() >= KEYS_MOST {
+            return;
+        }
+    }
+    let k = keys.entry(key).or_default();
+    k.landed(frame, before);
+    if wrong {
+        k.wrong(frame);
+    }
+}
+
+/// The use counts of the title's list objects in its frame ([`recording_key`]).
+static USES: Mutex<Option<HashMap<usize, (u64, u32)>>> = Mutex::new(None);
+
+/// `=phase`: the key of a recording the title begins now on its list object
+/// `list`: the object with its use count in the title's frame (the n-th
+/// recording of that object in the frame); 0 without the mode. Called on
+/// the title's thread at its reset of the list (`crate::list::thin`).
+pub(crate) fn recording_key(list: usize) -> u64 {
+    if !phase() {
+        return 0;
+    }
+    let frame = crate::queue::presented() + 1;
+    let mut uses = USES.lock().unwrap_or_else(|e| e.into_inner());
+    let uses = uses.get_or_insert_with(HashMap::new);
+    let n = match uses.get_mut(&list) {
+        Some((f, n)) if *f == frame => {
+            *n += 1;
+            *n
+        }
+        Some(entry) => {
+            *entry = (frame, 0);
+            0
+        }
+        None => {
+            if uses.len() >= KEYS_MOST {
+                uses.retain(|_, (f, _)| *f + FORGET_AFTER >= frame);
+            }
+            uses.insert(list, (frame, 0));
+            0
+        }
+    };
+    ((list as u64) ^ u64::from(n).wrapping_mul(0x9E37_79B9_7F4A_7C15)).max(1)
+}
+
+/// `=phase`: whether the last submission of host list `list` landed before
+/// the split and used B of every twinned texture it used, with nothing
+/// carried into it: it may run before the previous frame's lists after the
+/// split. False for anything else, and without the mode. (For the reorder
+/// that reads it at submission; nothing does yet.)
+#[allow(dead_code)]
+pub(crate) fn phase_clean(list: &crate::host::HostList) -> bool {
+    phase() && list.frame_twins.clean.load(Relaxed) == 1
+}
+
+/// `=phase` counts since the start ([`PH_NAMES`]).
+static PH: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+const PH_SWITCH: usize = 0;
+const PH_SWITCH_BYTES: usize = 1;
+const PH_A_TO_B: usize = 2;
+const PH_A_TO_B_BYTES: usize = 3;
+const PH_BEFORE: usize = 4;
+const PH_AFTER: usize = 5;
+const PH_WRONG_A: usize = 6;
+const PH_WRONG_B: usize = 7;
+const PH_UNSTABLE: usize = 8;
 
 /// Uses of title textures in host lists that are not the title's.
 static OUTSIDE: AtomicU64 = AtomicU64::new(0);
@@ -1622,6 +1844,42 @@ fn carry_step(pair: &Pair, q: u8, first: First, wrote: bool, miss: bool, resubmi
         }
         _ => None,
     }
+}
+
+/// `=phase`: of a list that landed before the split (`before`) or not, the
+/// twinned textures it used A of before the split (it wrote the front
+/// directly) and B of after it.
+fn wrong_copies(chosen: &HashMap<usize, Chosen>, before: bool) -> (u64, u64) {
+    let mut wrong = (0, 0);
+    for c in chosen.values() {
+        let Some(pair) = &c.pair else { continue };
+        if before && c.q == 0 && pair.state.lock().unwrap_or_else(|e| e.into_inner()).active {
+            wrong.0 += 1;
+        } else if !before && c.q == 1 {
+            wrong.1 += 1;
+        }
+    }
+    wrong
+}
+
+/// `=phase`: the switch-over carries of `pairs` in frame `frame`
+/// ([`Sim::switch_over`]): B to A for each whose B a list of this frame
+/// wrote and whose A is stale; both hold it then. A pair on A for the frame
+/// (a fall-back frame: nothing wrote B) has none.
+fn switch_over_of(pairs: &[Arc<Pair>], frame: u64) -> Vec<Carry> {
+    let mut out = Vec::new();
+    for pair in pairs {
+        let valid = pair.valid.load(Relaxed);
+        if pair.b_written.load(Relaxed) != frame || valid & 1 != 0 {
+            continue;
+        }
+        let Some(b) = pair.copy(1) else { continue };
+        pair.valid.store(valid | 1, Relaxed);
+        PH[PH_SWITCH].fetch_add(1, Relaxed);
+        PH[PH_SWITCH_BYTES].fetch_add(pair.bytes, Relaxed);
+        out.push(Carry { from: b, to: pair.a.clone() });
+    }
+    out
 }
 
 /// Why a list's parity guess was wrong.
@@ -1806,6 +2064,15 @@ struct Sim {
     t1d_at: [u64; T1D_N],
     /// Frames since the last listing.
     listing_frames: u64,
+    /// The position of the list last taken ([`Sim::next_list`]).
+    last_pos: u16,
+    /// `=phase`: the split as last seen and the frame it became so; the
+    /// frame whose switch-over was made ([`Sim::switch_over`]); [`PH`] at the
+    /// last summary.
+    split_was: Option<u16>,
+    split_since: u64,
+    switched: u64,
+    ph_at: [u64; 9],
 }
 
 impl Sim {
@@ -1835,6 +2102,11 @@ impl Sim {
             splits: VecDeque::new(),
             t1d_at: [0; T1D_N],
             listing_frames: 0,
+            last_pos: 0,
+            split_was: None,
+            split_since: 0,
+            switched: 0,
+            ph_at: [0; 9],
         }
     }
 
@@ -1864,6 +2136,7 @@ impl Sim {
             }
         }
         let pos = self.ords.take(frame, continued);
+        self.last_pos = pos;
         self.pos = self.pos.max(u32::from(pos) + 1);
         let at = usize::from(pos);
         if self.draws.len() <= at {
@@ -1883,12 +2156,48 @@ impl Sim {
             }
             self.splits.push_back(g);
         }
-        if let Some(split) = self.split() {
+        let split = self.split();
+        let mut share_ok = false;
+        if let Some(split) = split {
             let total: u64 = draws.iter().map(|&d| u64::from(d)).sum();
             let before: u64 = draws.iter().take(usize::from(split) + 1).map(|&d| u64::from(d)).sum();
             self.window.split_draws.0 += before;
             self.window.split_draws.1 += total;
+            share_ok = total > 0 && before * 100 >= total * SPLIT_STABLE_SHARE;
         }
+        // `=phase`: whether the split is stable ([`phase_split`]).
+        if split != self.split_was {
+            self.split_was = split;
+            self.split_since = self.frame;
+        }
+        let stable = match (split_fixed(), split) {
+            (Some(fixed), _) => Some(fixed),
+            (None, Some(s)) if share_ok && self.frame >= self.split_since + SPLIT_STABLE_FRAMES => Some(s),
+            _ => None,
+        };
+        PHASE_SPLIT.store(stable.map_or(u32::MAX, u32::from), Relaxed);
+        if phase() && stable.is_none() {
+            PH[PH_UNSTABLE].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// `=phase`: the frame's first list after the split, in the card's order
+    /// (once a frame): the carries of its prelude that copy B to A for every
+    /// pair whose B a list of this frame wrote and A does not hold, eagerly,
+    /// all at that one point (the next frame's lists before the split could
+    /// overwrite B before a carry at A's first use).
+    fn switch_over(&mut self, frame: u64) -> Vec<Carry> {
+        if self.switched == frame {
+            return Vec::new();
+        }
+        self.switched = frame;
+        let pairs: Vec<Arc<Pair>> = RAWS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|m| m.values().filter_map(Weak::upgrade).collect())
+            .unwrap_or_default();
+        switch_over_of(&pairs, frame)
     }
 
     /// The split in use: the last title list of a frame's early and
@@ -2003,7 +2312,8 @@ impl Sim {
         chosen: &HashMap<usize, Chosen>,
     ) -> Vec<Carry> {
         let Some(uses) = uses else { return Vec::new() };
-        let missed = frame != 0 && miss(guess, guessed_at, frame, resubmitted).is_some();
+        // (`=phase`: a copy is no guess of the frame's parity.)
+        let missed = !phase() && frame != 0 && miss(guess, guessed_at, frame, resubmitted).is_some();
         let lead = uses.progs.first().map_or("(no pipeline)", |p| p);
         let pos = self.pos.saturating_sub(1);
         let mut out = Vec::new();
@@ -2025,6 +2335,13 @@ impl Sim {
             };
             let before = pair.valid.load(Relaxed);
             let carry = carry_step(&pair, c.q, u.first, u.wrote, missed, resubmitted);
+            if c.q == 1 && u.wrote {
+                pair.b_written.store(frame, Relaxed);
+            }
+            if phase() && c.q == 1 && carry.is_some() {
+                PH[PH_A_TO_B].fetch_add(1, Relaxed);
+                PH[PH_A_TO_B_BYTES].fetch_add(pair.bytes, Relaxed);
+            }
             // `DARNER_FRAME_TWINS_POISON=1`: the other copy left stale by this
             // list's write, poisoned in its prelude after the carry.
             let other = 1 - c.q;
@@ -2084,8 +2401,9 @@ impl Sim {
         }
         self.promoted_at = frame;
         // Pairs whose texture's frames stopped crossing the split: demoted
-        // (they go as any demoted pair, [`Sim::real`]).
-        if let Some(split) = self.split().filter(|_| !all_eligible()) {
+        // (they go as any demoted pair, [`Sim::real`]). `=phase`: kept (a
+        // pair whose texture is not used costs memory only).
+        if let Some(split) = self.split().filter(|_| !all_eligible() && !phase()) {
             for t in self.textures.values() {
                 let Some(pair) = t.pair.upgrade() else { continue };
                 let crossed = t.ring.iter().rev().find(|f| frame_crosses(f, split)).map_or(0, |f| f.frame);
@@ -2206,10 +2524,14 @@ impl Sim {
             let t1d = std::array::from_fn(|k| t1d_now[k] - self.t1d_at[k]);
             self.t1d_at = t1d_now;
             let (before, all) = w.split_draws;
+            let ph_now = PH.each_ref().map(|c| c.load(Relaxed));
+            let ph: [u64; 9] = std::array::from_fn(|k| ph_now[k] - self.ph_at[k]);
+            self.ph_at = ph_now;
             s.on = Some(On {
                 t1c,
                 t1d,
                 buffer_moves,
+                phase: phase().then_some((ph, phase_split())),
                 split: self.split().map(|g| (g, if all == 0 { 0.0 } else { before as f64 * 100.0 / all as f64 })),
                 poison: poison_on(),
                 pairs: [(PAIRS[0].load(Relaxed), PAIRS[1].load(Relaxed)), (PAIRS[2].load(Relaxed), PAIRS[3].load(Relaxed))],
@@ -2391,6 +2713,8 @@ struct On {
     t1d: [u64; T1D_N],
     /// Whether the poison is on.
     poison: bool,
+    /// `=phase`: [`PH`] in the window, and the stable split.
+    phase: Option<([u64; 9], Option<u16>)>,
 }
 
 impl Summary {
@@ -2473,6 +2797,24 @@ impl Summary {
             d[D_CONFLICT],
             d[D_DOUBLED]
         );
+        if let Some((ph, split)) = &on.phase {
+            let mb_per = |b: u64| mb(b) / self.frames.max(1) as f64;
+            checks.push_str(&format!(
+                "; phase: split {}; lists before {:.1} after {:.1}/frame; switch-over copies {:.1}/frame {:.1} MB; \
+                 A->B copies {:.1}/frame {:.1} MB; wrong copies: A before the split {:.1}, B after it {:.1}/frame; \
+                 frames without a stable split {}",
+                split.map_or_else(|| "not stable".to_owned(), |s| format!("at title list {s}")),
+                per(ph[PH_BEFORE]),
+                per(ph[PH_AFTER]),
+                per(ph[PH_SWITCH]),
+                mb_per(ph[PH_SWITCH_BYTES]),
+                per(ph[PH_A_TO_B]),
+                mb_per(ph[PH_A_TO_B_BYTES]),
+                per(ph[PH_WRONG_A]),
+                per(ph[PH_WRONG_B]),
+                ph[PH_UNSTABLE]
+            ));
+        }
         if on.poison {
             let not: Vec<String> = UNPOISONED_NAMES.iter().enumerate().map(|(k, n)| format!("{n} {:.1}", per(d[D_UNPOISONED + k]))).collect();
             checks.push_str(&format!(
@@ -2569,11 +2911,28 @@ pub(crate) fn walk<'a>(lists: impl Iterator<Item = (&'a Slot, u64, (u32, bool))>
         if frame != 0 {
             sim.list_part(part, guess, guessed_at, frame, resubmitted, uses.as_deref(), !real);
         }
+        // `=phase`: where it landed: before the split (at or before it) or not.
+        let before = if phase() && frame != 0 { phase_split().map(|s| sim.last_pos <= s) } else { None };
         if real {
-            let carries = {
+            // (The frame's first list after the split copies B to A first.)
+            let mut carries = if before == Some(false) { sim.switch_over(frame) } else { Vec::new() };
+            let switched = !carries.is_empty();
+            let (own, wrong) = {
                 let chosen = slot.chosen.lock().unwrap_or_else(|e| e.into_inner());
-                sim.real(guess, guessed_at, frame, resubmitted, uses.as_deref(), &chosen)
+                let own = sim.real(guess, guessed_at, frame, resubmitted, uses.as_deref(), &chosen);
+                (own, before.map(|b| wrong_copies(&chosen, b)))
             };
+            if let (Some(b), Some((on_a, on_b))) = (before, wrong) {
+                PH[if b { PH_BEFORE } else { PH_AFTER }].fetch_add(1, Relaxed);
+                PH[PH_WRONG_A].fetch_add(on_a, Relaxed);
+                PH[PH_WRONG_B].fetch_add(on_b, Relaxed);
+                key_landed(slot.key.load(Relaxed), frame, b, on_b > 0);
+                let clean = b && on_a == 0 && own.is_empty() && !switched;
+                slot.clean.store(if clean { 1 } else { 2 }, Relaxed);
+            } else if phase() {
+                slot.clean.store(2, Relaxed);
+            }
+            carries.extend(own);
             slot.carries.lock().unwrap_or_else(|e| e.into_inner()).push_back(carries);
             slot.poisons.lock().unwrap_or_else(|e| e.into_inner()).push_back(std::mem::take(&mut sim.poisons));
         }
@@ -2656,6 +3015,7 @@ mod tests {
         assert_eq!(parse(Some("0")), Mode::Off);
         assert_eq!(parse(Some("check")), Mode::Check);
         assert_eq!(parse(Some("1")), Mode::On);
+        assert_eq!(parse(Some("phase")), Mode::Phase);
     }
 
     #[test]
@@ -2848,6 +3208,7 @@ mod tests {
                 split: Some((96, 88.4)),
                 t1d: [1, 0, 0, 2, 20, 0, 4, 0, 0, 0, 0, 0, 3, 0, 5, 1, 0],
                 poison: true,
+                phase: None,
             }),
             ..Summary::default()
         };
@@ -3601,6 +3962,111 @@ void main() {
         crate::resource::unpair(key, &pair);
         drop((pair, a, b));
         release(this);
+    }
+
+    // ------------------------------------------------------------- `=phase`
+
+    /// A key is given B once it landed before the split in
+    /// [`PHASE_STREAK`] frames in a row it was seen in, and only while the
+    /// split is stable; one landing after the split (or B used there) gives
+    /// it A again, for [`PHASE_BLOCK`] frames when it used B.
+    #[test]
+    fn the_predictor_gives_b_to_a_key_that_always_landed_before_the_split() {
+        let mut k = KeyState::default();
+        for f in 1..PHASE_STREAK as u64 {
+            k.landed(f, true);
+            k.landed(f, true);
+        }
+        assert!(!k.b(PHASE_STREAK as u64), "one frame short");
+        k.landed(PHASE_STREAK as u64, true);
+        assert!(k.b(PHASE_STREAK as u64 + 1));
+        let keys: HashMap<u64, KeyState> = [(7, k)].into();
+        assert!(predicted_in(Some(&keys), 7, 40, Some(5)));
+        assert!(!predicted_in(Some(&keys), 7, 40, None), "no stable split: A");
+        assert!(!predicted_in(Some(&keys), 8, 40, Some(5)), "an unknown key: A");
+        assert!(!predicted_in(Some(&keys), 0, 40, Some(5)), "no key: A");
+        // Seen after the split in a frame: the streak starts over.
+        let mut late = k;
+        late.landed(50, true);
+        late.landed(50, false);
+        assert!(!late.b(51));
+        // B used after the split: A for the block, though it lands before.
+        k.wrong(60);
+        for f in 61..61 + PHASE_BLOCK {
+            k.landed(f, true);
+            assert!(!k.b(f + 1) || f + 1 >= 60 + PHASE_BLOCK);
+        }
+        assert!(!k.b(60 + PHASE_BLOCK - 1));
+        assert!(k.b(60 + PHASE_BLOCK));
+    }
+
+    /// `=phase`: a recording without a key, or before anything is learned,
+    /// uses A; a title list object's recordings are told apart by their
+    /// count in the frame.
+    #[test]
+    fn a_recording_with_no_learned_key_uses_a() {
+        TEST_PHASE.set(true);
+        let slot = Slot::default();
+        let _late = late(0, 0);
+        assert_eq!(parity(&slot), 0, "no key: A");
+        let first = recording_key(0x1000);
+        let second = recording_key(0x1000);
+        assert_ne!(first, second, "the n-th recording of a list object in a frame");
+        assert_ne!(first, 0);
+        TEST_PHASE.set(false);
+        assert_eq!(recording_key(0x1000), 0, "none without the mode");
+    }
+
+    /// `=phase`: the switch-over at the frame's first list after the split
+    /// copies B to A for the pairs whose B this frame wrote and whose A is
+    /// stale; not for a pair written in another frame, one whose A holds it,
+    /// nor one on A for the frame (nothing wrote B). The wrong copies of a
+    /// list are told by where it landed.
+    #[test]
+    fn the_switch_over_copies_only_what_this_frame_wrote_into_b() {
+        let mut pairs = Vec::new();
+        let mut things = Vec::new();
+        for _ in 0..3 {
+            let Some((this, pair, b)) = real_pair() else { break };
+            things.push((this, b));
+            pairs.push(pair);
+        }
+        if pairs.len() < 3 {
+            for (this, _) in things {
+                release(this);
+            }
+            return;
+        }
+        let f = 77;
+        // Written this frame, A stale.
+        pairs[0].b_written.store(f, Relaxed);
+        pairs[0].valid.store(1 << B, Relaxed);
+        // Written the frame before (this frame on A).
+        pairs[1].b_written.store(f - 1, Relaxed);
+        pairs[1].valid.store(1 << B, Relaxed);
+        // Written this frame, A holds it too.
+        pairs[2].b_written.store(f, Relaxed);
+        pairs[2].valid.store(1 << A | 1 << B, Relaxed);
+        let switch = PH[PH_SWITCH].load(Relaxed);
+        let carries = switch_over_of(&pairs, f);
+        assert_eq!(carries.len(), 1);
+        assert!(Arc::ptr_eq(&carries[0].from, &things[0].1) && Arc::ptr_eq(&carries[0].to, &pairs[0].a));
+        assert_eq!(pairs[0].valid.load(Relaxed), 1 << A | 1 << B, "both hold it after");
+        assert_eq!(pairs[1].valid.load(Relaxed), 1 << B);
+        assert!(PH[PH_SWITCH].load(Relaxed) > switch);
+        // A list using A of pair 0 and B of pair 2.
+        let chosen: HashMap<usize, Chosen> = [
+            (pairs[0].key, Chosen { copy: pairs[0].a.clone(), pair: Some(pairs[0].clone()), q: A }),
+            (pairs[2].key, Chosen { copy: things[2].1.clone(), pair: Some(pairs[2].clone()), q: B }),
+        ]
+        .into();
+        assert_eq!(wrong_copies(&chosen, true), (1, 0), "before the split: A of one");
+        assert_eq!(wrong_copies(&chosen, false), (0, 1), "after it: B of one");
+        drop((carries, chosen, pairs));
+        for (this, b) in things {
+            drop(b);
+            release(this);
+        }
     }
 
     // ------------------------------------------ stage T1d: split, checks

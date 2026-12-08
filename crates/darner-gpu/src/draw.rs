@@ -9115,7 +9115,8 @@ impl State {
         // for this list (its entries of twinned textures of the list's copy)
         // and never shared: the mirror slots describe A.
         let mut twin_tables = [0u64; 4];
-        let twins = crate::twins::copies();
+        // (`=phase`: a list given copy A binds as without the switch.)
+        let twins = crate::twins::tables_for(&list.frame_twins);
         // (And whether such a table is kept per parity, [`TwinTables`].)
         let keep_twins = twins && keep_twin_tables();
         // Once for the call (`DARNER_AB` may change them meanwhile): whether
