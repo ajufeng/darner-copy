@@ -430,6 +430,22 @@ fn parse_narrow(value: Option<&str>) -> Narrow {
     narrow
 }
 
+/// `DARNER_Q2_FREE=1|2` (a test switch, off): the queues run free of each
+/// other on the card. 1: the direct queue never waits for the compute queue;
+/// 2: the compute queue never waits for the direct queue either. What a
+/// piece reads may then not be written yet: for seeing what the waits cost
+/// and which of them the picture needs.
+fn free() -> u8 {
+    static FREE: OnceLock<u8> = OnceLock::new();
+    *FREE.get_or_init(|| {
+        let level = std::env::var("DARNER_Q2_FREE").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0).min(2);
+        if level > 0 {
+            tracing::warn!(level, "DARNER_Q2_FREE: waits between the queues on the card are left out (a test: the picture may be wrong)");
+        }
+        level
+    })
+}
+
 /// `DARNER_Q2_NARROW` as set (with overlap only; [`Queues::narrow`] is what
 /// was made of it).
 fn narrow_asked() -> Narrow {
@@ -3152,14 +3168,23 @@ unsafe fn put_op(
                 if hold::on() {
                     hold::count(hold::H_DWAITS, 1);
                 }
+                if free() >= 1 {
+                    return Ok(());
+                }
                 main.Wait(&q.done, s)?;
             }
             Op::ComputeWaitsHost(v, why) => {
                 WAITS[Engine::Compute as usize][why as usize].fetch_add(1, Relaxed);
+                if free() >= 2 {
+                    return Ok(());
+                }
                 q.compute.Wait(fence, v)?;
             }
             Op::ComputeWaitsMark(m, why) => {
                 WAITS[Engine::Compute as usize][why as usize].fetch_add(1, Relaxed);
+                if free() >= 2 {
+                    return Ok(());
+                }
                 q.compute.Wait(&q.mark, m)?;
             }
             Op::RunSide(ref range) => {
