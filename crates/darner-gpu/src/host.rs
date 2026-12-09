@@ -621,6 +621,7 @@ impl Spans {
 }
 
 mod copy_stream;
+mod long_frame;
 pub(crate) mod specs;
 /// The benchmark record's row of every presented frame (`DARNER_BENCH_CSV`, `crate::bench`).
 mod frame_log;
@@ -14994,6 +14995,7 @@ impl Meter {
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            long_frame::frame((now - before).as_secs_f32() * 1e3);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "darner_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -15031,6 +15033,7 @@ impl Meter {
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
         self.plots.taken(&TAKEN_EACH_SECOND);
+        long_frame::taken();
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
