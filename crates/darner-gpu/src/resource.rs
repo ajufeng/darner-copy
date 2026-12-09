@@ -2198,6 +2198,10 @@ struct Hosted {
     /// Its next host copy is made in the PC's memory (`DARNER_TEX_PARK=2`,
     /// [`park`]): set when the copy is parked, cleared when it is promoted.
     park: std::sync::atomic::AtomicBool,
+    /// Its next host copy is made in a fuller card block: the card guard's
+    /// compaction moved it out of one it empties ([`park`],
+    /// `crate::pool::compacted_next`). Cleared once that copy is made.
+    compact: std::sync::atomic::AtomicBool,
     /// `DARNER_TEXTURE_QUALITY`: the level its host copies begin at at
     /// least for the run (0: whole), decided at its first copy
     /// ([`quality::cut`]). Not small: such a copy never waits to grow.
@@ -3270,8 +3274,15 @@ fn hosted_with(
             None if r.host.park.load(Relaxed) && crate::pool::park_on() => {
                 crate::pool::parked_next(|| create(&r.desc.levels_from(base), r.host.state, clear, false, alias))
             }
+            // Moved by the card guard's compaction ([`park`]): a fuller card block.
+            None if r.host.compact.load(Relaxed) && crate::pool::park_on() => {
+                crate::pool::compacted_next(|| create(&r.desc.levels_from(base), r.host.state, clear, false, alias))
+            }
             None => create(&r.desc.levels_from(base), r.host.state, clear, false, alias),
         };
+        if matches!(created, Ok(Some(_))) {
+            r.host.compact.store(false, Relaxed);
+        }
         let (texture, aliased_rt) = match created {
             Ok(Some(texture)) => texture,
             Err(TextureAllocError::ParkDeferred) => {
@@ -7957,6 +7968,7 @@ fn fresh_hosted(state: u32, clear: *const c_void) -> Hosted {
         small: std::sync::atomic::AtomicU32::new(0),
         asked: std::sync::atomic::AtomicU64::new(0),
         park: std::sync::atomic::AtomicBool::new(false),
+        compact: std::sync::atomic::AtomicBool::new(false),
         cut: std::sync::atomic::AtomicU32::new(0),
         moved: std::sync::atomic::AtomicBool::new(false),
         host_written: std::sync::atomic::AtomicBool::new(false),

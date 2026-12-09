@@ -1713,6 +1713,12 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             *list = with_left_out(list, hash);
         }
     }
+    // With ReBAR on, the copy-queue relay and the owned path stay off whatever was saved, set
+    // or in the environment: after the test profile, `--set` and ULTRA, so nothing re-sets them.
+    let gpu_upload_env = std::env::var("DARNER_GPU_UPLOAD").ok();
+    for (k, was) in rebar_upload_path(&mut s, gpu_upload_env.as_deref()) {
+        println!("settings       {k}={was} not used: ReBAR is on (DARNER_GPU_UPLOAD), which the copy-queue relay bypasses; {k}=0");
+    }
     // DLSS frame generation presents from the line of submissions: a settings file that
     // blanks DARNER_THIN (an empty line unsets it) left it off with only a WARN to say why
     // (a player's file of 2026-12-03 had DARNER_THIN= from old test advice). Asked, it wins.
@@ -2128,7 +2134,10 @@ const TEST_PROFILE: &[(&str, &str)] = &[
     ("DARNER_PORTED_BY_HASH", "1"),
     ("DARNER_PORTED_COUNTED_LOOPS", "1"),
     ("DARNER_PORTED_FIXED", "1"),
-    ("DARNER_INDIRECT_DIRECT", "1"),
+    // 2026-12-08: indirect records clamped again (0). Direct (1) ran a record nothing filled as
+    // it was: v2026.12.08.03/.04 lost the card within about a minute in 8 of 10 runs (DRED: a
+    // list stopped in its ExecuteIndirect run), with ReBAR on or off; =0 ran clean.
+    ("DARNER_INDIRECT_DIRECT", "0"),
     ("DARNER_PORTED_SPLIT", "1"),
     ("DARNER_VIEW_START_FAST", "1"),
     ("DARNER_PORTED_USE_POOL", "1"),
@@ -2141,6 +2150,31 @@ const TEST_PROFILE: &[(&str, &str)] = &[
     ("DARNER_HEAP_ONE", "1"),
     ("DARNER_STALL_SAMPLE_MS", "250"),
 ];
+
+/// The switches ReBAR (`DARNER_GPU_UPLOAD`) holds off ([`rebar_upload_path`]).
+const REBAR_OFF: &[&str] = &["DARNER_PORTED_CORE_UPLOAD", "DARNER_PORTED_OWNED"];
+
+/// With ReBAR on (`DARNER_GPU_UPLOAD` in the settings `s`, else `env`, anything but `0`;
+/// F1's ReBAR row and the play defaults turn it off with `0`), [`REBAR_OFF`] are set to `0`
+/// over any value. The copy-queue relay (`DARNER_PORTED_CORE_UPLOAD`) takes the title's bytes
+/// up through upload memory and a copy queue, which bypasses ReBAR: with both on, ReBAR did not
+/// take effect (a tester's report, 2026-12-08). The owned path (`DARNER_PORTED_OWNED`) follows
+/// the relay. The switches it changed from another value, and those values.
+fn rebar_upload_path(s: &mut BTreeMap<String, String>, env: Option<&str>) -> Vec<(&'static str, String)> {
+    let gpu_upload = s.get("DARNER_GPU_UPLOAD").map(String::as_str).or(env);
+    if gpu_upload.is_some_and(|v| v.trim() == "0") {
+        return Vec::new();
+    }
+    let mut changed = Vec::new();
+    for &k in REBAR_OFF {
+        if let Some(was) = s.insert(k.to_owned(), "0".to_owned())
+            && was.trim() != "0"
+        {
+            changed.push((k, was));
+        }
+    }
+    changed
+}
 
 /// Whether the game's card has GPU upload heaps, asked by a process of our own (`darner
 /// hardware-rt`, as [`card_has_hardware_rt`]). `false` when it cannot tell. `gpu_upload` is
@@ -3318,6 +3352,29 @@ pub(crate) fn hold_window() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ReBAR on (any `DARNER_GPU_UPLOAD` but `0`, the settings over the environment): the
+    /// copy-queue relay and the owned path are off over what was set, and a value other than
+    /// `0` is said. ReBAR off: they stay as set.
+    #[test]
+    fn rebar_holds_the_copy_queue_relay_and_the_owned_path_off() {
+        let map = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect::<BTreeMap<_, _>>();
+        let mut s = map(&[("DARNER_GPU_UPLOAD", "1"), ("DARNER_PORTED_CORE_UPLOAD", "1"), ("DARNER_PORTED_OWNED", "0")]);
+        assert_eq!(rebar_upload_path(&mut s, None), [("DARNER_PORTED_CORE_UPLOAD", "1".to_owned())]);
+        assert_eq!(s["DARNER_PORTED_CORE_UPLOAD"], "0");
+        assert_eq!(s["DARNER_PORTED_OWNED"], "0");
+        // Not in the settings: ReBAR is on unless the environment says 0; unset ones are set 0.
+        let mut s = map(&[("DARNER_PORTED_OWNED", "1")]);
+        assert_eq!(rebar_upload_path(&mut s, None), [("DARNER_PORTED_OWNED", "1".to_owned())]);
+        assert_eq!(s["DARNER_PORTED_CORE_UPLOAD"], "0");
+        let mut s = map(&[("DARNER_PORTED_OWNED", "1")]);
+        assert!(rebar_upload_path(&mut s, Some("0")).is_empty());
+        assert_eq!(s["DARNER_PORTED_OWNED"], "1");
+        // F1's ReBAR row off (0) in the settings wins over the environment.
+        let mut s = map(&[("DARNER_GPU_UPLOAD", "0"), ("DARNER_PORTED_CORE_UPLOAD", "1")]);
+        assert!(rebar_upload_path(&mut s, Some("1")).is_empty());
+        assert_eq!(s["DARNER_PORTED_CORE_UPLOAD"], "1");
+    }
 
     /// A question given up on leaves its read waiting. The next question gets that read's
     /// line and starts no read of its own. A line typed before a question is not its answer,
