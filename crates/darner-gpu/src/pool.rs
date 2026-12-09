@@ -65,7 +65,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // So too with `DARNER_TEX_PARK=1` over the park's own target: its
     // texture blocks are shut to new copies then ([`CARD_OVER`]) and go as
     // they empty.
-    let park_trim = park_on() && card_over(memory, park_card_target());
+    // (And past the budget with the card guard on: the blocks it empties go.)
+    let park_trim = park_on() && (card_over(memory, park_card_target()) || guard_over(card_guard_on(), memory));
     let texture_limit = if texture_trim && card_over_target(memory) || park_trim { 0 } else { texture_limit };
     if texture_trim || park_trim {
         SPARES.store(texture_limit, Ordering::Relaxed);
@@ -1016,6 +1017,69 @@ pub(crate) fn park_on() -> bool {
     })
 }
 
+// The card guard (`DARNER_CARD_GUARD`).
+//
+// Run of 2026-12-09 (RTX 5070 12 GB, ReBAR pools on, the park without moves):
+// the title's pool of 2.2 GB sat on the card whole, render targets and depth
+// grew by 280 MB and DXGI's budget fell from 10.74 to 10.41 GB while the card's
+// use climbed from 10.0 to 10.9 GB; past the budget the card's time a frame went
+// from 30 to 266 ms. Nothing let a texture go: of 35,568 idle copies 31,779 were
+// shown by slots shaders pick by index (slot eviction may not take those without
+// the marks), the rest by no shader-visible slot (the sweep's, which took what it
+// could), and the park only places new copies, it never moves one already on the
+// card. The guard moves them: whole copies the title fills, the least used first,
+// go to the PC's memory (the park's moves, `crate::resource`'s `park`) until the
+// card is a margin under its budget, as that budget moves. A slot shows the old
+// copy until the moved one's upload has run, so nothing is shown black, smaller
+// or of another texture; the shaders then read it over the bus.
+
+/// The card guard's margin under the budget at least ([`card_guard_target`]).
+const GUARD_MARGIN_LEAST: u64 = 256 << 20;
+
+/// Whether the card guard is on (`DARNER_CARD_GUARD`): `1` with the park
+/// ([`park_on`]), `0` never; unset, while a ReBAR pool of the title's memory
+/// is on the card (`crate::rebar_pool::any`), which takes 2.2 GB of it the
+/// textures' line knows of only through DXGI's figure. Asked each look: a pool
+/// is made after the start.
+pub(crate) fn card_guard_on() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("DARNER_CARD_GUARD").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()).map(|v| v != "0")
+    });
+    card_guard_wanted(asked, park_on(), crate::rebar_pool::any())
+}
+
+/// Whether a park thread may be wanted for the guard at all: the park on and
+/// the guard not turned off (a ReBAR pool may still come).
+pub(crate) fn card_guard_possible() -> bool {
+    park_on() && std::env::var("DARNER_CARD_GUARD").map_or(true, |v| v.trim() != "0")
+}
+
+/// [`card_guard_on`] from its parts: what the switch asked (`None`: unset),
+/// whether the park is on, and whether a ReBAR pool is live.
+pub(crate) fn card_guard_wanted(asked: Option<bool>, park: bool, rebar: bool) -> bool {
+    park && asked.unwrap_or(rebar)
+}
+
+/// The card's use (DXGI's figure) the guard keeps it at or under for a
+/// budget of `budget`: a twentieth of the budget under it, [`GUARD_MARGIN_LEAST`]
+/// at least, never under 1 GiB. 9,888 MB of a budget of 10,408 MB.
+pub(crate) fn card_guard_target(budget: u64) -> u64 {
+    budget.saturating_sub(GUARD_MARGIN_LEAST.max(budget / 20)).max(1024 << 20)
+}
+
+/// The card is past its budget with the guard on ([`card_guard_on`]): no
+/// texture is placed in a card hole, so the blocks the guard empties go
+/// ([`card_hole_allowed`]). Set by each texture pass ([`park_card_room`]).
+static GUARD_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the guard holds the card's holes shut for `memory`: on, and the
+/// card's use past its budget (not past the guard's target: between the two
+/// new copies still fill the holes, as with the park's holes).
+pub(crate) fn guard_over(guard: bool, memory: Option<[u64; 4]>) -> bool {
+    guard && memory.is_some_and(|[budget, used, ..]| budget != 0 && used > budget)
+}
+
 /// The card's budget as the last texture pass had it (DXGI's figure, the
 /// player's video memory limit applied); 0 before the first pass.
 static CARD_BUDGET: AtomicU64 = AtomicU64::new(0);
@@ -1246,6 +1310,7 @@ pub(crate) fn park_card_room(room: bool, memory: Option<[u64; 4]>) {
     CARD_ROOM.store(card_may_grow(room, memory, target), Ordering::Relaxed);
     CARD_HEADROOM.store(card_headroom(room, memory, target), Ordering::Relaxed);
     CARD_OVER.store(card_over(memory, target), Ordering::Relaxed);
+    GUARD_OVER.store(guard_over(card_guard_on(), memory), Ordering::Relaxed);
     refresh_park_shared_room(memory);
 }
 
@@ -1629,7 +1694,18 @@ fn card_block_allowed() -> bool {
 /// Whether a texture may go in a card hole now: always without
 /// [`park_on`]; with it, while the card is not over the target ([`CARD_OVER`]).
 fn card_hole_allowed() -> bool {
-    !park_on() || park_holes() || !CARD_OVER.load(Ordering::Relaxed)
+    // (Without room in the PC's memory the holes stay open: shut, a new copy
+    // would have nowhere to go and wait.)
+    let guard_over = GUARD_OVER.load(Ordering::Relaxed) && park_shared_room();
+    hole_allowed(park_on(), park_holes(), CARD_OVER.load(Ordering::Relaxed), guard_over)
+}
+
+/// [`card_hole_allowed`] from its parts. With the card guard past the budget
+/// ([`GUARD_OVER`]) no hole is used whatever `DARNER_TEX_PARK_HOLES` says:
+/// filled again by new copies as fast as the guard moved old ones out, the
+/// blocks never emptied and the card's use never fell.
+fn hole_allowed(park: bool, holes: bool, card_over: bool, guard_over: bool) -> bool {
+    !park || !guard_over && (holes || !card_over)
 }
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_budget(STAGING_KEPT, &STAGING_SPARES));
 static UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES));
@@ -3007,6 +3083,48 @@ mod tests {
         assert_eq!(park_target_with(10_800 * MB, None, None, 80), 10_800 * MB / 100 * 80);
         assert_eq!(park_target_with(10_800 * MB, None, None, 100), 10_800 * MB / 100 * 90);
         assert_eq!(park_target_with(10_800 * MB, Some(8192), None, 80), (8192 * 80 / 100) * MB);
+    }
+
+    /// The card guard is on by default only with a ReBAR pool on the card,
+    /// never without the park; `1` and `0` decide otherwise.
+    #[test]
+    fn the_card_guard_is_on_with_a_rebar_pool_by_default() {
+        assert!(card_guard_wanted(None, true, true));
+        assert!(!card_guard_wanted(None, true, false));
+        assert!(card_guard_wanted(Some(true), true, false));
+        assert!(!card_guard_wanted(Some(false), true, true));
+        assert!(!card_guard_wanted(Some(true), false, true), "no park, nowhere to move copies");
+        assert!(!card_guard_wanted(None, false, true));
+    }
+
+    #[test]
+    fn the_card_guards_target_is_a_margin_under_the_budget() {
+        const MB: u64 = 1 << 20;
+        // A twentieth of the budget.
+        assert_eq!(card_guard_target(10_408 * MB), 10_408 * MB - 10_408 * MB / 20);
+        assert_eq!(card_guard_target(14_600 * MB), 14_600 * MB - 730 * MB);
+        // 256 MB at least on small budgets, never under 1 GiB.
+        assert_eq!(card_guard_target(4_000 * MB), 3_744 * MB);
+        assert_eq!(card_guard_target(1_100 * MB), 1024 * MB);
+        assert_eq!(card_guard_target(0), 1024 * MB);
+    }
+
+    #[test]
+    fn the_card_guard_shuts_the_holes_only_past_the_budget() {
+        const GIB: u64 = 1 << 30;
+        let card = |budget: u64, used: u64| Some([budget, used, 0, 0]);
+        assert!(guard_over(true, card(10 * GIB, 10 * GIB + 1)));
+        assert!(!guard_over(true, card(10 * GIB, 10 * GIB)));
+        assert!(!guard_over(false, card(10 * GIB, 11 * GIB)));
+        assert!(!guard_over(true, card(0, GIB)));
+        assert!(!guard_over(true, None));
+        // Holes: as before without the guard past the budget; shut with it.
+        assert!(hole_allowed(false, false, true, true), "no park: holes as ever");
+        assert!(hole_allowed(true, true, true, false));
+        assert!(!hole_allowed(true, false, true, false));
+        assert!(hole_allowed(true, false, false, false));
+        assert!(!hole_allowed(true, true, true, true));
+        assert!(!hole_allowed(true, true, false, true));
     }
 
     #[test]

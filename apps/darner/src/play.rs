@@ -1279,6 +1279,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_MFG_UNLOCKER",
         "DARNER_FORCE_MFG_RTX40",
         "DARNER_FSR4_INT8",
+        DISTANT_RT_SHADOWS,
         "DARNER_TEXTURE_QUALITY",
         "DARNER_VRAM_BUDGET_MB",
         "DARNER_AMBIENT",
@@ -1700,6 +1701,18 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             s.entry((*k).to_owned()).or_insert_with(|| (*v).to_owned());
         }
     }
+    // F1's DISTANT RT SHADOWS OFF: the four distant shadow passes join what is left out, after
+    // the heat-haze row's list, ULTRA's and `--set`'s, so that no whole-list value decides them.
+    if s.get(DISTANT_RT_SHADOWS).is_some_and(|v| v == "0") {
+        let list = s.entry("DARNER_LEAVE_OUT".to_owned()).or_default();
+        // ("0" names nothing: the test profile's "none of the built-in ones".)
+        if list.trim() == "0" {
+            list.clear();
+        }
+        for hash in DISTANT_SHADOW_PASSES {
+            *list = with_left_out(list, hash);
+        }
+    }
     // DLSS frame generation presents from the line of submissions: a settings file that
     // blanks DARNER_THIN (an empty line unsets it) left it off with only a WARN to say why
     // (a player's file of 2026-12-03 had DARNER_THIN= from old test advice). Asked, it wins.
@@ -2088,7 +2101,11 @@ const PLAY_DEFAULTS: &[(&str, &str)] = &[
 ];
 
 const TEST_PROFILE: &[(&str, &str)] = &[
-    ("DARNER_PORTED_CORE_UPLOAD", "1"),
+    // 2026-12-08: the copy-queue relay off by default: with it on, the title's bytes went up
+    // through upload memory and a copy queue, so ReBAR (DARNER_GPU_UPLOAD) did not take effect
+    // (a tester's report). "1" brings it back; the owned path it implied is off with it.
+    ("DARNER_PORTED_CORE_UPLOAD", "0"),
+    ("DARNER_PORTED_OWNED", "0"),
     ("DARNER_PORTED_CORE_TRACK", "1"),
     ("DARNER_PORTED_CORE_READBACK", "1"),
     ("DARNER_PORTED_CORE_RECORD", "1"),
@@ -2097,6 +2114,8 @@ const TEST_PROFILE: &[(&str, &str)] = &[
     ("DARNER_HEAP_TWIN", "0"),
     ("DARNER_LEAVE_OUT", "0"),
     ("DARNER_HW_RT_OWN_LANE", "1"),
+    // F1 DISTANT RT SHADOWS: on in this test build (with the own-lane fix); "0" leaves them out.
+    (DISTANT_RT_SHADOWS, "1"),
     ("DARNER_MEMORY_REPORT", "1"),
     ("DARNER_PORTED_OWNED_MEMORY", "1"),
     ("DARNER_PORTED_CORE_OWNED_READS", "1"),
@@ -2154,6 +2173,14 @@ fn player_set(menu: &[(String, String)], o: &Play, key: &str) -> bool {
         || o.more.iter().map(|m| darner_core::renamed::new_names(m)).any(|m| m.split_once('=').is_some_and(|(k, _)| k.trim() == key))
         || std::env::var_os(key).is_some()
 }
+
+/// F1's DISTANT RT SHADOWS row: `0` leaves out [`DISTANT_SHADOW_PASSES`]; on otherwise.
+const DISTANT_RT_SHADOWS: &str = "DARNER_DISTANT_RT_SHADOWS";
+
+/// The distant ray-traced shadow passes (wave32, lifted ray queries) that drew dark stripes and a
+/// black circle in far shadows (2026-12-08; left out in v2026.12.08.01 through DARNER_LEAVE_OUT,
+/// which the heat-haze row's save then overrode).
+const DISTANT_SHADOW_PASSES: [&str; 4] = ["a1b20bc47e3c9597", "e8c962358d862e3f", "17829ac71aab4e8d", "afeea48bbb9913ad"];
 
 /// The breakable glass's alpha prepass pixel shader, left out on AMD cards (see `prepare`).
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";

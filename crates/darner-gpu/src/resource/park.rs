@@ -27,6 +27,11 @@
 //! shaders write), not one the host GPU wrote, not placed where a target
 //! is, whose copy no list holds now (`Arc` count 1), not tiled, not an
 //! aliased target, cut from a pool block.
+//!
+//! The card guard (`DARNER_CARD_GUARD`, `crate::pool::card_guard_on`) runs
+//! these moves with the park alone (`=1`) too, against a target that follows
+//! DXGI's budget: a twentieth of it under it, 256 MB at least
+//! (`crate::pool::card_guard_target`; with `=2` the lower of the two).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
@@ -99,10 +104,30 @@ struct State {
 
 static STATE: std::sync::LazyLock<Mutex<State>> = std::sync::LazyLock::new(Default::default);
 
-/// Starts the moves' thread, once, when they are on. Cheap otherwise.
+/// Since the start, of the card guard (`crate::pool::card_guard_on`): looks
+/// that parked, copies parked and their bytes.
+static GUARD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The card's use (DXGI's figure) a look parks down to, for a card of
+/// `budget` bytes (0: not known yet): with the moves (`DARNER_TEX_PARK=2`)
+/// the park's target `park_target`, and the card guard's where that is
+/// lower; with the guard alone its target ([`crate::pool::card_guard_target`]:
+/// a margin under the budget, which DXGI moves as other programs take the
+/// card). `None`: neither, or the guard alone with no budget yet.
+fn look_target(moves: bool, guard: bool, budget: u64, park_target: u64) -> Option<u64> {
+    let guard = (guard && budget != 0).then(|| crate::pool::card_guard_target(budget));
+    match (moves, guard) {
+        (true, Some(g)) => Some(park_target.min(g)),
+        (true, None) => Some(park_target),
+        (false, g) => g,
+    }
+}
+
+/// Starts the moves' thread, once, when they are on or the card guard may
+/// be (`crate::pool::card_guard_possible`). Cheap otherwise.
 pub(crate) fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
-    if !on() {
+    if !on() && !crate::pool::card_guard_possible() {
         return;
     }
     STARTED.call_once(|| {
@@ -168,9 +193,23 @@ fn tick() {
         return;
     }
     st.next_ms = now_ms + EVERY_MS;
-    let Some([_, used, ..]) = host.video_memory() else { return };
+    let Some([budget, used, ..]) = host.video_memory() else { return };
+    let guard = crate::pool::card_guard_on();
+    let Some(target) = look_target(on(), guard, budget, crate::pool::park_card_target()) else { return };
+    if guard && !on() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "card guard (DARNER_CARD_GUARD): the card is kept at or under {} MB of a budget of {} MB (a twentieth under it, \
+                 256 MB at least, as the budget moves): over it the copies used least go to the PC's memory whole, as the \
+                 park's moves; past the budget no texture is placed in a card hole; =0 turns it off",
+                target >> 20,
+                budget >> 20
+            );
+        });
+    }
     let pending = st.pending.iter().map(|&(_, b)| b).sum();
-    let (mut park_need, promote_room) = plan(used, crate::pool::park_card_target(), pending);
+    let (mut park_need, promote_room) = plan(used, target, pending);
     if !crate::pool::park_shared_room() {
         park_need = 0;
     }
@@ -198,10 +237,12 @@ fn tick() {
     };
     let mut moved = Vec::new();
     let mut parked_bytes = 0;
+    let mut moved_n = 0;
     if park_need > 0 {
         let chosen = choose_park(found.iter().filter(|c| !c.parked).map(|c| (*c, use_of(c))).collect(), park_need);
         let done = move_copies(&chosen, true);
         parked_bytes = chosen.iter().filter(|c| done.contains(&c.at)).map(|c| c.bytes).sum();
+        moved_n = done.len();
         moved.extend(done);
     } else {
         // Used lately: a slot shown or marked since the recent cutoff, or a
@@ -218,6 +259,24 @@ fn tick() {
     }
     if parked_bytes > 0 {
         st.pending.push_back((now_ms, parked_bytes));
+    }
+    drop(st);
+    if guard && parked_bytes > 0 {
+        let looks = GUARD[0].fetch_add(1, Relaxed) + 1;
+        GUARD[1].fetch_add(moved_n as u64, Relaxed);
+        GUARD[2].fetch_add(parked_bytes, Relaxed);
+        if looks.is_power_of_two() || looks.is_multiple_of(30) {
+            tracing::info!(
+                "card guard (DARNER_CARD_GUARD): {moved_n} copies ({} MB) moved to the PC's memory, the card at {} MB of a \
+                 budget of {} MB against a target of {} MB; since the start {looks} looks, {} copies, {} MB",
+                parked_bytes >> 20,
+                used >> 20,
+                budget >> 20,
+                target >> 20,
+                GUARD[1].load(Relaxed),
+                GUARD[2].load(Relaxed) >> 20,
+            );
+        }
     }
 }
 
@@ -451,6 +510,47 @@ mod tests {
         // 2 (8 MB) fits, 4 does not after it, 3 (2 MB) still does.
         assert_eq!(back, [2, 3]);
         assert!(choose_promote(found, MIB).is_empty());
+    }
+
+    /// The card guard's target follows the budget DXGI gives, and is what a
+    /// look parks down to with the park alone; with the moves the lower one.
+    #[test]
+    fn the_card_guard_parks_down_to_a_margin_under_the_budget() {
+        let park_target = 9_367 * MIB;
+        // The run of 2026-12-09: budget 10,408 MB, the card at 10,886 MB.
+        let budget = 10_408 * MIB;
+        let target = look_target(false, true, budget, park_target).unwrap();
+        assert_eq!(target, budget - budget / 20);
+        assert!(target < budget - 500 * MIB && target > park_target);
+        // Over it by a band, what is parked covers the excess (a look's most at a time).
+        assert_eq!(plan(10_886 * MIB, target, 0).0, MOVE_MOST);
+        assert_eq!(plan(target + 100 * MIB, target, 0), (100 * MIB, 0));
+        // The budget falls (another program took the card): the target with it.
+        assert!(look_target(false, true, 10_000 * MIB, park_target).unwrap() < target);
+        // Neither the guard nor the moves, or no budget yet: no look.
+        assert_eq!(look_target(false, false, budget, park_target), None);
+        assert_eq!(look_target(false, true, 0, park_target), None);
+        // The moves alone: the park's target, as before; with the guard the lower one.
+        assert_eq!(look_target(true, false, budget, park_target), Some(park_target));
+        assert_eq!(look_target(true, true, budget, park_target), Some(park_target));
+        assert_eq!(look_target(true, true, budget, 10_300 * MIB), Some(target));
+        assert_eq!(look_target(true, true, 0, park_target), Some(park_target));
+    }
+
+    /// The guard parks what slots picked by index show (use not known),
+    /// the least used first, but never a copy used lately.
+    #[test]
+    fn the_card_guard_takes_index_shown_copies_least_used_first() {
+        let found = vec![
+            (c(1, 8 * MIB, 300, 1000), Use::Unknown),
+            (c(2, 8 * MIB, 100, 1000), Use::Unknown),
+            (c(3, 8 * MIB, 50, 1000), Use::Used),
+            (c(4, 8 * MIB, 200, 1000), Use::Unknown),
+        ];
+        let order: Vec<usize> = choose_park(found.clone(), 12 * MIB).iter().map(|c| c.at).collect();
+        assert_eq!(order, [2, 4]);
+        let all: Vec<usize> = choose_park(found, u64::MAX).iter().map(|c| c.at).collect();
+        assert_eq!(all, [2, 4, 1]);
     }
 
     #[test]

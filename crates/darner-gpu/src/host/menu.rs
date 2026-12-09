@@ -288,7 +288,7 @@ fn page_of(var: &str) -> &'static str {
         X_RES | ASPECT | S_RES | S_OUT | CONSOLE | DLSS | RT | REFLEX | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | MIP_BIAS | "DARNER_MENU_FPS" => "picture",
         "DARNER_NO_VIGNETTE" | "DARNER_NO_AIM_VIGNETTE" | "DARNER_NO_SCREEN_GRADIENT" | "DARNER_NO_SCREEN_OVERLAY" | "DARNER_NO_LENS_FLARE" | "DARNER_NO_DOF" | "DARNER_WEATHER" => "effects",
         "DARNER_AMBIENT" | "DARNER_SHADOW_LIFT" | "DARNER_EXPOSURE" | "DARNER_PROBE_NEUTRAL" | "DARNER_AMBIENT_SPECULAR"
-        | "DARNER_AMBIENT_AIR" | "DARNER_WATER_LIGHT" | "DARNER_LEAVE_OUT" | "DARNER_PAINTED_EVERY" => "lighting",
+        | "DARNER_AMBIENT_AIR" | "DARNER_WATER_LIGHT" | "DARNER_LEAVE_OUT" | "DARNER_DISTANT_RT_SHADOWS" | "DARNER_PAINTED_EVERY" => "lighting",
         "DARNER_INPLACE_VIEW" | "DARNER_VRAM_BUDGET_MB" | "DARNER_SOFT_VIEWS" | "DARNER_TEXTURE_NO_WAIT"
         | "DARNER_TEXTURE_QUALITY" | "DARNER_WC_NO_BACK" | "DARNER_GPU_UPLOAD" => "memory",
         FRAMEGEN | "DARNER_MENU_FG_TYPE" | "DARNER_FSR4_INT8" | "DARNER_MOVIE_GATE" | MFG | FORCE_MFG => "framegen",
@@ -686,6 +686,9 @@ const ITEMS: &[Item] = &[
     // leaves them out, as before (#739).
     Item { var: "DARNER_WATER_LIGHT", label: "menu.setting.water_light", values: &[("", "menu.value.on"), ("0", "menu.value.off")], live: false },
     Item { var: "DARNER_LEAVE_OUT", label: "menu.setting.face_relocation_heat_haze", values: &[("", "menu.option.face_relocation_heat_haze.default"), ("02384a60fda6f2d0,731a39171b568298", "menu.option.face_relocation_heat_haze.02384a60fda6f2d0_731a39171b568298")], live: false },
+    // The four distant ray-traced shadow passes, a switch of their own: the row above writes
+    // DARNER_LEAVE_OUT whole, and in v2026.12.08.01 saving it brought these passes back.
+    Item { var: "DARNER_DISTANT_RT_SHADOWS", label: "menu.setting.distant_rt_shadows", values: &[("1", "menu.value.on"), ("0", "menu.value.off")], live: false },
     Item { var: "DARNER_EARLY_DEPTH", label: "menu.setting.early_depth_test", values: ON_UNSET, live: false },
     Item { var: "DARNER_WC_NO_BACK", label: "menu.setting.skip_big_copy_backs", values: ON_UNSET, live: false },
     // ReBAR (GPU upload heaps): the title's buffers live in card memory the processor writes straight
@@ -1058,6 +1061,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "menu.setting.face_relocation_heat_haze.help.1",
             "menu.setting.face_relocation_heat_haze.help.2",
             "menu.setting.face_relocation_heat_haze.help.3",
+        ],
+        "DARNER_DISTANT_RT_SHADOWS" => [
+            "menu.setting.distant_rt_shadows.help.1",
+            "menu.setting.distant_rt_shadows.help.2",
+            "menu.setting.distant_rt_shadows.help.3",
         ],
         "DARNER_EARLY_DEPTH" => [
             "menu.setting.early_depth_test.help.1",
