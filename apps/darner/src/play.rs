@@ -2114,8 +2114,9 @@ const TEST_PROFILE: &[(&str, &str)] = &[
     ("DARNER_HEAP_TWIN", "0"),
     ("DARNER_LEAVE_OUT", "0"),
     ("DARNER_HW_RT_OWN_LANE", "1"),
-    // F1 DISTANT RT SHADOWS: on in this test build (with the own-lane fix); "0" leaves them out.
-    (DISTANT_RT_SHADOWS, "1"),
+    // F1 DISTANT RT SHADOWS: off by default until the stripes are confirmed gone with the
+    // own-lane fix; "1" (ON in F1) runs the four passes.
+    (DISTANT_RT_SHADOWS, "0"),
     ("DARNER_MEMORY_REPORT", "1"),
     ("DARNER_PORTED_OWNED_MEMORY", "1"),
     ("DARNER_PORTED_CORE_OWNED_READS", "1"),
