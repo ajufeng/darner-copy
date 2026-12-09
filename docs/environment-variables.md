@@ -291,6 +291,11 @@ Each row is read from the code named in its description; most are for investigat
 | `DARNER_AMBIENT_SPECULAR_BOUND` | `1` | unset (off) | A dispatch of the reflections' miss program whose tables hold the rays' image but no depth of the picture is followed by the stand-in all the same (it otherwise did not run in some early scenes). |
 | `DARNER_ASK_WHY` | `1` | unset (off) | Diagnostic: keeps a table that classifies every refresh of a host copy by who asked for it, its declared bytes and the title's events over them. |
 | `DARNER_BCPACK_OLD_BC7` | `1` | unset (off) | Reads the BC7 dictionary's indices as before the fix, for an A/B; that reading differs from the console's decoder. |
+| `DARNER_BENCH_CSV` | file path | unset (off) | The benchmark record, read once: one CSV row for every title frame presented, written by a thread of its own. An empty value is off; the file is never overwritten (an existing one is refused with a warning). |
+| `DARNER_BENCH_ROUTE` | route file path | unset (off) | Bench kit, in a `bench-remote` build with `DARNER_REMOTE` open: the layer flies the player along that route file when the tool raises route_go. A file that cannot be read or is not a route is logged. Format and phases: `crates/darner-gpu/src/route.rs`. |
+| `DARNER_BENCH_ROUTE_CAMERA` | `1` | unset (off) | With `DARNER_BENCH_ROUTE`: the dev camera flies the route (not raised) and the player is held at the camera's x, y and `DARNER_BENCH_ROUTE_CHAR_Z`. Only the value `1`. |
+| `DARNER_BENCH_ROUTE_CHAR_Z` | metres | `90` | With `DARNER_BENCH_ROUTE_CAMERA=1`: the height the player is held at. An unparsable value reads as `90`. |
+| `DARNER_BENCH_ROUTE_UP` | metres | `50` | With `DARNER_BENCH_ROUTE`: every route point is raised by this much (not used with `DARNER_BENCH_ROUTE_CAMERA=1`). An unparsable value reads as `50`. |
 | `DARNER_BORDERLESS_COMPOSED` | `1`, `on`, `true` | unset (off) | The borderless window stays a pixel short of its monitor (and topmost) so that DWM keeps it in Composed Flip, as it does when the swap chain is bigger than the monitor or `DARNER_NO_TEARING` is set. Never under Wine. |
 | `DARNER_BORDERLESS_EXACT` | `1`, `on`, `true` | unset (off) | The borderless window always covers the whole monitor, even where it would otherwise stay a pixel short. |
 | `DARNER_CAPTURE` | folder | unset (off) | Saves every presented frame whose number is a power of two as `frame-<n>.png` at half size into the folder. |
@@ -308,6 +313,7 @@ Each row is read from the code named in its description; most are for investigat
 | `DARNER_GPU_UPLOAD_MB` | MiB | unset (no budget) | For testing: holds the card memory the CPU maps to a budget of that many MiB; requests over it are refused and counted. |
 | `DARNER_HEAP_CHECK` | `1` | unset (off) | Diagnostics builds only: checks what went up to the heap feed against title memory at each flip and at each list's submission. |
 | `DARNER_HOST_MAX_WAVE` | wave size (for example `32`) | unset (the real host's) | The offline translator translates as for a host whose waves have at most that many lanes. |
+| `DARNER_ICON` | unset or `game`, `0`, a `.ico` or `.png` path | unset (`game`) | The window and taskbar icon, read once at the first top-level window: unset, empty or `game` takes the title's logo from the user's own install (its manifest's `ShellVisuals` names); `0` leaves the window as the system makes it; a path uses that file. A failure is logged once and leaves the window as it is. |
 | `DARNER_IME_DETACH` | `0` | unset (on) | `0` keeps the Windows IME attached to the game window; by default it is detached so CJK input methods do not intercept keys (the ENGLISH KEYBOARD row detaches it anyway). |
 | `DARNER_INPUT_SCRIPT` | file path | unset (off) | Plays the named input script on pad slot 0 on top of the host's input; an unreadable file or a bad line leaves the host's input alone. |
 | `DARNER_KEPT_CHECK` | `1` | unset (off) | Diagnostics builds only: checks the hashes of texture levels a card copy kept against the found texture. |
@@ -333,6 +339,8 @@ Each row is read from the code named in its description; most are for investigat
 | `DARNER_RECORD_FLASH` | `1` | unset (off) | Ring mode: reads the ring back and saves it when a flash shows in the presented picture. |
 | `DARNER_RECORD_TOGGLE_GB` | GiB (at least `1`) | `40` | The most one F8 recording session may write. |
 | `DARNER_RELAUNCHED_FROM` | handle | unset | Set by the layer in the environment of a relaunched `darner`: an inherited handle of the process it replaces, which the new one waits for. Not for players. |
+| `DARNER_REMOTE` | a name | unset (off) | Only in a build with the `bench-remote` cargo feature (otherwise never read): opens the remote block, a 0x2000-byte page-file mapping of that name through which a bench tool outside the process drives a test run (pins, screenshots, pads, tags for the benchmark record). A mapping that cannot be made is logged and ignored. Layout: `crates/darner-gpu/src/remote.rs`. |
+| `DARNER_REMOTE_PATCH` | `1` | unset (off) | With `DARNER_REMOTE`: lets the tool's code patches go in (read once, only the value `1`), and lets pins reach the title's image. Read directly, not through `DARNER_AB`. |
 | `DARNER_RT_POSITIONS_MB` | MiB, `1` to `4095` | the build's pool size (`POOL_MB` in `rt.rs`) | The size of the ray-tracing positions pool. |
 | `DARNER_SHADER_NAMES` | file path | unset | Diagnostics: a file of lines `hash<TAB>name` read once, used to label programs in the card's time sums. |
 | `DARNER_SHADER_SAVE` | folder | unset (off) | Saves each shader as the title gave it (`.cdxil`) and as translated (`.dxil`), named by the hash crash reports use. |
