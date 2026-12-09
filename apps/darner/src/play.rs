@@ -1101,6 +1101,47 @@ fn has_pc_fsr(dir: &Path) -> bool {
     dir.join(FSR_UPSCALER_FILE).is_file()
 }
 
+/// F1's FSR 4 INT8 MODEL (`DARNER_FSR4_INT8=1`): AMD's folder `amd` with its upscaler replaced by
+/// the one the player put in `<home>sr4-int8` (not AMD's own build: never fetched or shipped
+/// by us). Made as `<home>md-fidelityfx-int8`; without the player's file, `amd` as it is.
+fn fsr4_int8_dir(home: &Path, amd: &Path) -> PathBuf {
+    let theirs = home.join("fsr4-int8").join(FSR_UPSCALER_FILE);
+    if !theirs.is_file() {
+        println!("FSR 4 INT8 MODEL is on, but {} is not there: AMD's own upscaler is used.", theirs.display());
+        return amd.to_path_buf();
+    }
+    let made = home.join("amd-fidelityfx-int8");
+    let fill = || -> std::io::Result<()> {
+        std::fs::create_dir_all(&made)?;
+        for entry in std::fs::read_dir(amd)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !entry.file_type()?.is_file() || name.to_string_lossy().eq_ignore_ascii_case(FSR_UPSCALER_FILE) {
+                continue;
+            }
+            let to = made.join(&name);
+            if std::fs::metadata(&to).map(|m| m.len()).ok() != Some(entry.metadata()?.len()) {
+                std::fs::copy(entry.path(), &to)?;
+            }
+        }
+        let to = made.join(FSR_UPSCALER_FILE);
+        if std::fs::metadata(&to).map(|m| m.len()).ok() != std::fs::metadata(&theirs).map(|m| m.len()).ok() {
+            std::fs::copy(&theirs, &to)?;
+        }
+        Ok(())
+    };
+    match fill() {
+        Ok(()) => {
+            println!("upscaling      FSR 4 INT8 MODEL: the upscaler from {} (not AMD's own file)", theirs.display());
+            made
+        }
+        Err(e) => {
+            println!("FSR 4 INT8 MODEL: could not prepare {} ({e}); AMD's own upscaler is used.", made.display());
+            amd.to_path_buf()
+        }
+    }
+}
+
 /// The folder with AMD's FidelityFX DLLs: the one `DARNER_FIDELITYFX_DIR` names,
 /// where `get-fsr` puts them, or beside this program (a `fidelityfx` folder,
 /// a repository's `amd-sdk`, or the files themselves).
@@ -1237,6 +1278,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_SKIP_START",
         "DARNER_MFG_UNLOCKER",
         "DARNER_FORCE_MFG_RTX40",
+        "DARNER_FSR4_INT8",
         "DARNER_TEXTURE_QUALITY",
         "DARNER_VRAM_BUDGET_MB",
         "DARNER_AMBIENT",
@@ -2053,7 +2095,8 @@ const TEST_PROFILE: &[(&str, &str)] = &[
     ("DARNER_PORTED_CORE_CONST", "1"),
     ("DARNER_PORTED_CORE_DESC", "1"),
     ("DARNER_HEAP_TWIN", "0"),
-    ("DARNER_LEAVE_OUT", "a1b20bc47e3c9597,e8c962358d862e3f,17829ac71aab4e8d,afeea48bbb9913ad"),
+    ("DARNER_LEAVE_OUT", "0"),
+    ("DARNER_HW_RT_OWN_LANE", "1"),
     ("DARNER_MEMORY_REPORT", "1"),
     ("DARNER_PORTED_OWNED_MEMORY", "1"),
     ("DARNER_PORTED_CORE_OWNED_READS", "1"),
@@ -2903,6 +2946,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
             }
         }
         if let Some(dir) = fidelityfx_dir(&here, uses_pc_fsr) {
+            let dir = if s.get("DARNER_FSR4_INT8").is_some_and(|v| v == "1") { fsr4_int8_dir(&home, &dir) } else { dir };
             s.insert("DARNER_FIDELITYFX_DIR".to_owned(), dir.to_string_lossy().into_owned());
         }
     }
