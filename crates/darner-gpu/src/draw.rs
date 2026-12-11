@@ -4128,7 +4128,13 @@ impl State {
         static COMPLETED: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: Mutex<()> = Mutex::new(());
         let frame = crate::frame::current();
+        // With thin lists a pass counts as open before it claims its frame:
+        // a sibling list that skips the frame's pass from then on is
+        // submitted behind what the pass queues (`crate::list::thin::heap_order`).
+        let order = crate::list::thin::heap_order::open();
         let Some(pass) = HeapPass::begin(&CLAIMED, &COMPLETED, &WHOLE_PASS, frame) else {
+            drop(order);
+            crate::list::thin::heap_order::skipped();
             return Some(gpu);
         };
         let started = std::time::Instant::now();
@@ -4318,11 +4324,20 @@ impl State {
         // last-refreshed frame stamp (`Shadow::whole_due`) so an unwatched
         // copy is refreshed at most once per strictly newer frame without
         // keeping a map of past copy IDs.
+        let mut queued = Vec::new();
         for (shadow, from, to) in spans.iter() {
             if shadow.unwatched() && !shadow.whole_due(frame) {
                 continue;
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+            if order.is_some() && !shadow.only_held() {
+                queued.push((shadow.clone(), *from, to - from));
+            }
+        }
+        // Queued before the pass is published complete: a later frame's
+        // pass or a waiting submission sees both together.
+        if let Some(order) = order {
+            order.done(queued);
         }
         pass.finish();
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
