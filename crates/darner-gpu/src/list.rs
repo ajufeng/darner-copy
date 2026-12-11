@@ -18,6 +18,8 @@ use crate::object::{
 use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
+pub(crate) mod thin;
+
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
         0x6102dee4,
@@ -136,6 +138,10 @@ struct List {
     /// (`cut` / `end_at_write`) preserve the event stack on the replacement host
     /// list and excess `EndEvent`s consume overflowed `BeginEvent`s first.
     open_events: std::sync::Mutex<OpenEvents>,
+    /// With `DARNER_THIN=1`, of a list the title has: what it wrote down
+    /// ([`thin`]; then there is no `host`, and its calls are translated onto
+    /// a list of ours).
+    thin: thin::Front,
 }
 
 #[derive(Default)]
@@ -193,6 +199,42 @@ fn with_state_raw(
 /// is a host GPU.
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     with_state_raw(this, true, f);
+}
+
+/// Whether `this` is a title list whose calls are written down
+/// (`DARNER_THIN=1`, [`thin`]): work of ours at a place in it goes through
+/// [`external`].
+pub(crate) fn written_down(this: This) -> bool {
+    thin::is_thin(this)
+}
+
+/// Work of ours at a place in a title list, given the list it records on:
+/// the title's own, or with [`thin`] lists the list of ours its calls are
+/// translated onto.
+pub(crate) type External = Box<dyn FnOnce(This)>;
+
+/// Runs `work` at this place of title list `this`: now on `this`, or, for a
+/// list whose calls are written down ([`written_down`]), when the list's
+/// calls are translated, in their order, on the list of ours (a recording
+/// the title lets go of drops it unrun). Whether it was written down.
+///
+/// # Safety
+///
+/// `work` may run on another thread than the caller's: what it holds must
+/// be free to move there (D3D12 objects, which are free-threaded, plain data
+/// and pointers to what lives until the list has run).
+pub(crate) unsafe fn external(this: This, work: impl FnOnce(This) + 'static) -> bool {
+    if !written_down(this) {
+        work(this);
+        return false;
+    }
+    match thin::put_external(this, Box::new(work)) {
+        Ok(()) => true,
+        Err(work) => {
+            work(this);
+            false
+        }
+    }
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -914,11 +956,23 @@ fn new_list(
         return E_INVALIDARG;
     }
     tracing::debug!(kind, "command lists: made");
-    let list = Box::new(List {
-        object: if crate::device::newer() {
-            Object::new(&NEWER_LIST_FUNCTIONS)
-        } else {
-            Object::new(&LIST_FUNCTIONS)
+    if thin::on() {
+        let mut list = boxed(kind, pipeline, true);
+        list.thin.begin(kind, pipeline);
+        return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
+    }
+    object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
+}
+
+/// A list; with `thin` one whose calls are written down ([`thin`]: it has
+/// no host list).
+fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
+    Box::new(List {
+        object: match (crate::device::newer(), thin) {
+            (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
+            (false, false) => Object::new(&LIST_FUNCTIONS),
+            (true, true) => Object::new(&NEWER_THIN_FUNCTIONS),
+            (false, true) => Object::new(&THIN_FUNCTIONS),
         },
         kind,
         put: [0; 5],
@@ -928,7 +982,7 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-        host: crate::host::host().and_then(|h| match h.new_list() {
+        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
             Ok(mut list) => {
                 list.mark_title();
                 Some(list)
@@ -949,8 +1003,8 @@ fn new_list(
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
         open_events: std::sync::Mutex::new(OpenEvents::default()),
-    });
-    object::hand_out(LIST, list, iid, &LIST_IIDS, out)
+        thin: Default::default(),
+    })
 }
 
 extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -1703,6 +1757,16 @@ pub(crate) fn copy_into_block(
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
+    if written_down(this) {
+        let buffer = buffer.clone();
+        // SAFETY: a D3D12 buffer and plain data.
+        unsafe {
+            external(this, move |list| {
+                copy_into_block(list, resource, subresource, &buffer, footprint);
+            })
+        };
+        return true;
+    }
     let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
         return false;
     };
@@ -2272,7 +2336,7 @@ mod state {
     /// use it. Diagnostics: the bind is counted, and with
     /// `DARNER_WRITERS=1` its binder noted, apart if the hooks are in and
     /// gave no size.
-    fn root_size(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
+    pub(super) fn root_size(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
         let size = crate::rootsize::bound(compute, uav, slot, address);
         #[cfg(feature = "diagnostics")]
         {
@@ -3024,6 +3088,21 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+/// The tables of lists whose calls are written down ([`thin`]).
+static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
+static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
+
+#[cfg(test)]
+mod tests_support {
+    use super::*;
+
+    /// A list of the newer table with no host list.
+    pub(super) fn bare_list() -> Box<List> {
+        let mut list = boxed(0, std::ptr::null(), false);
+        list.host = None;
+        list
+    }
+}
 
 #[cfg(test)]
 mod wait_tests;
@@ -3053,6 +3132,7 @@ mod pix_table_tests {
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
+            thin: Default::default(),
         })
     }
 

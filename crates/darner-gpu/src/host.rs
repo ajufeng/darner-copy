@@ -13239,6 +13239,23 @@ impl HostList {
         }
     }
 
+    /// Refreshes of buffers' host copies, as [`Self::defer_refresh`] asks
+    /// them, put in front of the list's steps: for the heap buffer pass's
+    /// refreshes a submission claims ahead of its lists with thin lists
+    /// (`crate::list::thin::heap_order`).
+    pub(crate) fn defer_refreshes_first(
+        &self,
+        refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask)>,
+    ) {
+        if refreshes.is_empty() {
+            return;
+        }
+        let mut deferred = self.deferred();
+        deferred
+            .copies
+            .splice(0..0, refreshes.into_iter().map(|(shadow, address, len, ask)| Step::Refresh(shadow, address, len, ask)));
+    }
+
     /// Brings exactly `[address, address + len)` of a buffer's host copy up
     /// to date when the list is submitted, copied whole (`Step::Exact`),
     /// once per range until a title copy intervenes; keeps the copy alive
@@ -15554,6 +15571,7 @@ impl Meter {
             );
         }
         late_line(frames);
+        crate::list::thin::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::queues::line(frames);
         #[cfg(feature = "diagnostics")]

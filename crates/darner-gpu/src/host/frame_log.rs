@@ -170,7 +170,6 @@ pub(super) const ZERO_HERE: &[C] = &[
     C::UploadRefused,
     C::IdleLetGoRuns,
     C::IdleLetGoMs,
-    C::ListCpuMs,
     C::AbPhase,
     C::MakeFrameN,
     C::MakeFrameMs,
@@ -212,6 +211,7 @@ fn sample(bench: &Bench, host_row: u64, present: u64) -> Row {
         r.set(c, 0);
     }
     r.set(C::RowsLost, bench.lost());
+    r.set(C::ListCpuMs, crate::list::thin::cpu_us());
     r.set(C::PaceFrame, crate::frame::current());
     if let Some((at, tags)) = crate::remote::tags(present) {
         r.set(C::TagPresent, at);
