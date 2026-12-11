@@ -144,11 +144,23 @@ const LAYOUTS: [u32; 5] = [0x80 | 0x400 | 0x800 | 0x10, 0x80 | 0x800 | 0x40 | 0x
 
 /// The most groups a title call has (its batch holds 256), and records of
 /// one kind (1,024).
-const MOST_GROUPS: u32 = 256;
-const MOST_RECORDS: u32 = 1024;
+pub(crate) const MOST_GROUPS: u32 = 256;
+pub(crate) const MOST_RECORDS: u32 = 1024;
 
 const GROUP_TEXTURE: u32 = 1;
 const GROUP_BUFFER: u32 = 2;
+
+/// The bytes of one record of a group of type `kind` that [`read`] reads
+/// record by record (texture and buffer barriers); `None` for the others,
+/// whose records it does not follow. For lists whose calls are written down
+/// (`crate::list::thin`), which copy the records at the call.
+pub(crate) const fn record_bytes(kind: u32) -> Option<usize> {
+    match kind {
+        GROUP_TEXTURE => Some(size_of::<TextureRecord>()),
+        GROUP_BUFFER => Some(size_of::<BufferRecord>()),
+        _ => None,
+    }
+}
 
 /// `D3D12_BARRIER_GROUP` as the title builds it.
 #[repr(C)]

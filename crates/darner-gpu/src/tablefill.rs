@@ -107,6 +107,15 @@ pub(crate) fn noted(table: u64) -> Option<u64> {
     })
 }
 
+/// Leaves the note of a fill taken at a bind call on another thread
+/// ([`noted`] there) for this thread's bind of the same table: lists whose
+/// calls are written down (`crate::list::thin`) make the bind later, on a
+/// thread of the layer's. A `layout` of 0 (no fill was noted) leaves no
+/// note [`noted`] takes.
+pub(crate) fn renote(table: u64, layout: u64) {
+    NOTE.set((table, layout));
+}
+
 /// What describes `table`, bound with no fill of the calling thread's
 /// before it: the persistent table at that address, else nothing.
 pub(crate) fn unfilled(table: u64) -> Described {
