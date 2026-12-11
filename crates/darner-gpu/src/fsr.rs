@@ -404,104 +404,124 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         return ffx::ERROR;
     };
     let Some(api) = ffx::api(runtime.library) else { return ffx::ERROR };
-    let mut code = ffx::ERROR;
-    let mut ran = false;
-    crate::list::with_state(title_list, |list, state| {
-        ran = true;
-        // Time the dispatch as its own zone in the `DARNER_CARD_TIMES` sums.
-        crate::cardzones::own(list, "layer: upscaler (FSR)");
-        let named = title.resources.map(|r| r.resource as This);
-        // Each resource stated as the title states it, where that holds
-        // the runtime's use; else moved for the dispatch (module comment).
-        let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
-        let moved: Vec<(usize, u32, u32)> = (0..7)
-            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
-            .filter(|&i| title.resources[i].state & needs(i) == 0)
-            .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
-            .collect();
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
-        }
-        let host: Vec<_> = (0..7)
-            .map(|i| match i {
-                OUTPUT => crate::dlss::output_resource(list, named[i]),
-                _ => crate::dlss::input_resource(list, named[i]),
-            })
-            .collect();
-        let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
-        let mut result = None;
-        if missing.is_empty() {
-            let mut d = title;
-            d.header.next = std::ptr::null_mut();
-            d.command_list = list.list.as_raw();
-            for (i, resource) in d.resources.iter_mut().enumerate() {
-                let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
-                *resource = match host[i] {
-                    Some(h) => ffx::resource(h, stated),
-                    None => ffx::Resource::NONE,
-                };
+    // The dispatch where the title's list stands, on the list that records
+    // its calls: whether there was one, and the answer.
+    let evaluate = move |title_list: This| -> (bool, u32) {
+        let mut code = ffx::ERROR;
+        let mut ran = false;
+        crate::list::with_state(title_list, |list, state| {
+            ran = true;
+            // Time the dispatch as its own zone in the `DARNER_CARD_TIMES` sums.
+            crate::cardzones::own(list, "layer: upscaler (FSR)");
+            let named = title.resources.map(|r| r.resource as This);
+            // Each resource stated as the title states it, where that holds
+            // the runtime's use; else moved for the dispatch (module comment).
+            let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
+            let moved: Vec<(usize, u32, u32)> = (0..7)
+                .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
+                .filter(|&i| title.resources[i].state & needs(i) == 0)
+                .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
+                .collect();
+            for &(i, from, to) in &moved {
+                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
             }
-            crate::cardzones::own(list, card_name(runtime.library));
-            let sharpness = crate::sharpen::strength();
-            d.sharpen = u8::from(sharpness > 0.0);
-            d.sharpness = sharpness;
-            if runtime.library == ffx::Library::Amd {
-                if let Some(pre_exposure) = pre_exposure_override() {
-                    d.pre_exposure = pre_exposure;
+            let host: Vec<_> = (0..7)
+                .map(|i| match i {
+                    OUTPUT => crate::dlss::output_resource(list, named[i]),
+                    _ => crate::dlss::input_resource(list, named[i]),
+                })
+                .collect();
+            let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
+            let mut result = None;
+            if missing.is_empty() {
+                let mut d = title;
+                d.header.next = std::ptr::null_mut();
+                d.command_list = list.list.as_raw();
+                for (i, resource) in d.resources.iter_mut().enumerate() {
+                    let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
+                    *resource = match host[i] {
+                        Some(h) => ffx::resource(h, stated),
+                        None => ffx::Resource::NONE,
+                    };
+                }
+                crate::cardzones::own(list, card_name(runtime.library));
+                let sharpness = crate::sharpen::strength();
+                d.sharpen = u8::from(sharpness > 0.0);
+                d.sharpness = sharpness;
+                if runtime.library == ffx::Library::Amd {
+                    if let Some(pre_exposure) = pre_exposure_override() {
+                        d.pre_exposure = pre_exposure;
+                    }
+                }
+                let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: the runtime's context, an open host list and live
+                // host resources.
+                result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            } else {
+                SKIPPED.fetch_add(1, Relaxed);
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::warn!(
+                        missing = ?missing,
+                        "upscaler (FidelityFX): a dispatch recorded nothing; a resource the title named (by its place: colour 0, depth 1, \
+                         motion vectors 2, output 6) has no host copy, and the output keeps what it had (said once; counted)"
+                    );
                 }
             }
-            let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: the runtime's context, an open host list and live
-            // host resources.
-            result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
-        } else {
-            SKIPPED.fetch_add(1, Relaxed);
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Relaxed) {
-                tracing::warn!(
-                    missing = ?missing,
-                    "upscaler (FidelityFX): a dispatch recorded nothing; a resource the title named (by its place: colour 0, depth 1, \
-                     motion vectors 2, output 6) has no host copy, and the output keeps what it had (said once; counted)"
-                );
+            for &(i, from, to) in &moved {
+                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
             }
-        }
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
-        }
-        let Some(result) = result else { return };
-        // The runtime left the list in a state of its own.
-        state.after_foreign(list);
-        // The list's run needs the context: destroyed only after it.
-        list.hold(Box::new(runtime.clone()));
-        if result != ffx::OK {
-            once_failed("dispatching", result);
+            let Some(result) = result else { return };
+            // The runtime left the list in a state of its own.
+            state.after_foreign(list);
+            // The list's run needs the context: destroyed only after it.
+            list.hold(Box::new(runtime.clone()));
+            if result != ffx::OK {
+                once_failed("dispatching", result);
+                crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
+                return;
+            }
+            EVALUATED.fetch_add(1, Relaxed);
+            code = ffx::OK;
+            // The frame's depth, motion vectors and camera, for the frame
+            // generated at its present.
+            crate::dlssfg::dispatched(
+                list,
+                title_list,
+                &crate::dlssfg::Dispatched {
+                    depth: named[1],
+                    vectors: named[2],
+                    render: title.render,
+                    upscale: title.upscale,
+                    vectors_scale: title.vectors_scale,
+                    jitter: title.jitter,
+                    reset: title.reset != 0,
+                    planes: title.planes,
+                    fov: title.fov,
+                    depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
+                    vectors_jittered: ctx_flags & MV_JITTERED != 0,
+                    vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
+                },
+            );
             crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
-            return;
-        }
-        EVALUATED.fetch_add(1, Relaxed);
-        code = ffx::OK;
-        // The frame's depth, motion vectors and camera, for the frame
-        // generated at its present.
-        crate::dlssfg::dispatched(
-            list,
-            title_list,
-            &crate::dlssfg::Dispatched {
-                depth: named[1],
-                vectors: named[2],
-                render: title.render,
-                upscale: title.upscale,
-                vectors_scale: title.vectors_scale,
-                jitter: title.jitter,
-                reset: title.reset != 0,
-                planes: title.planes,
-                fov: title.fov,
-                depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
-                vectors_jittered: ctx_flags & MV_JITTERED != 0,
-                vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
-            },
-        );
-        crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
-    });
+        });
+        (ran, code)
+    };
+    if crate::list::written_down(title_list) {
+        // With thin lists the dispatch is recorded when the list's calls are
+        // translated, in their order; the title is answered now.
+        // SAFETY: the description was copied at the call; the runtime is
+        // held by its `Arc`; the rest is plain data.
+        unsafe {
+            crate::list::external(title_list, move |list| {
+                if !evaluate(list).0 {
+                    SKIPPED.fetch_add(1, Relaxed);
+                }
+            })
+        };
+        return ffx::OK;
+    }
+    let (ran, code) = evaluate(title_list);
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);
     }

@@ -1691,173 +1691,201 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
-    let mut code = FFX_ERROR;
-    let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
-    crate::list::with_state(title_list, |list, state| {
-        ran = true;
-        let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
-        let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
-            SKIPPED.fetch_add(1, Relaxed);
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Relaxed) {
-                tracing::warn!(
-                    colour = found.0.is_some(),
-                    depth = found.1.is_some(),
-                    motion_vectors = found.2.is_some(),
-                    output = found.3.is_some(),
-                    "DLSS: a dispatch recorded nothing; a resource the title named has no host copy (false), and the \
-                     output keeps what it had (said once; counted)"
-                );
-            }
-            return;
-        };
-        let exposure = input(list, exposure);
-        if exposure.is_none() {
-            NO_EXPOSURE.fetch_add(1, Relaxed);
-        }
-        let raw = list.list.as_raw();
-        let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
-        // The feature for these sizes, made on this list if it is not yet.
-        // NGX's creation records into the list (`make_feature`), failed or
-        // not: the list's state is NGX's from then on.
-        let mut made_here = false;
-        let (feature, old) = {
-            let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
-            // With no exposure texture the feature finds the exposure.
-            let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
-            let fits = slot.as_ref().is_some_and(|f| {
-                f.output == upscale
-                    && render[0] <= f.render[0]
-                    && render[1] <= f.render[1]
-                    && (f.auto_exposure || !auto_exposure)
-            });
-            let asked = (wanted_render, upscale, auto_exposure);
-            let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
-            if fits {
-                (slot.clone(), None)
-            } else if *refused == Some(asked) {
-                (None, slot.take())
-            } else {
-                made_here = true;
-                crate::cardzones::own(list, CARD_UPSCALING);
-                let made = {
-                    let _held = lock();
-                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
-                };
-                *refused = made.is_none().then_some(asked);
-                let feature = made.map(Arc::new);
-                let old = std::mem::replace(&mut *slot, feature.clone());
-                (feature, old)
-            }
-        };
-        // The context's share of a feature replaced goes outside the lock.
-        drop(old);
-        let Some(feature) = feature else {
-            // NGX took no feature at these sizes: a plain stretch keeps the
-            // picture moving instead of the output's last frame.
-            // SAFETY: host copies alive through the recording.
-            let fell_back = unsafe {
-                match (ID3D12Resource::from_raw_borrowed(&color), ID3D12Resource::from_raw_borrowed(&out)) {
-                    (Some(c), Some(o)) => crate::upscale_fallback::instead_of_dlss(&list.list, c, render, o, upscale),
-                    _ => false,
-                }
-            };
-            if made_here || fell_back {
-                // A failed creation may have set heaps, a root signature or
-                // a pipeline of NGX's, and the stretch sets its own: the
-                // title's next draw sets its own.
-                state.after_foreign(list);
-                crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
-            }
-            if fell_back {
-                code = FFX_OK;
-            }
-            return;
-        };
-        crate::cardzones::own(list, "layer: upscaler (DLSS)");
-        let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-        crate::cardzones::own(list, CARD_UPSCALING);
-        let (result, reset) = {
-            let _held = lock();
-            if feature.history.skipped(dispatch) && !reset {
-                // Said for the first few: a release build counts resets nowhere else.
-                static SAID: AtomicU64 = AtomicU64::new(0);
-                if SAID.fetch_add(1, Relaxed) < 3 {
-                    tracing::info!(
-                        dispatch,
-                        "DLSS: history restarted, the upscaler did not get the dispatch before this one (said 3 times at most)"
+    // (Read at the call: the description lives for the call only.)
+    let (planes, fov): ([f32; 2], f32) = ([read(desc, 0x19C), read(desc, 0x1A0)], read(desc, 0x1A4));
+    // The evaluation where the title's list stands, on the list that records
+    // its calls: whether there was one, and the answer.
+    let evaluate = move |title_list: This| -> (bool, u32) {
+        let mut code = FFX_ERROR;
+        let mut ran = false;
+        crate::list::with_state(title_list, |list, state| {
+            ran = true;
+            let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
+            let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
+                SKIPPED.fetch_add(1, Relaxed);
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::warn!(
+                        colour = found.0.is_some(),
+                        depth = found.1.is_some(),
+                        motion_vectors = found.2.is_some(),
+                        output = found.3.is_some(),
+                        "DLSS: a dispatch recorded nothing; a resource the title named has no host copy (false), and the \
+                         output keeps what it had (said once; counted)"
                     );
                 }
+                return;
+            };
+            let exposure = input(list, exposure);
+            if exposure.is_none() {
+                NO_EXPOSURE.fetch_add(1, Relaxed);
             }
-            let reset = feature.history.needs_reset(dispatch, reset);
-            map.set_resource(c"Color", color);
-            map.set_resource(c"Output", out);
-            map.set_resource(c"Depth", depth);
-            map.set_resource(c"MotionVectors", vectors);
-            map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
-            map.set_f32(c"Jitter.Offset.X", jitter[0]);
-            map.set_f32(c"Jitter.Offset.Y", jitter[1]);
-            map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
-            map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
-            map.set_i32(c"Reset", i32::from(reset));
-            map.set_f32(c"Sharpness", 0.0);
-            map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
-            map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
-            map.set_f32(c"DLSS.Exposure.Scale", 1.0);
-            map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
-            // SAFETY: an open host list, a live feature and its map.
-            let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
-            feature.history.evaluated(dispatch, result);
-            (result, reset)
+            let raw = list.list.as_raw();
+            let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
+            // The feature for these sizes, made on this list if it is not yet.
+            // NGX's creation records into the list (`make_feature`), failed or
+            // not: the list's state is NGX's from then on.
+            let mut made_here = false;
+            let (feature, old) = {
+                let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+                // With no exposure texture the feature finds the exposure.
+                let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+                let fits = slot.as_ref().is_some_and(|f| {
+                    f.output == upscale
+                        && render[0] <= f.render[0]
+                        && render[1] <= f.render[1]
+                        && (f.auto_exposure || !auto_exposure)
+                });
+                let asked = (wanted_render, upscale, auto_exposure);
+                let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
+                if fits {
+                    (slot.clone(), None)
+                } else if *refused == Some(asked) {
+                    (None, slot.take())
+                } else {
+                    made_here = true;
+                    crate::cardzones::own(list, CARD_UPSCALING);
+                    let made = {
+                        let _held = lock();
+                        make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
+                    };
+                    *refused = made.is_none().then_some(asked);
+                    let feature = made.map(Arc::new);
+                    let old = std::mem::replace(&mut *slot, feature.clone());
+                    (feature, old)
+                }
+            };
+            // The context's share of a feature replaced goes outside the lock.
+            drop(old);
+            let Some(feature) = feature else {
+                // NGX took no feature at these sizes: a plain stretch keeps the
+                // picture moving instead of the output's last frame.
+                // SAFETY: host copies alive through the recording.
+                let fell_back = unsafe {
+                    match (ID3D12Resource::from_raw_borrowed(&color), ID3D12Resource::from_raw_borrowed(&out)) {
+                        (Some(c), Some(o)) => crate::upscale_fallback::instead_of_dlss(&list.list, c, render, o, upscale),
+                        _ => false,
+                    }
+                };
+                if made_here || fell_back {
+                    // A failed creation may have set heaps, a root signature or
+                    // a pipeline of NGX's, and the stretch sets its own: the
+                    // title's next draw sets its own.
+                    state.after_foreign(list);
+                    crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
+                }
+                if fell_back {
+                    code = FFX_OK;
+                }
+                return;
+            };
+            crate::cardzones::own(list, "layer: upscaler (DLSS)");
+            let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
+            crate::cardzones::own(list, CARD_UPSCALING);
+            let (result, reset) = {
+                let _held = lock();
+                if feature.history.skipped(dispatch) && !reset {
+                    // Said for the first few: a release build counts resets nowhere else.
+                    static SAID: AtomicU64 = AtomicU64::new(0);
+                    if SAID.fetch_add(1, Relaxed) < 3 {
+                        tracing::info!(
+                            dispatch,
+                            "DLSS: history restarted, the upscaler did not get the dispatch before this one (said 3 times at most)"
+                        );
+                    }
+                }
+                let reset = feature.history.needs_reset(dispatch, reset);
+                map.set_resource(c"Color", color);
+                map.set_resource(c"Output", out);
+                map.set_resource(c"Depth", depth);
+                map.set_resource(c"MotionVectors", vectors);
+                map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+                map.set_f32(c"Jitter.Offset.X", jitter[0]);
+                map.set_f32(c"Jitter.Offset.Y", jitter[1]);
+                map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
+                map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
+                map.set_i32(c"Reset", i32::from(reset));
+                map.set_f32(c"Sharpness", 0.0);
+                map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
+                map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
+                map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
+                map.set_f32(c"DLSS.Exposure.Scale", 1.0);
+                map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+                // SAFETY: an open host list, a live feature and its map.
+                let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+                feature.history.evaluated(dispatch, result);
+                (result, reset)
+            };
+            // NGX left the list in a state of its own.
+            state.after_foreign(list);
+            // The list's run needs the feature: released only after it.
+            list.hold(Box::new(feature));
+            if succeeded(result) {
+                EVALUATED.fetch_add(1, Relaxed);
+                RESETS.fetch_add(u64::from(reset), Relaxed);
+                code = FFX_OK;
+                crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+                // The frame's depth, motion vectors and camera, for the frame
+                // generated at its present.
+                crate::dlssfg::dispatched(
+                    list,
+                    title_list,
+                    &crate::dlssfg::Dispatched {
+                        depth: title_depth,
+                        vectors: title_vectors,
+                        render,
+                        upscale,
+                        vectors_scale: scale,
+                        jitter,
+                        reset,
+                        planes,
+                        fov,
+                        depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
+                        vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                        vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                    },
+                );
+            } else {
+                once_failed("evaluating", result);
+            }
+            crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
+        });
+        (ran, code)
+    };
+    if crate::list::written_down(title_list) {
+        // With thin lists the evaluation is made when the list's calls are
+        // translated, in their order; the title is answered now.
+        // SAFETY: the context lives until the title destroys it, after its
+        // lists have run; the rest is plain data and NGX's own objects.
+        unsafe {
+            crate::list::external(title_list, move |list| {
+                if !evaluate(list).0 {
+                    no_host_list(list);
+                }
+            })
         };
-        // NGX left the list in a state of its own.
-        state.after_foreign(list);
-        // The list's run needs the feature: released only after it.
-        list.hold(Box::new(feature));
-        if succeeded(result) {
-            EVALUATED.fetch_add(1, Relaxed);
-            RESETS.fetch_add(u64::from(reset), Relaxed);
-            code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
-            // The frame's depth, motion vectors and camera, for the frame
-            // generated at its present.
-            crate::dlssfg::dispatched(
-                list,
-                title_list,
-                &crate::dlssfg::Dispatched {
-                    depth: title_depth,
-                    vectors: title_vectors,
-                    render,
-                    upscale,
-                    vectors_scale: scale,
-                    jitter,
-                    reset,
-                    planes: [read(desc, 0x19C), read(desc, 0x1A0)],
-                    fov: read(desc, 0x1A4),
-                    depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
-                    vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
-                    vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
-                },
-            );
-        } else {
-            once_failed("evaluating", result);
-        }
-        crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
-    });
+        return FFX_OK;
+    }
+    let (ran, code) = evaluate(title_list);
     if !ran {
-        SKIPPED.fetch_add(1, Relaxed);
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Relaxed) {
-            tracing::warn!(
-                list = format_args!("{:#x}", title_list as usize),
-                "DLSS: a dispatch recorded nothing; the list the title named has no host list, and the output keeps \
-                 what it had (said once; counted)"
-            );
-        }
+        no_host_list(title_list);
     }
     code
+}
+
+/// A dispatch recorded nothing: the list it named has no host list (counted,
+/// said once).
+fn no_host_list(title_list: This) {
+    SKIPPED.fetch_add(1, Relaxed);
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::warn!(
+            list = format_args!("{:#x}", title_list as usize),
+            "DLSS: a dispatch recorded nothing; the list the title named has no host list, and the output keeps \
+             what it had (said once; counted)"
+        );
+    }
 }
 
 #[cfg(test)]

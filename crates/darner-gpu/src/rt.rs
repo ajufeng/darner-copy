@@ -2314,136 +2314,142 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let Some((block, span)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
         return;
     };
-    let done = crate::list::with_recording(list as crate::object::This, |l, state| {
-        let mut m = map();
-        let m = m.get_or_insert_with(BTreeMap::new);
-        let Some(from) = m.get(&source) else {
-            C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
-            gone(m, dest);
-            return;
-        };
-        let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
-        let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
-        // A compacted structure takes updates as its source did (D3D12 keeps in it what an
-        // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
-        // bytes: the title updates it in place, in the range of the compacted size) and is not
-        // compacted again; a clone keeps the source's flags and compacted size.
-        let (updatable, compactable, compacted, updated) = match compact {
-            Some(_) => (from.updatable, false, None, None),
-            None => (from.updatable, from.compactable, from.compacted.clone(), from.updated.clone()),
-        };
-        if let Some(n) = compact {
-            C[C_COMPACTED].fetch_add(1, Ordering::Relaxed);
-            C[C_COMPACTED_FROM].fetch_add(from.size, Ordering::Relaxed);
-            C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
-        }
-        let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
-        let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
-        let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
-            gone(m, dest);
-            return;
-        };
-        let (resource, gpu) = (block, dest);
-        // The copy's positions: the destination's own range again where it holds them, else a
-        // new one.
-        let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
-        let range = from_range.as_ref().and_then(|f| {
-            let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
-            own.or_else(|| allocate(f.len, f.triangles, f.array))
-        });
-        if top && from_range.is_some() && range.is_none() {
-            // No room for the instance array: no host structure.
-            gone(m, dest);
-            return;
-        }
-        let how = if compact.is_some() {
-            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
-        } else {
-            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
-        };
-        let copy_positions = from_range.is_some() && range.is_some();
-        let (pre_targets, pre_len) = pre_copy_uav_targets(
-            &from_resource,
-            &resource,
-            copy_positions.then_some(&ready.copies._pool),
-        );
-        let pre_barriers = pre_targets.map(uav_barrier_for);
-        l.note_rt_write();
-        l.noted_barrier();
-        // SAFETY: an open list; both structures (and the process-lifetime positions pool)
-        // live while the list holds them.
-        unsafe {
-            l4.ResourceBarrier(&pre_barriers[..pre_len]);
-            l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
-        }
-        if let (Some(f), Some(r)) = (&from_range, &range) {
-            let copies = &ready.copies;
-            copies.copy.bind(l);
-            let quads = (f.len / 16) as u32;
-            let groups = quads.div_ceil(64).clamp(1, MOST_GROUPS);
-            // SAFETY: an open list; the pool lives as long as the process, both ranges while
-            // the list holds them.
-            unsafe {
-                let constants = [f.at as u32, r.at as u32, quads, groups * 64];
-                l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
-                l.list.Dispatch(groups, 1, 1);
+    let copy = move |list: crate::object::This| {
+        let done = crate::list::with_recording(list, |l, state| {
+            let mut m = map();
+            let m = m.get_or_insert_with(BTreeMap::new);
+            let Some(from) = m.get(&source) else {
+                C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
+                gone(m, dest);
+                return;
+            };
+            let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
+            let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
+            // A compacted structure takes updates as its source did (D3D12 keeps in it what an
+            // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
+            // bytes: the title updates it in place, in the range of the compacted size) and is not
+            // compacted again; a clone keeps the source's flags and compacted size.
+            let (updatable, compactable, compacted, updated) = match compact {
+                Some(_) => (from.updatable, false, None, None),
+                None => (from.updatable, from.compactable, from.compacted.clone(), from.updated.clone()),
+            };
+            if let Some(n) = compact {
+                C[C_COMPACTED].fetch_add(1, Ordering::Relaxed);
+                C[C_COMPACTED_FROM].fetch_add(from.size, Ordering::Relaxed);
+                C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
             }
-            l.hold(Box::new([f.clone(), r.clone()]));
-            state.host_compute_lost();
-            POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
-        }
-        // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
-        unsafe {
-            if copy_positions {
-                l4.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies._pool)]);
+            let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
+            let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
+            let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
+                gone(m, dest);
+                return;
+            };
+            let (resource, gpu) = (block, dest);
+            // The copy's positions: the destination's own range again where it holds them, else a
+            // new one.
+            let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
+            let range = from_range.as_ref().and_then(|f| {
+                let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
+                own.or_else(|| allocate(f.len, f.triangles, f.array))
+            });
+            if top && from_range.is_some() && range.is_none() {
+                // No room for the instance array: no host structure.
+                gone(m, dest);
+                return;
+            }
+            let how = if compact.is_some() {
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
             } else {
-                l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
+            };
+            let copy_positions = from_range.is_some() && range.is_some();
+            let (pre_targets, pre_len) = pre_copy_uav_targets(
+                &from_resource,
+                &resource,
+                copy_positions.then_some(&ready.copies._pool),
+            );
+            let pre_barriers = pre_targets.map(uav_barrier_for);
+            l.note_rt_write();
+            l.noted_barrier();
+            // SAFETY: an open list; both structures (and the process-lifetime positions pool)
+            // live while the list holds them.
+            unsafe {
+                l4.ResourceBarrier(&pre_barriers[..pre_len]);
+                l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
             }
-        }
-        l.keep(&from_resource);
-        l.keep(&resource);
-        keep_span(l, &from_span);
-        keep_span(l, &span);
-        put(
-            m,
-            dest,
-            Structure {
-                resource,
-                gpu,
-                size,
-                lease: None,
-                span,
-                top,
-                updatable,
-                build_flags,
-                geom_sig,
-                holds,
-                range,
-                ranges,
-                compactable,
-                compacted,
-                updated,
-            },
-        );
-        C[C_COPIES].fetch_add(1, Ordering::Relaxed);
-        #[cfg(feature = "diagnostics")]
-        if top {
-            with(&TOPS, |m| {
-                if let Some(d) = m.get(&source).cloned() {
-                    m.insert(dest, d);
+            if let (Some(f), Some(r)) = (&from_range, &range) {
+                let copies = &ready.copies;
+                copies.copy.bind(l);
+                let quads = (f.len / 16) as u32;
+                let groups = quads.div_ceil(64).clamp(1, MOST_GROUPS);
+                // SAFETY: an open list; the pool lives as long as the process, both ranges while
+                // the list holds them.
+                unsafe {
+                    let constants = [f.at as u32, r.at as u32, quads, groups * 64];
+                    l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                    l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
+                    l.list.Dispatch(groups, 1, 1);
                 }
-            });
-        } else {
-            with(&MADE, |m| {
-                let geometries = m.get(&source).map(|f| f.geometries.clone()).unwrap_or_default();
-                m.insert(dest, Made { how: format!("copied from {source:#x}"), geometries });
-            });
+                l.hold(Box::new([f.clone(), r.clone()]));
+                state.host_compute_lost();
+                POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
+            }
+            // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
+            unsafe {
+                if copy_positions {
+                    l4.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies._pool)]);
+                } else {
+                    l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
+                }
+            }
+            l.keep(&from_resource);
+            l.keep(&resource);
+            keep_span(l, &from_span);
+            keep_span(l, &span);
+            put(
+                m,
+                dest,
+                Structure {
+                    resource,
+                    gpu,
+                    size,
+                    lease: None,
+                    span,
+                    top,
+                    updatable,
+                    build_flags,
+                    geom_sig,
+                    holds,
+                    range,
+                    ranges,
+                    compactable,
+                    compacted,
+                    updated,
+                },
+            );
+            C[C_COPIES].fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            if top {
+                with(&TOPS, |m| {
+                    if let Some(d) = m.get(&source).cloned() {
+                        m.insert(dest, d);
+                    }
+                });
+            } else {
+                with(&MADE, |m| {
+                    let geometries = m.get(&source).map(|f| f.geometries.clone()).unwrap_or_default();
+                    m.insert(dest, Made { how: format!("copied from {source:#x}"), geometries });
+                });
+            }
+        });
+        if done.is_none() {
+            C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
         }
-    });
-    if done.is_none() {
-        C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
-    }
+    };
+    // With thin lists (`crate::list::thin`) the copy is recorded when the
+    // list's calls are translated, in their order.
+    // SAFETY: the block is a D3D12 buffer, its span an `Arc`, the rest plain data.
+    unsafe { crate::list::external(list as crate::object::This, copy) };
 }
 
 /// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
@@ -2996,19 +3002,25 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         return;
     }
     let Some(ready) = made() else { return };
-    let done = crate::list::with_recording(list as crate::object::This, |l, state| {
-        for (copy, at, len) in &copies {
-            copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
+    let record = move |list: crate::object::This| {
+        let done = crate::list::with_recording(list, |l, state| {
+            for (copy, at, len) in &copies {
+                copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
+            }
+            let passes = record_jobs(ready, l, jobs, rehydrate);
+            if passes {
+                // Our passes set the compute root signature and pipeline.
+                state.host_compute_lost();
+            }
+        });
+        if done.is_none() {
+            C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
         }
-        let passes = record_jobs(ready, l, jobs, rehydrate);
-        if passes {
-            // Our passes set the compute root signature and pipeline.
-            state.host_compute_lost();
-        }
-    });
-    if done.is_none() {
-        C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
-    }
+    };
+    // With thin lists (`crate::list::thin`) the jobs, read at the call, are
+    // recorded when the list's calls are translated, in their order.
+    // SAFETY: the jobs hold D3D12 objects and plain data, the copies `Arc`s.
+    unsafe { crate::list::external(list as crate::object::This, record) };
 }
 
 /// Takes the next entry for a job index from an index-sorted table list.
