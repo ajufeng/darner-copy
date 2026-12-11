@@ -206,21 +206,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
-name = "larp"
+name = "darner"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
  "clap",
  "iced-x86",
- "larp-core",
- "larp-game",
- "larp-gpu",
- "larp-hle",
- "larp-loader",
- "larp-pe",
- "larp-shader",
- "larp-tracy",
+ "darner-core",
+ "darner-game",
+ "darner-gpu",
+ "darner-hle",
+ "darner-loader",
+ "darner-pe",
+ "darner-shader",
+ "darner-tracy",
  "memchr",
  "mimalloc",
  "tracing",
@@ -229,7 +229,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "larp-core"
+name = "darner-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -239,16 +239,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "larp-formats"
+name = "darner-formats"
 version = "0.1.0"
 
 [[package]]
-name = "larp-game"
+name = "darner-game"
 version = "0.1.0"
 dependencies = [
- "larp-core",
- "larp-formats",
- "larp-loader",
+ "darner-core",
+ "darner-formats",
+ "darner-loader",
  "memchr",
  "thiserror",
  "tracing",
@@ -257,17 +257,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "larp-gpu"
+name = "darner-gpu"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
  "cc",
- "larp-core",
- "larp-formats",
- "larp-pipeline",
- "larp-shader",
- "larp-tracy",
+ "darner-core",
+ "darner-formats",
+ "darner-pipeline",
+ "darner-shader",
+ "darner-tracy",
  "tracing",
  "windows",
  "windows-sys",
@@ -275,17 +275,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "larp-hle"
+name = "darner-hle"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "larp-core",
- "larp-formats",
- "larp-game",
- "larp-gpu",
- "larp-loader",
- "larp-pe",
- "larp-tracy",
+ "darner-core",
+ "darner-formats",
+ "darner-game",
+ "darner-gpu",
+ "darner-loader",
+ "darner-pe",
+ "darner-tracy",
  "opus-pure",
  "tracing",
  "windows",
@@ -294,22 +294,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "larp-loader"
+name = "darner-loader"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
  "iced-x86",
- "larp-core",
- "larp-pe",
- "larp-tracy",
+ "darner-core",
+ "darner-pe",
+ "darner-tracy",
  "thiserror",
  "tracing",
  "windows-sys",
 ]
 
 [[package]]
-name = "larp-pe"
+name = "darner-pe"
 version = "0.1.0"
 dependencies = [
  "object",
@@ -317,22 +317,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "larp-pipeline"
+name = "darner-pipeline"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
- "larp-core",
- "larp-tracy",
+ "darner-core",
+ "darner-tracy",
  "tracing",
 ]
 
 [[package]]
-name = "larp-shader"
+name = "darner-shader"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "larp-tracy",
+ "darner-tracy",
  "thiserror",
  "windows",
  "windows-sys",
@@ -340,7 +340,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "larp-tracy"
+name = "darner-tracy"
 version = "0.1.0"
 dependencies = [
  "tracy-client",
