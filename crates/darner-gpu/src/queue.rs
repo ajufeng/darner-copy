@@ -768,6 +768,17 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        // Lists whose calls are written down (`DARNER_THIN=1`): their
+        // recordings are waited for, and the lists of ours they were
+        // translated onto are submitted in their places (before the
+        // submission's own bounded wait and the graphics queue's lock).
+        let backs: Vec<This>;
+        let lists = if crate::list::thin::on() {
+            backs = crate::list::thin::submitted(lists);
+            &backs[..]
+        } else {
+            lists
+        };
         darner_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
